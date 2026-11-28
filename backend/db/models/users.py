@@ -12,6 +12,8 @@ from db.base import Base
 from db.models.enums import UserRole
 from db.models.mixins import CreatedAtMixin, UUIDPrimaryKeyMixin, pg_enum
 
+DEFAULT_CI_AGENT_MODEL = "gpt-6-luna"
+MAX_CI_AGENT_MODEL_CHARS = 200
 # Раздел 19.7: порог расхода 5-часового окна, после которого аккаунт задачи не берут.
 DEFAULT_LLM_SWITCH_THRESHOLD_PCT = 93
 MIN_LLM_SWITCH_THRESHOLD_PCT = 1
@@ -89,6 +91,11 @@ class User(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     # Недельный порог теперь общий, из `system_settings`; столбец пользователя
     # `llm_switch_threshold_week_pct` остаётся в БД для прежней версии (раздел 20.6)
     # и не используется.
+    ci_agent_model: Mapped[str] = mapped_column(
+        sa.String(MAX_CI_AGENT_MODEL_CHARS),
+        default=DEFAULT_CI_AGENT_MODEL,
+        server_default=DEFAULT_CI_AGENT_MODEL,
+    )
     llm_compact_on_switch: Mapped[bool] = mapped_column(
         sa.Boolean,
         default=True,
