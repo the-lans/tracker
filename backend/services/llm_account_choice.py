@@ -96,6 +96,7 @@ class AccountView:
     account: LlmAccount
     tasks: int = 0
     running_turns: int = 0
+    model_override: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,9 +142,9 @@ class LimitWait:
     until: datetime
 
 
-def _suitable(account: LlmAccount, *, plan_prompt: bool) -> bool:
+def _suitable(account: LlmAccount, *, plan_prompt: bool, model_override: str | None = None) -> bool:
     provider = PROVIDERS.get(account.provider)
-    if provider is None or account.default_model is None:
+    if provider is None or (model_override is None and account.default_model is None):
         return False
     return provider.plan_prompt_allowed or not plan_prompt
 
@@ -218,7 +219,9 @@ def limit_state(
 ) -> AccountLimit:
     """Состояние аккаунта по таблице раздела 19.7."""
     account = view.account
-    if account.status not in _IN_WORK_STATUSES or not _suitable(account, plan_prompt=plan_prompt):
+    if account.status not in _IN_WORK_STATUSES or not _suitable(
+        account, plan_prompt=plan_prompt, model_override=view.model_override
+    ):
         return AccountLimit(LimitState.EXCLUDED)
     exhausted = _exhausted(account, now=now)
     if exhausted is not None:

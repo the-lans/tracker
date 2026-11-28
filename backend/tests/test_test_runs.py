@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -604,3 +605,198 @@ class TestBuildOptionsIsolation:
         )
         assert result["services"]["app"]["build"]["target"] == "tests"
         assert result["services"]["app"]["build"]["args"] == {"VERSION": "test"}
+
+
+class TestCiSessionAccount:
+    @pytest.mark.parametrize("wait_for_limit", [False, True])
+    async def test_route_is_pinned_until_session_disconnect(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        wait_for_limit: bool,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from db.models.enums import ReasoningEffort
+        from services.ci_turn_gate import gate_key
+        from services.llm_routing import TurnRoute, read_route
+        from tests.fakes import make_result_message
+
+        task, repository = configured_task
+        assert repository.test_profile is not None
+        repository.test_profile["commands"]["lint"] = "echo lint"
+        await db_session.commit()
+        run = await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="ci-agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        route = TurnRoute(
+            account_id=uuid.uuid4(),
+            prefix="pinned",
+            model="first-model",
+            effort=ReasoningEffort.HIGH,
+            provider_effort=ReasoningEffort.HIGH,
+        )
+        selections: list[tuple[uuid.UUID, uuid.UUID | None]] = []
+        tools: list[Any] = []
+        disconnected = False
+
+        async def select(owner: uuid.UUID, *, run_id: uuid.UUID | None = None) -> TurnRoute:
+            selections.append((owner, run_id))
+            if wait_for_limit and len(selections) == 1:
+                from datetime import UTC, datetime
+
+                raise test_agent.CiLimitWaitError(datetime.now(UTC))
+            return route
+
+        async def cli_env(**kwargs: Any) -> dict[str, str]:
+            return {"TRACKER_SESSION_DOCKER_SPEC": json.dumps({"docker_args": []})}
+
+        def server(**kwargs: Any) -> dict[str, Any]:
+            tools.extend(kwargs["tools"])
+            return {}
+
+        async def execute(run_id: uuid.UUID) -> None:
+            await test_runs.update_run(run_id, status="passed")
+
+        async def cleanup(run_id: uuid.UUID) -> None:
+            await db_session.refresh(run)
+            assert disconnected, run.error
+            await test_runs.update_run(run_id, cleanup_status="done")
+
+        class Client:
+            def __init__(self, *, options: Any) -> None:
+                pass
+
+            async def connect(self) -> None:
+                pass
+
+            async def query(self, prompt: str) -> None:
+                assert await read_route(redis_client, run.id) == route
+                assert await redis_client.get(reservation_key(task.created_by, run.id))
+                assert not await redis_client.exists(gate_key(run.id))
+                await tools[0].handler({})
+                # Настройки поменялись после выполнения тестов, до итогового ответа.
+                from db.models.users import User
+
+                owner = await db_session.get(User, task.created_by)
+                assert owner is not None
+                owner.ci_agent_model = "new-model"
+                owner.llm_switch_threshold_5h_pct = 1
+                await db_session.commit()
+                assert await read_route(redis_client, run.id) == route
+
+            async def receive_response(self) -> AsyncIterator[Any]:
+                yield make_result_message()
+
+            async def disconnect(self) -> None:
+                nonlocal disconnected
+                assert await redis_client.get(reservation_key(task.created_by, run.id))
+                disconnected = True
+
+            async def interrupt(self) -> None:
+                pass
+
+        monkeypatch.setattr(
+            test_agent, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+
+        async def update(run_id: uuid.UUID, **values: Any) -> None:
+            if set(values) != {"heartbeat_at"}:
+                await test_runs.update_run(run_id, **values)
+
+        monkeypatch.setattr(test_agent, "update_run", update)
+        monkeypatch.setattr(test_agent, "ci_agent_route", select)
+        monkeypatch.setattr(test_agent, "session_config_dir", lambda _: tmp_path)
+        monkeypatch.setattr(test_agent, "build_session_cli_env", cli_env)
+        monkeypatch.setattr(
+            test_agent, "build_claude_agent_options", lambda **kw: SimpleNamespace()
+        )
+        monkeypatch.setattr(test_agent, "create_sdk_mcp_server", server)
+        monkeypatch.setattr(test_agent, "TrackerSdkClient", Client)
+        monkeypatch.setattr(test_agent, "execute_run", execute)
+        monkeypatch.setattr(test_agent, "cleanup_run", cleanup)
+
+        async def not_cancelled(_run_id: uuid.UUID) -> bool:
+            return False
+
+        monkeypatch.setattr(test_agent, "cancelled", not_cancelled)
+        await redis_client.set(gate_key(run.id), "1")
+        await test_agent.execute_ci_agent(run.id)
+        assert selections == [(task.created_by, run.id)] * (2 if wait_for_limit else 1)
+        assert disconnected
+        assert not await redis_client.exists(reservation_key(task.created_by, run.id))
+        await db_session.refresh(run)
+        assert run.status == "passed"
+        assert run.cleanup_status == "done"
+
+    async def test_cancel_while_waiting_does_not_start_session(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        from datetime import UTC, datetime
+
+        task, repository = configured_task
+        assert repository.test_profile is not None
+        repository.test_profile["commands"]["lint"] = "echo lint"
+        await db_session.commit()
+        run = await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="ci-agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        waiting = False
+        cleaned = False
+
+        async def select(*args: Any, **kwargs: Any) -> Any:
+            nonlocal waiting
+            waiting = True
+            raise test_agent.CiLimitWaitError(datetime.now(UTC))
+
+        async def cancelled(_run_id: uuid.UUID) -> bool:
+            return waiting
+
+        async def cleanup(_run_id: uuid.UUID) -> None:
+            nonlocal cleaned
+            cleaned = True
+
+        async def unexpected_session(**kwargs: Any) -> Any:
+            raise AssertionError("Сессия не должна запускаться во время ожидания")
+
+        monkeypatch.setattr(
+            test_agent, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+
+        async def update(run_id: uuid.UUID, **values: Any) -> None:
+            if set(values) != {"heartbeat_at"}:
+                await test_runs.update_run(run_id, **values)
+
+        monkeypatch.setattr(test_agent, "update_run", update)
+        monkeypatch.setattr(test_agent, "ci_agent_route", select)
+        monkeypatch.setattr(test_agent, "session_config_dir", lambda _: tmp_path)
+        monkeypatch.setattr(test_agent, "cancelled", cancelled)
+        monkeypatch.setattr(test_agent, "cleanup_run", cleanup)
+        monkeypatch.setattr(test_agent, "build_session_cli_env", unexpected_session)
+        await test_agent.execute_ci_agent(run.id)
+        await db_session.refresh(run)
+        assert run.status == "cancelled", run.error
+        assert cleaned

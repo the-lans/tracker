@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import sqlalchemy as sa
 
 from app_logging.config import get_logger
-from db.models.enums import AppLogLevel, UserRole
+from db.models.enums import AppLogLevel, ReasoningEffort, UserRole
 from db.models.logs import AppLog
 from db.models.users import AllowedEmail, User
 from db.queries.users import deactivate_user
@@ -198,7 +198,18 @@ async def deprovision_inactive_users(db_session: AsyncSession) -> list[uuid.UUID
     return deprovisioned
 
 
-async def set_ci_agent_model(db_session: AsyncSession, *, user: User, model: str) -> User:
+async def set_ci_agent_model(
+    db_session: AsyncSession,
+    *,
+    user: User,
+    model: str,
+    provider: str | None = None,
+    effort: ReasoningEffort | None = None,
+) -> User:
+    if provider is not None:
+        user.ci_agent_provider = provider
+    if effort is not None:
+        user.ci_agent_effort = effort.value
     user.ci_agent_model = model
     await db_session.commit()
     await db_session.refresh(user)

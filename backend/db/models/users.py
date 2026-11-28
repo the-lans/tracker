@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, mapped_column
 
 from db.base import Base
-from db.models.enums import UserRole
+from db.models.enums import ReasoningEffort, UserRole
 from db.models.mixins import CreatedAtMixin, UUIDPrimaryKeyMixin, pg_enum
 
 DEFAULT_CI_AGENT_MODEL = "gpt-6-luna"
@@ -91,6 +91,12 @@ class User(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     # Недельный порог теперь общий, из `system_settings`; столбец пользователя
     # `llm_switch_threshold_week_pct` остаётся в БД для прежней версии (раздел 20.6)
     # и не используется.
+    ci_agent_provider: Mapped[str] = mapped_column(
+        sa.String(50), default="openai", server_default="openai"
+    )
+    ci_agent_effort: Mapped[str] = mapped_column(
+        sa.String(20), default=ReasoningEffort.LOW.value, server_default="low"
+    )
     ci_agent_model: Mapped[str] = mapped_column(
         sa.String(MAX_CI_AGENT_MODEL_CHARS),
         default=DEFAULT_CI_AGENT_MODEL,
