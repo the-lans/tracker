@@ -1,6 +1,10 @@
-"""Доступные настройки CI по собственным подключённым аккаунтам."""
+"""
+Доступные настройки CI по собственным подключённым аккаунтам.
+"""
 
 from __future__ import annotations
+
+from http import HTTPStatus
 
 import sqlalchemy as sa
 from pydantic import BaseModel
@@ -29,7 +33,7 @@ async def ci_account_models(proxy: CliproxyManagementClient, account: LlmAccount
     try:
         return await account_models(proxy, account)
     except CliproxyRequestError as exc:
-        if exc.response_status != 404:
+        if exc.response_status != HTTPStatus.NOT_FOUND:
             raise
         logger.warning("ci_account_credential_missing", account_id=str(account.id))
         return []
@@ -72,8 +76,8 @@ async def ci_options(
 
 
 async def validate_ci_settings(
-    db: AsyncSession,
     *,
+    db: AsyncSession,
     user: User,
     provider: str,
     model: str,

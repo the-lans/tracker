@@ -1,4 +1,6 @@
-"""Встроенные инструменты проверок и отдельные CI-агенты."""
+"""
+Встроенные инструменты проверок и отдельные CI-агенты.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +9,7 @@ import contextlib
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +71,8 @@ from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import task_repos_path
 from services.test_runs import (
     ACTIVE_STATUSES,
+    CI_LIMIT_RECHECK_SECONDS,
+    CI_RETRY_MIN_SECONDS,
     cancelled,
     cleanup_run,
     create_run,
@@ -188,7 +193,9 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
 
 
 class CiLimitWaitError(Exception):
-    """Подходящие аккаунты достигли порога; сессия ещё не началась."""
+    """
+    Подходящие аккаунты достигли порога; сессия ещё не началась.
+    """
 
     def __init__(self, until: datetime) -> None:
         self.until = until
@@ -246,14 +253,18 @@ async def ci_agent_route(owner_id: uuid.UUID, *, run_id: uuid.UUID | None = None
                 wait_seconds=ROUTE_LOCK_WAIT_SECONDS,
             ) as acquired:
                 if not acquired:
-                    raise CiLimitWaitError(datetime.now(UTC) + timedelta(seconds=1))
+                    raise CiLimitWaitError(
+                        datetime.now(UTC) + timedelta(seconds=CI_RETRY_MIN_SECONDS)
+                    )
                 await db.refresh(owner)
                 if settings != (
                     owner.ci_agent_provider,
                     owner.ci_agent_model,
                     owner.ci_agent_effort,
                 ):
-                    raise CiLimitWaitError(datetime.now(UTC) + timedelta(seconds=1))
+                    raise CiLimitWaitError(
+                        datetime.now(UTC) + timedelta(seconds=CI_RETRY_MIN_SECONDS)
+                    )
                 # Сеть уже опрошена. Под блокировкой читаем актуальные состояния и резервы.
                 accounts = list(
                     (
@@ -466,7 +477,7 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
                 now = asyncio.get_running_loop().time()
                 if now >= next_heartbeat:
                     await update_run(run_id, heartbeat_at=datetime.now(UTC))
-                    await redis.expire(reservation_key(task.created_by, run_id), 120)
+                    await redis.expire(reservation_key(task.created_by, run_id), CI_KEY_TTL_SECONDS)
                     next_heartbeat = now + CI_AGENT_HEARTBEAT_SECONDS
                 await asyncio.sleep(CI_GATE_POLL_SECONDS)
                 if await cancelled(run_id) and client is not None:
@@ -480,7 +491,9 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
             if await cancelled(run_id):
                 await update_run(run_id, status="cancelled", finished_at=datetime.now(UTC))
             else:
-                next_attempt = min(wait.until, datetime.now(UTC) + timedelta(seconds=30))
+                next_attempt = min(
+                    wait.until, datetime.now(UTC) + timedelta(seconds=CI_LIMIT_RECHECK_SECONDS)
+                )
                 await update_run(
                     run_id,
                     status="awaiting_limit",
@@ -573,7 +586,10 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
             if (
                 (result_message is None or result_message.is_error)
                 and account_error in ("rate_limit", "authentication_failed")
-            ) or (result_message is not None and result_message.api_error_status == 429):
+            ) or (
+                result_message is not None
+                and result_message.api_error_status == HTTPStatus.TOO_MANY_REQUESTS
+            ):
                 async with async_session_factory() as db:
                     if account_error == "authentication_failed":
                         await require_login(db, route.account_id)

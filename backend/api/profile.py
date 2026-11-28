@@ -123,7 +123,7 @@ async def update_ci_agent_model(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> User:
     await validate_ci_settings(
-        db_session,
+        db=db_session,
         user=current_user,
         provider=body.provider if body.provider is not None else current_user.ci_agent_provider,
         model=body.model,
