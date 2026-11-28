@@ -7,7 +7,7 @@ import { useStartTestRun, useTestRunAction, useTestRuns, useTestRun } from "@/ho
 import { toastError } from "@/lib/errors";
 
 const STATUSES: Record<string, string> = {
-  queued: "В очереди", agent: "CI-агент", preparing: "Подготовка", running: "Выполняется",
+  awaiting_limit: "Ждёт лимита", queued: "В очереди", agent: "CI-агент", preparing: "Подготовка", running: "Выполняется",
   passed: "Успешно", failed: "Ошибка", cancelled: "Остановлено", timed_out: "Таймаут",
 };
 const CLEANUP: Record<string, string> = {
@@ -50,7 +50,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
         <div className="flex flex-wrap items-center justify-between gap-2">
           <strong>{repositories?.find((r) => r.id === run.repository_id)?.name} · {run.source === "ci-agent" && run.check === "unit" ? "unit + lint" : run.check}</strong>
           <span>{STATUSES[run.status] ?? run.status} · {CLEANUP[run.cleanup_status] ?? run.cleanup_status}</span>
-          {["queued", "agent", "preparing", "running"].includes(run.status) && <Button variant="secondary" disabled={action.isPending}
+          {["queued", "awaiting_limit", "agent", "preparing", "running"].includes(run.status) && <Button variant="secondary" disabled={action.isPending}
             onClick={() => action.mutate({ runId: run.id, action: "stop" }, { onError: toastError("Не удалось остановить прогон") })}>Остановить</Button>}
           {run.cleanup_status === "failed" && <Button variant="secondary" disabled={action.isPending}
             onClick={() => action.mutate({ runId: run.id, action: "cleanup" }, { onError: toastError("Не удалось повторить очистку") })}>Повторить очистку</Button>}

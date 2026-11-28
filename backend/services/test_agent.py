@@ -6,13 +6,18 @@ import asyncio
 import contextlib
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import sqlalchemy as sa
 from claude_agent_sdk import create_sdk_mcp_server, tool
-from claude_agent_sdk.types import McpSdkServerConfig
+from claude_agent_sdk.types import (
+    AssistantMessage,
+    McpSdkServerConfig,
+    RateLimitEvent,
+    ResultMessage,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.schemas.test_runs import TestRunResponse
@@ -32,6 +37,7 @@ from services.account_router import (
     ROUTE_LOCK_TTL_SECONDS,
     ROUTE_LOCK_WAIT_SECONDS,
 )
+from services.ci_settings import ci_account_models
 from services.ci_turn_gate import (
     CI_GATE_POLL_SECONDS,
     CI_KEY_TTL_SECONDS,
@@ -43,6 +49,7 @@ from services.ci_turn_gate import (
 from services.claude_config import session_config_dir
 from services.distributed_lock import wait_for_lock
 from services.errors import AppError, ConflictError, NotFoundError, ValidationError
+from services.llm_account_checks import require_login
 from services.llm_account_choice import (
     AccountView,
     ChoiceRequest,
@@ -50,7 +57,7 @@ from services.llm_account_choice import (
     NoLlmAccountAvailableError,
     choose_account,
 )
-from services.llm_accounts import account_models
+from services.llm_accounts import mark_account_rate_limited
 from services.llm_providers import get_provider, provider_effort
 from services.llm_routing import TurnRoute, llm_session_token, publish_route
 from services.llm_usage import refresh_account_usage
@@ -208,23 +215,6 @@ async def ci_agent_route(owner_id: uuid.UUID, *, run_id: uuid.UUID | None = None
                 )
             ).all()
         )
-        async with redis_connection() as redis:
-            ci_turns = await reservations(redis, owner_id, exclude=run_id)
-        running = dict(
-            (
-                await db.execute(
-                    sa.select(
-                        NodeLog.llm_account_id,
-                        sa.func.count(NodeLog.id),
-                    )
-                    .where(
-                        NodeLog.status == NodeLogStatus.RUNNING,
-                        NodeLog.llm_account_id.in_([account.id for account in accounts]),
-                    )
-                    .group_by(NodeLog.llm_account_id)
-                )
-            ).all()
-        )
         credentials = await proxy.list_credentials()
         week_threshold = await get_llm_week_threshold(db)
         for account in accounts:
@@ -244,51 +234,111 @@ async def ci_agent_route(owner_id: uuid.UUID, *, run_id: uuid.UUID | None = None
             account
             for account in accounts
             if any(item.name == account.cliproxy_credential for item in credentials)
-            and owner.ci_agent_model in await account_models(proxy, account)
+            and owner.ci_agent_model in await ci_account_models(proxy, account)
         ]
-        views = [
-            AccountView(
-                account,
-                tasks=running.get(account.id, 0) + ci_turns.get(account.id, 0),
-                running_turns=running.get(account.id, 0) + ci_turns.get(account.id, 0),
-                model_override=owner.ci_agent_model,
-            )
-            for account in eligible
-        ]
-        try:
-            choice = choose_account(
-                views,
-                ChoiceRequest(
-                    now=datetime.now(UTC),
-                    threshold_pct=owner.llm_switch_threshold_5h_pct,
-                    week_threshold_pct=week_threshold,
-                    current_id=None,
-                    start_id=None,
-                    tasks_in_work=1 + sum(view.tasks for view in views),
-                ),
-            )
-        except NoLlmAccountAvailableError:
-            choice = None
-        if isinstance(choice, LimitWait):
-            raise CiLimitWaitError(choice.until)
-        if choice is not None:
-            account = choice.account
-            if run_id is not None and choice.opens_window:
-                account.window_started_at = datetime.now(UTC)
-                await db.commit()
-            return TurnRoute(
-                account_id=account.id,
-                prefix=account.cliproxy_prefix,
-                model=owner.ci_agent_model,
-                effort=ReasoningEffort(owner.ci_agent_effort),
-                provider_effort=provider_effort(
-                    get_provider(account.provider),
-                    ReasoningEffort(owner.ci_agent_effort),
-                ),
-            )
+        credentials_by_id = {account.id: account.cliproxy_credential for account in eligible}
+        settings = (owner.ci_agent_provider, owner.ci_agent_model, owner.ci_agent_effort)
+        async with redis_connection() as redis:
+            async with wait_for_lock(
+                redis,
+                ROUTE_LOCK_KEY.format(user_id=owner_id),
+                ttl_seconds=ROUTE_LOCK_TTL_SECONDS,
+                wait_seconds=ROUTE_LOCK_WAIT_SECONDS,
+            ) as acquired:
+                if not acquired:
+                    raise CiLimitWaitError(datetime.now(UTC) + timedelta(seconds=1))
+                await db.refresh(owner)
+                if settings != (
+                    owner.ci_agent_provider,
+                    owner.ci_agent_model,
+                    owner.ci_agent_effort,
+                ):
+                    raise CiLimitWaitError(datetime.now(UTC) + timedelta(seconds=1))
+                # Сеть уже опрошена. Под блокировкой читаем актуальные состояния и резервы.
+                accounts = list(
+                    (
+                        await db.scalars(
+                            sa.select(LlmAccount)
+                            .where(
+                                LlmAccount.id.in_([account.id for account in eligible]),
+                                LlmAccount.created_by == owner_id,
+                                LlmAccount.provider == owner.ci_agent_provider,
+                            )
+                            .order_by(LlmAccount.switch_order, LlmAccount.id)
+                            .execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                accounts = [
+                    account
+                    for account in accounts
+                    if account.cliproxy_credential == credentials_by_id.get(account.id)
+                ]
+                ci_turns = await reservations(redis, owner_id, exclude=run_id)
+                running = dict(
+                    (
+                        await db.execute(
+                            sa.select(
+                                NodeLog.llm_account_id,
+                                sa.func.count(NodeLog.id),
+                            )
+                            .where(
+                                NodeLog.status == NodeLogStatus.RUNNING,
+                                NodeLog.llm_account_id.in_([account.id for account in accounts]),
+                            )
+                            .group_by(NodeLog.llm_account_id)
+                        )
+                    ).all()
+                )
+                views = [
+                    AccountView(
+                        account,
+                        tasks=running.get(account.id, 0) + ci_turns.get(account.id, 0),
+                        running_turns=running.get(account.id, 0) + ci_turns.get(account.id, 0),
+                        model_override=owner.ci_agent_model,
+                    )
+                    for account in accounts
+                ]
+                try:
+                    choice = choose_account(
+                        views,
+                        ChoiceRequest(
+                            now=datetime.now(UTC),
+                            threshold_pct=owner.llm_switch_threshold_5h_pct,
+                            week_threshold_pct=week_threshold,
+                            current_id=None,
+                            start_id=None,
+                            tasks_in_work=1 + sum(view.tasks for view in views),
+                        ),
+                    )
+                except NoLlmAccountAvailableError:
+                    choice = None
+                if isinstance(choice, LimitWait):
+                    raise CiLimitWaitError(choice.until)
+                if choice is not None:
+                    account = choice.account
+                    if run_id is not None and choice.opens_window:
+                        account.window_started_at = datetime.now(UTC)
+                        await db.commit()
+                    if run_id is not None:
+                        await redis.set(
+                            reservation_key(owner_id, run_id),
+                            str(account.id),
+                            ex=CI_KEY_TTL_SECONDS,
+                        )
+                    return TurnRoute(
+                        account_id=account.id,
+                        prefix=account.cliproxy_prefix,
+                        model=owner.ci_agent_model,
+                        effort=ReasoningEffort(owner.ci_agent_effort),
+                        provider_effort=provider_effort(
+                            get_provider(account.provider),
+                            ReasoningEffort(owner.ci_agent_effort),
+                        ),
+                    )
     raise ValidationError(
-        f"Для CI-агентов нужен аккаунт {owner.ci_agent_provider} "
-        f"с моделью {owner.ci_agent_model} и доступным лимитом"
+        "Для CI-агентов нужен подключённый аккаунт выбранного провайдера "
+        "с выбранной моделью и доступным лимитом"
     )
 
 
@@ -371,10 +421,21 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
                 sa.update(TestRun)
                 .where(
                     TestRun.id == run_id,
-                    TestRun.status == "queued",
+                    sa.or_(
+                        TestRun.status == "queued",
+                        sa.and_(
+                            TestRun.status == "awaiting_limit",
+                            sa.or_(
+                                TestRun.next_attempt_at <= datetime.now(UTC),
+                                TestRun.next_attempt_at.is_(None),
+                                TestRun.cancel_requested,
+                            ),
+                        ),
+                    ),
                 )
                 .values(
                     status="agent",
+                    next_attempt_at=None,
                     heartbeat_at=datetime.now(UTC),
                     started_at=datetime.now(UTC),
                 )
@@ -391,10 +452,12 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
         await cleanup_run(run_id)
         return
     config = session_config_dir(task.code) / "test-agents" / str(run_id)
-    config.mkdir(parents=True, exist_ok=True)
     client = None
     invoked = False
     monitor = None
+    deferred = False
+    result_message: ResultMessage | None = None
+    account_error: str | None = None
 
     async def monitor_agent() -> None:
         async with redis_connection() as redis:
@@ -411,6 +474,26 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
                     return
 
     try:
+        try:
+            route = await ci_agent_route(task.created_by, run_id=run_id)
+        except CiLimitWaitError as wait:
+            if await cancelled(run_id):
+                await update_run(run_id, status="cancelled", finished_at=datetime.now(UTC))
+            else:
+                next_attempt = min(wait.until, datetime.now(UTC) + timedelta(seconds=30))
+                await update_run(
+                    run_id,
+                    status="awaiting_limit",
+                    error=str(wait),
+                    next_attempt_at=next_attempt,
+                    heartbeat_at=None,
+                )
+                deferred = True
+            return
+        if await cancelled(run_id):
+            await update_run(run_id, status="cancelled", finished_at=datetime.now(UTC))
+            return
+        config.mkdir(parents=True, exist_ok=True)
 
         @tool("execute", "Выполнить назначенную проверку и очистку. Вызвать ровно один раз.", {})
         async def execute(_args: dict[str, Any]) -> dict[str, Any]:
@@ -426,36 +509,8 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
         async with redis_connection() as redis, llm_session_token(redis, run_id) as token:
             # Восстановленный прогон мог оставить ворота прежней версии.
             await redis.delete(gate_key(run_id), request_key(run_id))
+            await publish_route(redis, run_id, route)
             monitor = asyncio.create_task(monitor_agent())
-            while True:
-                if await cancelled(run_id):
-                    await update_run(run_id, status="cancelled", finished_at=datetime.now(UTC))
-                    return
-                try:
-                    async with wait_for_lock(
-                        redis,
-                        ROUTE_LOCK_KEY.format(user_id=task.created_by),
-                        ttl_seconds=ROUTE_LOCK_TTL_SECONDS,
-                        wait_seconds=ROUTE_LOCK_WAIT_SECONDS,
-                    ) as acquired:
-                        if not acquired:
-                            continue
-                        route = await ci_agent_route(task.created_by, run_id=run_id)
-                        await redis.set(
-                            reservation_key(task.created_by, run_id),
-                            str(route.account_id),
-                            ex=CI_KEY_TTL_SECONDS,
-                        )
-                        await publish_route(redis, run_id, route)
-                    break
-                except CiLimitWaitError as wait:
-                    await update_run(run_id, error=str(wait))
-                    # Ожидание отменяемо; расход обновляется на следующей попытке.
-                    delay = min(max((wait.until - datetime.now(UTC)).total_seconds(), 1), 30)
-                    for _ in range(int(delay)):
-                        if await cancelled(run_id):
-                            break
-                        await asyncio.sleep(1)
             await update_run(run_id, error=None)
             cli_env = await build_session_cli_env(
                 task_id=task.id,
@@ -495,16 +550,46 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
                     "После получения результата кратко сообщи итог на русском. "
                     "Используй только этот инструмент. Код и файлы не изменяй.",
                 )
-                async for _message in client.receive_response():
+                async for message in client.receive_response():
+                    if (
+                        isinstance(message, RateLimitEvent)
+                        and message.rate_limit_info.status == "rejected"
+                    ):
+                        info = message.rate_limit_info
+                        reset = (
+                            datetime.fromtimestamp(info.resets_at, tz=UTC)
+                            if info.resets_at
+                            else None
+                        )
+                        async with async_session_factory() as db:
+                            await mark_account_rate_limited(db, route.account_id, resets_at=reset)
+                    if isinstance(message, AssistantMessage):
+                        account_error = message.error or account_error
+                    if isinstance(message, ResultMessage):
+                        result_message = message
                     if await cancelled(run_id):
                         await client.interrupt()
                         break
+            if (
+                (result_message is None or result_message.is_error)
+                and account_error in ("rate_limit", "authentication_failed")
+            ) or (result_message is not None and result_message.api_error_status == 429):
+                async with async_session_factory() as db:
+                    if account_error == "authentication_failed":
+                        await require_login(db, route.account_id)
+                    else:
+                        await mark_account_rate_limited(db, route.account_id, resets_at=None)
+                raise ConflictError(
+                    "CI-агент завершился из-за ограничения или недоступности аккаунта"
+                )
+            if result_message is None or result_message.is_error:
+                raise ConflictError("CI-агент не завершил сессию успешно")
             if not invoked:
                 raise ConflictError("CI-агент завершился без запуска назначенной проверки")
     except Exception as exc:
         async with async_session_factory() as db:
             current = await db.get(TestRun, run_id)
-        if current is not None and current.status in ACTIVE_STATUSES:
+        if current is not None and current.status in (*ACTIVE_STATUSES, "passed"):
             await update_run(
                 run_id,
                 status="cancelled" if current.cancel_requested else "failed",
@@ -523,9 +608,10 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
         if client is not None:
             with contextlib.suppress(Exception):
                 await client.disconnect()
-        async with redis_connection() as redis:
-            await redis.delete(
-                gate_key(run_id), request_key(run_id), reservation_key(task.created_by, run_id)
-            )
-        with contextlib.suppress(RuntimeError, OSError, TimeoutError):
-            await cleanup_run(run_id)
+        if not deferred:
+            async with redis_connection() as redis:
+                await redis.delete(
+                    gate_key(run_id), request_key(run_id), reservation_key(task.created_by, run_id)
+                )
+            with contextlib.suppress(RuntimeError, OSError, TimeoutError):
+                await cleanup_run(run_id)

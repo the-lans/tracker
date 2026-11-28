@@ -654,6 +654,8 @@ class TestCiSessionAccount:
                 from datetime import UTC, datetime
 
                 raise test_agent.CiLimitWaitError(datetime.now(UTC))
+            assert run_id is not None
+            await redis_client.set(reservation_key(owner, run_id), str(route.account_id), ex=120)
             return route
 
         async def cli_env(**kwargs: Any) -> dict[str, str]:
@@ -733,6 +735,12 @@ class TestCiSessionAccount:
         monkeypatch.setattr(test_agent, "cancelled", not_cancelled)
         await redis_client.set(gate_key(run.id), "1")
         await test_agent.execute_ci_agent(run.id)
+        if wait_for_limit:
+            await db_session.refresh(run)
+            assert run.status == "awaiting_limit"
+            assert not disconnected
+            assert not (tmp_path / "test-agents" / str(run.id)).exists()
+            await test_agent.execute_ci_agent(run.id)
         assert selections == [(task.created_by, run.id)] * (2 if wait_for_limit else 1)
         assert disconnected
         assert not await redis_client.exists(reservation_key(task.created_by, run.id))
@@ -800,3 +808,118 @@ class TestCiSessionAccount:
         await db_session.refresh(run)
         assert run.status == "cancelled", run.error
         assert cleaned
+
+    async def test_wait_releases_worker_and_cancellation_bypasses_deadline(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        authed_client: AsyncClient,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        import asyncio
+        from datetime import UTC, datetime, timedelta
+
+        from tasks import test_runs as jobs
+
+        task, repository = configured_task
+        assert repository.test_profile is not None
+        repository.test_profile["commands"]["lint"] = "echo lint"
+        await db_session.commit()
+        run = await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="ci-agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        probes = 0
+        scheduled: list[dict[str, Any]] = []
+        cleaned = []
+
+        async def no_quota(*args: Any, **kwargs: Any) -> Any:
+            nonlocal probes
+            probes += 1
+            raise test_agent.CiLimitWaitError(datetime.now(UTC) + timedelta(hours=5))
+
+        async def cleanup(run_id: uuid.UUID) -> None:
+            await db_session.refresh(run)
+            assert run.status == "cancelled"
+            cleaned.append(run_id)
+
+        for module in (test_agent, test_runs, jobs):
+            monkeypatch.setattr(
+                module, "async_session_factory", _non_closing_session_factory(db_session)
+            )
+        monkeypatch.setattr(test_agent, "ci_agent_route", no_quota)
+        monkeypatch.setattr(test_agent, "session_config_dir", lambda _: tmp_path)
+        monkeypatch.setattr(test_agent, "cleanup_run", cleanup)
+        monkeypatch.setattr(
+            jobs.execute_test_run, "apply_async", lambda **kwargs: scheduled.append(kwargs)
+        )
+        monkeypatch.setattr(jobs.execute_test_run, "delay", lambda _: None)
+        async with asyncio.timeout(1):
+            await jobs._execute(run.id)
+        await db_session.refresh(run)
+        assert run.status == "awaiting_limit"
+        assert run.next_attempt_at is not None and run.next_attempt_at > datetime.now(UTC)
+        assert len(scheduled) == 1
+        assert 0 < scheduled[0]["countdown"] <= 30
+        assert not (tmp_path / "test-agents" / str(run.id)).exists()
+        assert not cleaned
+        await jobs._execute(run.id)  # Ранняя повторная доставка не запускает агента.
+        assert probes == 1
+        response = await authed_client.post(f"/tasks/{task.id}/test-runs/{run.id}/stop")
+        assert response.status_code == 200
+        await jobs._execute(run.id)
+        await db_session.refresh(run)
+        assert run.status == "cancelled"
+        assert cleaned == [run.id]
+        assert probes == 1
+
+    async def test_recovery_redelivers_only_due_or_cancelled_waits(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from datetime import UTC, datetime, timedelta
+
+        from tasks.test_runs import execute_test_run
+
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        run.source = "ci-agent"
+        run.status = "awaiting_limit"
+        run.next_attempt_at = datetime.now(UTC) + timedelta(hours=1)
+        await db_session.commit()
+        dispatched: list[str] = []
+
+        async def docker(*args: str) -> str:
+            return ""
+
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(test_runs, "docker_command", docker)
+        monkeypatch.setattr(execute_test_run, "delay", dispatched.append)
+        await test_runs.recover_runs()
+        assert not dispatched
+        run.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        await db_session.commit()
+        await test_runs.recover_runs()
+        assert dispatched == [str(run.id)]
+        dispatched.clear()
+        run.next_attempt_at = datetime.now(UTC) + timedelta(hours=1)
+        run.cancel_requested = True
+        await db_session.commit()
+        await test_runs.recover_runs()
+        assert dispatched == [str(run.id)]

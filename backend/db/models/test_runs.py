@@ -38,4 +38,5 @@ class TestRun(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     cancel_requested: Mapped[bool] = mapped_column(sa.Boolean, default=False)
     started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     heartbeat_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))

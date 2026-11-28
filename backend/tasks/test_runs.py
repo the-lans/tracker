@@ -3,6 +3,7 @@
 """
 
 import uuid
+from datetime import UTC, datetime
 
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
@@ -22,6 +23,15 @@ async def _execute(run_id: uuid.UUID) -> None:
         run = await db.get(TestRun, run_id)
     if run is not None and run.source == "ci-agent":
         await execute_ci_agent(run_id)
+        async with async_session_factory() as db:
+            current = await db.get(TestRun, run_id)
+            if current is not None and current.status == "awaiting_limit":
+                delay = (
+                    max((current.next_attempt_at - datetime.now(UTC)).total_seconds(), 1)
+                    if current.next_attempt_at
+                    else 1
+                )
+                execute_test_run.apply_async(args=[str(run_id)], countdown=delay)
     else:
         await execute_run(run_id)
 

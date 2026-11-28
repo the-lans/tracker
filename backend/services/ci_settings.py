@@ -6,13 +6,16 @@ import sqlalchemy as sa
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.cliproxy import open_cliproxy_client
+from app_logging.config import get_logger
+from clients.cliproxy import CliproxyManagementClient, CliproxyRequestError, open_cliproxy_client
 from db.models.enums import LlmAccountStatus, ReasoningEffort
 from db.models.llm import LlmAccount
 from db.models.users import User
 from services.errors import ValidationError
 from services.llm_accounts import account_models
 from services.llm_providers import PROVIDERS, get_provider
+
+logger = get_logger("ci_settings")
 
 
 class CiProviderOption(BaseModel):
@@ -22,12 +25,27 @@ class CiProviderOption(BaseModel):
     efforts: list[ReasoningEffort]
 
 
-async def ci_options(db: AsyncSession, *, user: User) -> list[CiProviderOption]:
+async def ci_account_models(proxy: CliproxyManagementClient, account: LlmAccount) -> list[str]:
+    try:
+        return await account_models(proxy, account)
+    except CliproxyRequestError as exc:
+        if exc.response_status != 404:
+            raise
+        logger.warning("ci_account_credential_missing", account_id=str(account.id))
+        return []
+
+
+async def ci_options(
+    db: AsyncSession,
+    *,
+    user: User,
+    provider_id: str | None = None,
+) -> list[CiProviderOption]:
     accounts = (
         await db.scalars(
             sa.select(LlmAccount).where(
                 LlmAccount.created_by == user.id,
-                LlmAccount.provider.in_(list(PROVIDERS)),
+                LlmAccount.provider.in_([provider_id] if provider_id else list(PROVIDERS)),
                 LlmAccount.status.in_((LlmAccountStatus.ACTIVE, LlmAccountStatus.RATE_LIMITED)),
                 LlmAccount.cliproxy_credential.is_not(None),
             )
@@ -38,7 +56,9 @@ async def ci_options(db: AsyncSession, *, user: User) -> list[CiProviderOption]:
     models: dict[str, set[str]] = {}
     async with open_cliproxy_client() as proxy:
         for account in accounts:
-            models.setdefault(account.provider, set()).update(await account_models(proxy, account))
+            models.setdefault(account.provider, set()).update(
+                await ci_account_models(proxy, account)
+            )
     return [
         CiProviderOption(
             id=provider.id,
@@ -62,6 +82,6 @@ async def validate_ci_settings(
     entry = get_provider(provider)
     if effort not in entry.effort_levels.values():
         raise ValidationError("Провайдер не поддерживает выбранный уровень рассуждений")
-    options = await ci_options(db, user=user)
+    options = await ci_options(db, user=user, provider_id=provider)
     if not any(option.id == provider and model in option.models for option in options):
         raise ValidationError("Модель недоступна в подключённых аккаунтах выбранного провайдера")

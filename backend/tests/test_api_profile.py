@@ -178,6 +178,19 @@ class TestCiAgentModel:
             db_session, owner_id=current_user.id, provider="xai", credential="grok"
         )
         fake_cliproxy.add_credential("grok", provider="xai", models=["grok-ci"])
+        # Устаревшая привязка другого провайдера не блокирует рабочие настройки.
+        await make_llm_account(
+            db_session,
+            owner_id=current_user.id,
+            provider="google",
+            credential="removed",
+        )
+        await make_llm_account(
+            db_session,
+            owner_id=current_user.id,
+            provider="xai",
+            credential="removed-same",
+        )
         # Чужой аккаунт не попадает в варианты пользователя.
         import uuid
 
