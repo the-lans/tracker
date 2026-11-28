@@ -42,6 +42,31 @@ from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import prepare_task_workspace, resolve_repos_root, task_repos_path
 from services.test_profile_types import TestProfile
 
+BUILD_FIELDS = frozenset(
+    {
+        "context",
+        "dockerfile",
+        "dockerfile_inline",
+        "args",
+        "target",
+        "labels",
+        "additional_contexts",
+        "no_cache",
+        "pull",
+        "platforms",
+        "shm_size",
+        "extra_hosts",
+        "ulimits",
+        "provenance",
+        "sbom",
+        "network",
+        "ssh",
+        "secrets",
+        "privileged",
+        "entitlements",
+    }
+)
+
 ACTIVE_STATUSES = ("queued", "agent", "preparing", "running")
 MAX_LOG_BYTES = 1_000_000
 RUN_DIRECTORY = ".tracker-test-runs"
@@ -456,6 +481,12 @@ async def isolated_config(
             if isinstance(build, str):
                 build = {"context": build}
                 service["build"] = build
+            unsupported_build = set(build) - BUILD_FIELDS
+            if unsupported_build:
+                raise ValidationError(
+                    "Сборка тестов содержит неподдерживаемые параметры: "
+                    + ", ".join(sorted(unsupported_build)),
+                )
             context = Path(build.get("context", snapshot)).resolve()
             if not context.is_relative_to(snapshot.resolve()):
                 raise ValidationError("Контекст сборки должен находиться внутри репозитория")

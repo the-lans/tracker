@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -26,6 +28,7 @@ from claude_agent_sdk.types import AssistantMessageError, RateLimitStatus
 from db.models.enums import NodeType, ReasoningEffort
 from services.llm_account_choice import NoLlmAccountAvailableError
 from services.llm_routing import TurnPlan, TurnRoute
+from services.plan_execution import PLAN_RESULT_PROTOCOL
 
 if TYPE_CHECKING:
     import pytest
@@ -160,7 +163,28 @@ class FakeClaudeAgentClient:
         self.queries.append(prompt)
         index = len(self.queries) - 1
         if index < len(self._messages_per_query):
-            self._stream.extend(self._messages_per_query[index])
+            messages = self._messages_per_query[index]
+            # Успешный тестовый агент соблюдает контракт финального ответа реализации.
+            # Явно заданный result сохраняется для отрицательных сценариев.
+            if PLAN_RESULT_PROTOCOL in prompt:
+                messages = [
+                    dataclasses.replace(
+                        message,
+                        result=json.dumps(
+                            {
+                                "protocol": PLAN_RESULT_PROTOCOL,
+                                "status": "completed",
+                                "summary": "Реализация выполнена",
+                            }
+                        ),
+                    )
+                    if isinstance(message, ResultMessage)
+                    and not message.is_error
+                    and message.result == "итоговый результат"
+                    else message
+                    for message in messages
+                ]
+            self._stream.extend(messages)
         if self._on_query is not None:
             await self._on_query()
 

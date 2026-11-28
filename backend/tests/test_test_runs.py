@@ -548,3 +548,59 @@ class TestRunCleanup:
         )
         await test_runs.recover_runs()
         assert any(call[0] == "image" for call in calls)
+
+
+class TestBuildOptionsIsolation:
+    @pytest.mark.parametrize(
+        "option,value",
+        [
+            ("cache_to", ["type=local,dest=/tmp/outside"]),
+            ("cache_from", ["type=local,src=/app/private"]),
+            ("tags", ["postgres:15"]),
+            ("outputs", ["type=local,dest=/app"]),
+        ],
+    )
+    async def test_rejects_build_export_and_external_cache(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        option: str,
+        value: list[str],
+    ) -> None:
+        async def mount(_root: Path) -> None:
+            return None
+
+        monkeypatch.setattr(test_runs, "resolve_root_mount", mount)
+        with pytest.raises(ValidationError, match="Сборка тестов"):
+            await test_runs.isolated_config(
+                {"services": {"app": {"build": {"context": str(tmp_path), option: value}}}},
+                snapshot=tmp_path,
+                run_id=uuid.uuid4(),
+            )
+
+    async def test_preserves_standard_build_options(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async def mount(_root: Path) -> None:
+            return None
+
+        monkeypatch.setattr(test_runs, "resolve_root_mount", mount)
+        result = await test_runs.isolated_config(
+            {
+                "services": {
+                    "app": {
+                        "build": {
+                            "context": str(tmp_path),
+                            "args": {"VERSION": "test"},
+                            "target": "tests",
+                        }
+                    }
+                }
+            },
+            snapshot=tmp_path,
+            run_id=uuid.uuid4(),
+        )
+        assert result["services"]["app"]["build"]["target"] == "tests"
+        assert result["services"]["app"]["build"]["args"] == {"VERSION": "test"}

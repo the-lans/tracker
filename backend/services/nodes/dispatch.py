@@ -11,8 +11,10 @@ import contextlib
 import time
 import uuid
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+
+from pydantic import ValidationError as SchemaValidationError
 
 from app_logging.app_logs import write_app_log
 from clients.claude_agent import ClaudeCodeSession, UserWaitClock
@@ -29,6 +31,7 @@ from services.plan_execution import (
     PLAN_ACCEPTED,
     PLAN_IMPLEMENTING,
     PLAN_PLANNING,
+    PlanImplementationResult,
     implementation_prompt,
 )
 from services.task_artifacts import task_artifacts_dir
@@ -165,6 +168,8 @@ class NodeExecutionOutcome:
     """
 
     success: bool
+    result_payload: str | None = None
+    plan_result: PlanImplementationResult | None = None
     llm_output_text: str | None = None
     script_stdout: str | None = None
     script_exit_code: int | None = None
@@ -191,7 +196,11 @@ async def record_sdk_failure(
     CLI или постоянная ошибка ответа (раздел 17.3) — пишется в `app_logs`.
     Сбои скриптов и таймауты сюда не относятся.
     """
-    if outcome.success or (outcome.is_transient and not outcome.session_lost):
+    if (
+        outcome.success
+        or outcome.plan_result is not None
+        or (outcome.is_transient and not outcome.session_lost)
+    ):
         return
     await write_app_log(
         level=AppLogLevel.ERROR,
@@ -251,7 +260,12 @@ async def execute_llm_node(
             is_transient=is_transient,
             route=turn.route,
         )
-    return NodeExecutionOutcome(success=True, llm_output_text=turn.text, route=turn.route)
+    return NodeExecutionOutcome(
+        success=True,
+        llm_output_text=turn.text,
+        route=turn.route,
+        result_payload=turn.result.result,
+    )
 
 
 TIMEOUT_MESSAGE = "Превышен таймаут выполнения"
@@ -452,6 +466,11 @@ async def execute_plan_prompt_node(
                 error_message="План не был принят (ExitPlanMode не подтверждён)",
                 route=outcome.route,
             )
+        # Принятие и ID завершённого хода сохраняются до начала реализации.
+        task = await db_session.get(Task, node_log.task_id, populate_existing=True)
+        assert task is not None
+        if claude_session.session_id is not None:
+            task.session_id = claude_session.session_id
         state = {**state, "phase": PLAN_ACCEPTED, "plan": plan}
         node_log.plan_execution = state
         node_log.status = NodeLogStatus.RUNNING
@@ -460,6 +479,7 @@ async def execute_plan_prompt_node(
         # Успех принятия не должен скрыть сбой транспорта при окончании хода.
         if not outcome.success and not outcome.interrupted:
             return outcome
+    state = {key: value for key, value in state.items() if key != "result"}
     state = {**state, "phase": PLAN_IMPLEMENTING, "plan": plan}
     node_log.plan_execution = state
     node_log.pending_plan_text = plan
@@ -477,7 +497,27 @@ async def execute_plan_prompt_node(
         effort=effort,
         node_type=NodeType.PLAIN_PROMPT,
     )
-    return outcome
+    if not outcome.success:
+        return outcome
+    try:
+        result = PlanImplementationResult.model_validate_json(outcome.result_payload or "")
+    except SchemaValidationError:
+        return replace(
+            outcome,
+            success=False,
+            is_transient=False,
+            error_message="Агент не передал корректный структурированный результат реализации",
+        )
+    node_log.plan_execution = {**state, "result": result.model_dump()}
+    await db_session.commit()
+    return replace(
+        outcome,
+        success=result.status == "completed",
+        plan_result=result,
+        llm_output_text=result.summary,
+        error_message=result.summary if result.status != "completed" else None,
+        is_transient=False,
+    )
 
 
 async def _apply_accepted_plan_mode(

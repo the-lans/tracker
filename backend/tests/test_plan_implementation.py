@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,7 +24,12 @@ from services.node_history import accepted_plan_text
 from services.nodes import dispatch
 from services.nodes.dispatch import NodeExecutionOutcome
 from services.pipeline_orchestrator import StopGuard, run_pipeline
-from services.plan_execution import PLAN_COMPLETE, PLAN_IMPLEMENTING, implementation_prompt
+from services.plan_execution import (
+    PLAN_COMPLETE,
+    PLAN_IMPLEMENTING,
+    PlanImplementationResult,
+    implementation_prompt,
+)
 from services.plan_mode import ActiveNodeContext, PlanDecisionOption, build_can_use_tool_callback
 from services.task_control import TaskControlCommand, clear_task_control, request_task_control
 from services.task_status import first_unfinished_order_index
@@ -112,6 +120,8 @@ class TestPlanImplementation:
                 assert log.plan_execution["phase"] == PLAN_IMPLEMENTING
                 assert await first_unfinished_order_index(db_session, task.id) == 0
                 assert await accepted_plan_text(db_session, task.id) == "Add validation"
+                await db_session.refresh(task, ["session_id"])
+                assert task.session_id == "sess-1"
                 assert not context.plan_accepted
                 assert isinstance(
                     await callback("Write", {}, _TEST_TOOL_CONTEXT),
@@ -350,3 +360,116 @@ class TestPlanImplementation:
         )
         assert result.completed
         assert resumed.queries[0] == implementation_prompt("Keep accepted plan")
+
+
+class TestPlanResultContract:
+    @pytest.mark.parametrize(
+        "status", ["blocked", "needs_input", "missing", "invalid", "whitespace", "wrong_protocol"]
+    )
+    async def test_incomplete_result_blocks_next_node(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        tmp_path: Path,
+        status: str,
+    ) -> None:
+        task, context, callback = await setup_plan(db_session, redis_client)
+        task.auto_accept_plan = True
+        payload = {
+            "protocol": "tracker-plan-result-v1",
+            "status": status,
+            "summary": "Нужен доступ. Реализация не выполнена.",
+        }
+        if status == "whitespace":
+            payload.update(status="completed", summary="   ")
+        if status == "wrong_protocol":
+            payload.update(status="completed", protocol="old-protocol")
+        raw = "Не могу выполнить план: нужен доступ" if status == "missing" else json.dumps(payload)
+
+        async def accept() -> None:
+            await callback("ExitPlanMode", {"plan": "Implement feature"}, _TEST_TOOL_CONTEXT)
+
+        fake = FakeClaudeAgentClient(
+            messages_per_query=[
+                [make_result_message(is_error=True, terminal_reason="aborted_tools")],
+                [replace(make_result_message(), result=raw)],
+            ],
+            on_query=accept,
+        )
+        outcome = await run_pipeline(
+            db_session,
+            task=task,
+            claude_session=ClaudeCodeSession(fake),
+            repos_path=tmp_path,
+            active_node_context=context,
+        )
+        assert not outcome.completed
+        assert outcome.failed_order_index == 0
+        assert len(fake.queries) == 2
+        logs = await _node_logs_for(db_session, task.id)
+        assert len(logs) == 1
+        assert logs[0].status is NodeLogStatus.FAILED
+        assert logs[0].plan_execution is not None
+        assert logs[0].plan_execution["phase"] == PLAN_IMPLEMENTING
+        if status in ("blocked", "needs_input"):
+            assert logs[0].error_message == payload["summary"]
+            assert logs[0].plan_execution["result"]["status"] == status
+
+    async def test_worker_loss_preserves_session_id(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        tmp_path: Path,
+    ) -> None:
+        class WorkerLost(BaseException):
+            pass
+
+        task, context, callback = await setup_plan(db_session, redis_client)
+        task.auto_accept_plan = True
+
+        async def turn() -> None:
+            if context.plan_mode:
+                await callback("ExitPlanMode", {"plan": "Implement feature"}, _TEST_TOOL_CONTEXT)
+            else:
+                raise WorkerLost
+
+        fake = FakeClaudeAgentClient(
+            messages_per_query=[
+                [make_result_message(is_error=True, terminal_reason="aborted_tools")],
+                [make_result_message()],
+            ],
+            on_query=turn,
+        )
+        with pytest.raises(WorkerLost):
+            await run_pipeline(
+                db_session,
+                task=task,
+                claude_session=ClaudeCodeSession(fake),
+                repos_path=tmp_path,
+                active_node_context=context,
+            )
+        await db_session.refresh(task)
+        assert task.session_id == "sess-1"
+        log = (await _node_logs_for(db_session, task.id))[0]
+        assert log.status is NodeLogStatus.RUNNING
+        assert log.plan_execution is not None
+        assert log.plan_execution["phase"] == PLAN_IMPLEMENTING
+
+    async def test_reported_blocker_is_not_sdk_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def unexpected_log(**_kwargs: Any) -> None:
+            raise AssertionError("A reported blocker is not an SDK failure")
+
+        monkeypatch.setattr(dispatch, "write_app_log", unexpected_log)
+        result = PlanImplementationResult(
+            protocol="tracker-plan-result-v1",
+            status="blocked",
+            summary="Нужен доступ",
+        )
+        await dispatch.record_sdk_failure(
+            NodeExecutionOutcome(success=False, is_transient=False, plan_result=result),
+            task_id=uuid.uuid4(),
+            node_id=None,
+            source="test",
+        )
