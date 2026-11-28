@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -15,7 +16,9 @@ if TYPE_CHECKING:
     from httpx import AsyncClient
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    from clients.cliproxy import CliproxyManagementClient
     from db.models.users import User
+    from tests.cliproxy_support import FakeCliproxy
 
 
 class TestSshKey:
@@ -111,7 +114,32 @@ class TestSftpConnection:
 
 
 class TestCiAgentModel:
-    async def test_model_is_saved_and_returned(self, authed_client: AsyncClient) -> None:
+    async def test_model_is_saved_and_returned(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+        fake_cliproxy: FakeCliproxy,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from contextlib import asynccontextmanager
+
+        from services import ci_settings
+        from tests.factories import make_llm_account
+
+        @asynccontextmanager
+        async def proxy() -> AsyncIterator[CliproxyManagementClient]:
+            yield fake_cliproxy.client()
+
+        monkeypatch.setattr(ci_settings, "open_cliproxy_client", proxy)
+        await make_llm_account(
+            db_session,
+            owner_id=current_user.id,
+            provider="openai",
+            credential="model",
+        )
+        fake_cliproxy.add_credential("model", provider="openai", models=["another-model"])
+        await db_session.commit()
         initial = await authed_client.get("/profile")
         assert initial.json()["ci_agent_model"] == "gpt-6-luna"
         saved = await authed_client.put(
@@ -127,3 +155,69 @@ class TestCiAgentModel:
         assert response.status_code == 422
         profile = await authed_client.get("/profile")
         assert profile.json()["ci_agent_model"] == "gpt-6-luna"
+
+    async def test_provider_options_and_validation(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+        fake_cliproxy: FakeCliproxy,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from contextlib import asynccontextmanager
+
+        from services import ci_settings
+        from tests.factories import make_llm_account
+
+        @asynccontextmanager
+        async def proxy() -> AsyncIterator[CliproxyManagementClient]:
+            yield fake_cliproxy.client()
+
+        monkeypatch.setattr(ci_settings, "open_cliproxy_client", proxy)
+        await make_llm_account(
+            db_session, owner_id=current_user.id, provider="xai", credential="grok"
+        )
+        fake_cliproxy.add_credential("grok", provider="xai", models=["grok-ci"])
+        # Устаревшая привязка другого провайдера не блокирует рабочие настройки.
+        await make_llm_account(
+            db_session,
+            owner_id=current_user.id,
+            provider="google",
+            credential="removed",
+        )
+        await make_llm_account(
+            db_session,
+            owner_id=current_user.id,
+            provider="xai",
+            credential="removed-same",
+        )
+        # Чужой аккаунт не попадает в варианты пользователя.
+        import uuid
+
+        from db.models.users import User as UserModel
+
+        other = UserModel(email=f"{uuid.uuid4()}@example.com")
+        db_session.add(other)
+        await db_session.flush()
+        await make_llm_account(
+            db_session, owner_id=other.id, provider="google", credential="foreign"
+        )
+        fake_cliproxy.add_credential("foreign", provider="google", models=["foreign-model"])
+        await db_session.commit()
+        options = await authed_client.get("/profile/ci-agent-options")
+        assert options.status_code == 200
+        assert options.json() == [
+            {"id": "xai", "label": "Grok (xAI)", "models": ["grok-ci"], "efforts": ["low", "high"]}
+        ]
+        body = {"provider": "xai", "model": "grok-ci", "effort": "high"}
+        saved = await authed_client.put("/profile/ci-agent-model", json=body)
+        assert saved.status_code == 200
+        assert saved.json()["ci_agent_provider"] == "xai"
+        assert saved.json()["ci_agent_effort"] == "high"
+        for invalid in ({"provider": "unknown"}, {"model": "foreign-model"}, {"effort": "medium"}):
+            response = await authed_client.put("/profile/ci-agent-model", json={**body, **invalid})
+            assert response.status_code == 422
+        final = (await authed_client.get("/profile")).json()
+        assert final["ci_agent_provider"] == "xai"
+        assert final["ci_agent_model"] == "grok-ci"
+        assert final["ci_agent_effort"] == "high"

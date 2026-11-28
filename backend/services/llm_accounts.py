@@ -12,7 +12,7 @@ LLM-прокси, а также статус лимита (раздел 16.2, `c
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import httpx
@@ -26,6 +26,7 @@ from services.access import owner_filter
 from services.errors import ConflictError, ValidationError
 from services.integrity import ACCOUNT_IN_USE, commit_or_conflict, ensure_llm_account_deletable
 from services.llm_providers import get_provider
+from services.llm_usage import UNKNOWN_RATE_LIMIT_WINDOW
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -257,3 +258,32 @@ async def delete_account(
             raise
     await db_session.commit()
     logger.info("llm_account_deleted", account_id=str(account.id))
+
+
+async def mark_account_rate_limited(
+    db_session: AsyncSession,
+    account_id: uuid.UUID,
+    *,
+    resets_at: datetime | None,
+    now: datetime | None = None,
+) -> None:
+    moment = now or datetime.now(UTC)
+    until = resets_at or moment + UNKNOWN_RATE_LIMIT_WINDOW
+    changed = await db_session.scalar(
+        sa.update(LlmAccount)
+        .where(
+            LlmAccount.id == account_id,
+            sa.or_(
+                LlmAccount.status == LlmAccountStatus.ACTIVE,
+                sa.and_(
+                    LlmAccount.status == LlmAccountStatus.RATE_LIMITED,
+                    LlmAccount.rate_limit_resets_at <= moment,
+                ),
+            ),
+        )
+        .values(status=LlmAccountStatus.RATE_LIMITED, rate_limit_resets_at=until)
+        .returning(LlmAccount.id)
+    )
+    await db_session.commit()
+    if changed is not None:
+        logger.info("llm_account_rate_limited", account_id=str(account_id), resets_at=until)

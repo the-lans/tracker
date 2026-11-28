@@ -63,10 +63,10 @@ from services.llm_account_choice import (
     limit_state,
     wait_until,
 )
+from services.llm_accounts import mark_account_rate_limited
 from services.llm_providers import PROVIDERS, get_provider, provider_effort
 from services.llm_routing import TurnPlan, TurnRoute, publish_route
 from services.llm_usage import (
-    UNKNOWN_RATE_LIMIT_WINDOW,
     refresh_account_usage,
     turns_since_usage_check,
 )
@@ -541,16 +541,11 @@ class TaskAccountRouter:
         *,
         resets_at: datetime | None,
     ) -> None:
-        account = await self._db.get(LlmAccount, account_id, populate_existing=True)
-        if account is None or account.status is not LlmAccountStatus.ACTIVE:
-            return
-        account.status = LlmAccountStatus.RATE_LIMITED
-        account.rate_limit_resets_at = resets_at or self._clock() + UNKNOWN_RATE_LIMIT_WINDOW
-        await self._db.commit()
-        logger.info(
-            "llm_account_rate_limited",
-            account_id=str(account_id),
-            resets_at=account.rate_limit_resets_at,
+        await mark_account_rate_limited(
+            self._db,
+            account_id,
+            resets_at=resets_at,
+            now=self._clock(),
         )
 
     async def _has_active(self) -> bool:

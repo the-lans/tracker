@@ -3,11 +3,12 @@
 """
 
 import uuid
+from datetime import UTC, datetime
 
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
 from services.test_agent import execute_ci_agent
-from services.test_runs import cleanup_run, execute_run
+from services.test_runs import CI_RETRY_MIN_SECONDS, cleanup_run, execute_run
 from tasks.async_runner import run_with_fresh_pool
 from tasks.celery_app import celery_app
 
@@ -21,7 +22,21 @@ async def _execute(run_id: uuid.UUID) -> None:
     async with async_session_factory() as db:
         run = await db.get(TestRun, run_id)
     if run is not None and run.source == "ci-agent":
-        await execute_ci_agent(run_id)
+        deferred = await execute_ci_agent(run_id)
+        if not deferred:
+            return
+        async with async_session_factory() as db:
+            current = await db.get(TestRun, run_id)
+            if current is not None and current.status == "awaiting_limit":
+                delay = (
+                    max(
+                        (current.next_attempt_at - datetime.now(UTC)).total_seconds(),
+                        CI_RETRY_MIN_SECONDS,
+                    )
+                    if current.next_attempt_at
+                    else CI_RETRY_MIN_SECONDS
+                )
+                execute_test_run.apply_async(args=[str(run_id)], countdown=delay)
     else:
         await execute_run(run_id)
 

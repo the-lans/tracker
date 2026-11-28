@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_f
 from db.models.enums import (
     PeriodicRunStatus,
     PeriodicScheduleType,
+    ReasoningEffort,
     UserRole,
 )
 from db.models.users import (
@@ -45,6 +46,8 @@ class UserResponse(BaseModel):
     jira_token_encrypted: str | None = Field(default=None, exclude=True)
     # Раздел 19.7: порог 5-часового окна и сжатие контекста при смене аккаунта.
     llm_switch_threshold_5h_pct: int
+    ci_agent_provider: str
+    ci_agent_effort: ReasoningEffort
     ci_agent_model: str
     llm_compact_on_switch: bool
     # Раздел 14.4: лимит параллельных задач — задаёт администратор.
@@ -194,6 +197,9 @@ class PeriodicTaskUpdateRequest(BaseModel):
 
 class CiAgentModelUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    effort: ReasoningEffort | None = None
 
     model: Annotated[
         str,

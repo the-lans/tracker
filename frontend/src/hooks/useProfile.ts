@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/apiClient";
 import type {
+  CiAgentSettings,
+  CiAgentProviderOption,
   JiraConnectionUpdate,
   JiraIssueDraft,
   JiraServer,
@@ -98,7 +100,14 @@ export function useJiraIssueDraft() {
 export function useUpdateCiAgentModel() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (body: { model: string }) => api.put<User>("/profile/ci-agent-model", body),
+    mutationFn: (body: CiAgentSettings) => api.put<User>("/profile/ci-agent-model", body),
     onSuccess: (profile) => queryClient.setQueryData(PROFILE_KEY, profile),
+  });
+}
+
+export function useCiAgentOptions() {
+  return useQuery({
+    queryKey: ["profile", "ci-agent-options"],
+    queryFn: () => api.get<CiAgentProviderOption[]>("/profile/ci-agent-options"),
   });
 }

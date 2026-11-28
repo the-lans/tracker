@@ -249,6 +249,8 @@ export interface User {
   /** Раздел 19.7: порог 5-часового окна лимита, в процентах; не переступается. */
   llm_switch_threshold_5h_pct: number;
   /** Раздел 19.7: `/compact` при смене LLM-аккаунта на границе хода. */
+  ci_agent_provider: string;
+  ci_agent_effort: ReasoningEffort;
   ci_agent_model: string;
   llm_compact_on_switch: boolean;
   /** Раздел 14.4: лимит параллельных задач, задаёт администратор (1–50). */
@@ -1137,4 +1139,17 @@ export interface TestRun {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+}
+
+export interface CiAgentSettings {
+  provider: string;
+  model: string;
+  effort: ReasoningEffort;
+}
+
+export interface CiAgentProviderOption {
+  id: string;
+  label: string;
+  models: string[];
+  efforts: ReasoningEffort[];
 }

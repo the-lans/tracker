@@ -144,7 +144,7 @@ BUILD_FIELDS = frozenset(
     }
 )
 
-ACTIVE_STATUSES = ("queued", "agent", "preparing", "running")
+ACTIVE_STATUSES = ("queued", "awaiting_limit", "agent", "preparing", "running")
 MAX_LOG_BYTES = 1_000_000
 RUN_DIRECTORY = ".tracker-test-runs"
 STALE_SECONDS = 120
@@ -158,6 +158,8 @@ CLEANUP_LOCK_SECONDS = 600
 DEPENDENCY_WAIT_SECONDS = 120
 DEPENDENCY_HEALTH_RETRIES = 60
 RUN_HEARTBEAT_SECONDS = 5
+CI_RETRY_MIN_SECONDS = 1
+CI_LIMIT_RECHECK_SECONDS = 30
 COMPOSE_RENDER_IMAGE = "docker:27.5.1-cli"
 COMPOSE_RENDER_MEMORY = "512m"
 COMPOSE_RENDER_CPUS = "1"
@@ -986,6 +988,13 @@ async def recover_runs() -> None:
     for run in runs:
         if run.status == "queued":
             execute_test_run.delay(str(run.id))
+        elif run.status == "awaiting_limit":
+            if (
+                run.cancel_requested
+                or run.next_attempt_at is None
+                or run.next_attempt_at <= datetime.now(UTC)
+            ):
+                execute_test_run.delay(str(run.id))
         elif run.status in ACTIVE_STATUSES:
             if run.heartbeat_at is not None and run.heartbeat_at >= threshold:
                 continue
@@ -1019,15 +1028,21 @@ async def recover_runs() -> None:
 
 
 async def cancel_task_runs(db: AsyncSession, task_id: uuid.UUID) -> None:
-    await db.execute(
+    from tasks.test_runs import execute_test_run
+
+    changed = await db.execute(
         sa.update(TestRun)
         .where(
             TestRun.task_id == task_id,
             TestRun.status.in_(ACTIVE_STATUSES),
         )
         .values(cancel_requested=True)
+        .returning(TestRun.id, TestRun.status)
     )
+    waiting = [row.id for row in changed if row.status == "awaiting_limit"]
     await db.commit()
+    for run_id in waiting:
+        execute_test_run.delay(str(run_id))
 
 
 async def execute_node_check(

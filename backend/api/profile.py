@@ -17,8 +17,10 @@ from api.schemas import (
     UserResponse,
 )
 from api.schemas.admin import CiAgentModelUpdateRequest
+from db.models.enums import ReasoningEffort
 from db.models.users import User
 from db.session import get_session
+from services.ci_settings import CiProviderOption, ci_options, validate_ci_settings
 from services.jira_import import clear_jira_connection, update_jira_connection
 from services.sftp_connection import SftpConnection, sftp_connection_for
 from services.users import (
@@ -120,4 +122,25 @@ async def update_ci_agent_model(
     db_session: Annotated[AsyncSession, Depends(get_session)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> User:
-    return await set_ci_agent_model(db_session, user=current_user, model=body.model)
+    await validate_ci_settings(
+        db=db_session,
+        user=current_user,
+        provider=body.provider if body.provider is not None else current_user.ci_agent_provider,
+        model=body.model,
+        effort=body.effort or ReasoningEffort(current_user.ci_agent_effort),
+    )
+    return await set_ci_agent_model(
+        db_session,
+        user=current_user,
+        model=body.model,
+        provider=body.provider,
+        effort=body.effort,
+    )
+
+
+@router.get("/ci-agent-options")
+async def get_ci_agent_options(
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> list[CiProviderOption]:
+    return await ci_options(db_session, user=current_user)
