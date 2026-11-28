@@ -425,7 +425,7 @@ async def create_ci_runs(
     return results
 
 
-async def execute_ci_agent(run_id: uuid.UUID) -> None:
+async def execute_ci_agent(run_id: uuid.UUID) -> bool:
     async with async_session_factory() as db:
         run = (
             await db.execute(
@@ -455,13 +455,13 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
         ).scalar_one_or_none()
         await db.commit()
         if run is None:
-            return
+            return False
         task = await db.get(Task, run.task_id)
         assert task is not None
     if await cancelled(run_id):
         await update_run(run_id, status="cancelled", finished_at=datetime.now(UTC))
         await cleanup_run(run_id)
-        return
+        return False
     config = session_config_dir(task.code) / "test-agents" / str(run_id)
     client = None
     invoked = False
@@ -502,10 +502,10 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
                     heartbeat_at=None,
                 )
                 deferred = True
-            return
+            return deferred
         if await cancelled(run_id):
             await update_run(run_id, status="cancelled", finished_at=datetime.now(UTC))
-            return
+            return False
         config.mkdir(parents=True, exist_ok=True)
 
         @tool("execute", "Выполнить назначенную проверку и очистку. Вызвать ровно один раз.", {})
@@ -631,3 +631,4 @@ async def execute_ci_agent(run_id: uuid.UUID) -> None:
                 )
             with contextlib.suppress(RuntimeError, OSError, TimeoutError):
                 await cleanup_run(run_id)
+    return False

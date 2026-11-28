@@ -870,6 +870,7 @@ class TestCiSessionAccount:
         assert not cleaned
         await jobs._execute(run.id)  # Ранняя повторная доставка не запускает агента.
         assert probes == 1
+        assert len(scheduled) == 1
         response = await authed_client.post(f"/tasks/{task.id}/test-runs/{run.id}/stop")
         assert response.status_code == 200
         await jobs._execute(run.id)

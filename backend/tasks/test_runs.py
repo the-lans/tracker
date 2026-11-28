@@ -22,7 +22,9 @@ async def _execute(run_id: uuid.UUID) -> None:
     async with async_session_factory() as db:
         run = await db.get(TestRun, run_id)
     if run is not None and run.source == "ci-agent":
-        await execute_ci_agent(run_id)
+        deferred = await execute_ci_agent(run_id)
+        if not deferred:
+            return
         async with async_session_factory() as db:
             current = await db.get(TestRun, run_id)
             if current is not None and current.status == "awaiting_limit":
