@@ -42,6 +42,83 @@ from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import prepare_task_workspace, resolve_repos_root, task_repos_path
 from services.test_profile_types import TestProfile
 
+SERVICE_FIELDS = frozenset(
+    {
+        "image",
+        "build",
+        "command",
+        "entrypoint",
+        "environment",
+        "env_file",
+        "healthcheck",
+        "volumes",
+        "networks",
+        "depends_on",
+        "working_dir",
+        "user",
+        "init",
+        "read_only",
+        "tmpfs",
+        "labels",
+        "ports",
+        "container_name",
+        "restart",
+        "profiles",
+        "deploy",
+        "pull_policy",
+        "platform",
+        "hostname",
+        "domainname",
+        "stop_grace_period",
+        "stop_signal",
+        "logging",
+        "tty",
+        "stdin_open",
+        "mem_limit",
+        "mem_reservation",
+        "mem_swappiness",
+        "memswap_limit",
+        "cpus",
+        "cpu_count",
+        "cpu_percent",
+        "cpu_shares",
+        "cpu_period",
+        "cpu_quota",
+        "cpu_rt_runtime",
+        "cpu_rt_period",
+        "cpuset",
+        "shm_size",
+        "cap_drop",
+        "ulimits",
+        "pids_limit",
+        "dns",
+        "dns_search",
+        "dns_opt",
+        "extra_hosts",
+        "expose",
+        "attach",
+        "annotations",
+        "scale",
+        "develop",
+    }
+)
+
+DOCKER_ENVIRONMENT_FIELDS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH",
+        "SSL_CERT_FILE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    }
+)
+
 BUILD_FIELDS = frozenset(
     {
         "context",
@@ -212,25 +289,13 @@ class RunCancelled(Exception):
 
 
 class ComposeExecutor:
-    def __init__(self, run: TestRun, directory: Path):
+    def __init__(self, run: TestRun, directory: Path) -> None:
         self.run = run
         self.directory = directory
         self.logs = run.logs
-        docker_environment = {
-            "PATH",
-            "HOME",
-            "TMPDIR",
-            "DOCKER_HOST",
-            "DOCKER_CONFIG",
-            "DOCKER_TLS_VERIFY",
-            "DOCKER_CERT_PATH",
-            "SSL_CERT_FILE",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "NO_PROXY",
-        }
+
         self.environment = {
-            key: value for key, value in os.environ.items() if key in docker_environment
+            key: value for key, value in os.environ.items() if key in DOCKER_ENVIRONMENT_FIELDS
         }
         # Compose получает явно заданные файлы и собственное имя проекта.
         self.environment.pop("COMPOSE_FILE", None)
@@ -385,65 +450,7 @@ async def isolated_config(
     if config.get("configs") or config.get("secrets"):
         raise ValidationError("Для тестов передайте настройки через environment и env_file")
     for service_name, service in config["services"].items():
-        allowed = {
-            "image",
-            "build",
-            "command",
-            "entrypoint",
-            "environment",
-            "env_file",
-            "healthcheck",
-            "volumes",
-            "networks",
-            "depends_on",
-            "working_dir",
-            "user",
-            "init",
-            "read_only",
-            "tmpfs",
-            "labels",
-            "ports",
-            "container_name",
-            "restart",
-            "profiles",
-            "deploy",
-            "pull_policy",
-            "platform",
-            "hostname",
-            "domainname",
-            "stop_grace_period",
-            "stop_signal",
-            "logging",
-            "tty",
-            "stdin_open",
-            "mem_limit",
-            "mem_reservation",
-            "mem_swappiness",
-            "memswap_limit",
-            "cpus",
-            "cpu_count",
-            "cpu_percent",
-            "cpu_shares",
-            "cpu_period",
-            "cpu_quota",
-            "cpu_rt_runtime",
-            "cpu_rt_period",
-            "cpuset",
-            "shm_size",
-            "cap_drop",
-            "ulimits",
-            "pids_limit",
-            "dns",
-            "dns_search",
-            "dns_opt",
-            "extra_hosts",
-            "expose",
-            "attach",
-            "annotations",
-            "scale",
-            "develop",
-        }
-        unsupported = set(service) - allowed
+        unsupported = set(service) - SERVICE_FIELDS
         if unsupported:
             raise ValidationError(
                 "Профиль содержит неподдерживаемые параметры: " + ", ".join(sorted(unsupported)),

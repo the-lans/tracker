@@ -10,6 +10,8 @@ from db.models.enums import NodeLogStatus, PermissionMode
 from db.models.logs import NodeLog
 
 PLAN_RESULT_PROTOCOL = "tracker-plan-result-v1"
+PLAN_RESULT_COMPLETED = "completed"
+MAX_PLAN_SUMMARY_CHARS = 20_000
 
 
 class PlanImplementationResult(BaseModel):
@@ -18,7 +20,9 @@ class PlanImplementationResult(BaseModel):
     protocol: Literal["tracker-plan-result-v1"]
     status: Literal["completed", "blocked", "needs_input"]
     summary: Annotated[
-        str, StringConstraints(strip_whitespace=True), Field(min_length=1, max_length=20000)
+        str,
+        StringConstraints(strip_whitespace=True),
+        Field(min_length=1, max_length=MAX_PLAN_SUMMARY_CHARS),
     ]
 
 
@@ -29,7 +33,9 @@ PLAN_COMPLETE = "complete"
 
 
 def accept_plan_execution(log: NodeLog, *, mode: PermissionMode) -> None:
-    """Принятие плана ещё не завершает ноду, которой предстоит реализация."""
+    """
+    Принятие плана ещё не завершает ноду, которой предстоит реализация.
+    """
     if log.plan_execution is None:
         return
     log.plan_execution = {
@@ -50,7 +56,7 @@ def implementation_prompt(plan: str, *, recovery_notice: str | None = None) -> s
         "неидемпотентные действия. Выполни необходимые проверки доступными средствами. "
         "При блокере укажи его явно; не утверждай, что работа выполнена. "
         "Последний ответ должен быть только JSON-объектом без Markdown и пояснений: "
-        '{"protocol":"tracker-plan-result-v1","status":"completed",'
+        f'{{"protocol":"{PLAN_RESULT_PROTOCOL}","status":"{PLAN_RESULT_COMPLETED}",'
         '"summary":"Итог на русском"}. '
         "Выбери один status: completed — план реализован и необходимые проверки выполнены; "
         "blocked — продолжение невозможно из-за блокера; needs_input — требуется решение "

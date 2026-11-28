@@ -31,6 +31,7 @@ from services.plan_execution import (
     PLAN_ACCEPTED,
     PLAN_IMPLEMENTING,
     PLAN_PLANNING,
+    PLAN_RESULT_COMPLETED,
     PlanImplementationResult,
     implementation_prompt,
 )
@@ -429,7 +430,8 @@ async def execute_plan_prompt_node(
     effort: ReasoningEffort | None = None,
     active_node_context: ActiveNodeContext | None = None,
 ) -> NodeExecutionOutcome:
-    """Раздел 9.1: переводит сессию в `permission_mode="plan"` перед отправкой.
+    """
+    Раздел 9.1: переводит сессию в `permission_mode="plan"` перед отправкой.
 
     Callback сохраняет принятие плана и завершает ход планирования.
     Следующий ход реализует сохранённый план в выбранном режиме разрешений.
@@ -497,6 +499,14 @@ async def execute_plan_prompt_node(
         effort=effort,
         node_type=NodeType.PLAIN_PROMPT,
     )
+    outcome = _plan_implementation_outcome(outcome)
+    if outcome.plan_result is not None:
+        node_log.plan_execution = {**state, "result": outcome.plan_result.model_dump()}
+        await db_session.commit()
+    return outcome
+
+
+def _plan_implementation_outcome(outcome: NodeExecutionOutcome) -> NodeExecutionOutcome:
     if not outcome.success:
         return outcome
     try:
@@ -508,14 +518,12 @@ async def execute_plan_prompt_node(
             is_transient=False,
             error_message="Агент не передал корректный структурированный результат реализации",
         )
-    node_log.plan_execution = {**state, "result": result.model_dump()}
-    await db_session.commit()
     return replace(
         outcome,
-        success=result.status == "completed",
+        success=result.status == PLAN_RESULT_COMPLETED,
         plan_result=result,
         llm_output_text=result.summary,
-        error_message=result.summary if result.status != "completed" else None,
+        error_message=result.summary if result.status != PLAN_RESULT_COMPLETED else None,
         is_transient=False,
     )
 

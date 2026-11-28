@@ -17,6 +17,7 @@ from db.models.enums import (
     UserRole,
 )
 from db.models.users import (
+    MAX_CI_AGENT_MODEL_CHARS,
     MAX_MAX_PARALLEL_TASKS,
     MAX_RETENTION_DAYS,
     MIN_MAX_PARALLEL_TASKS,
@@ -195,5 +196,7 @@ class CiAgentModelUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model: Annotated[
-        str, StringConstraints(strip_whitespace=True), Field(min_length=1, max_length=200)
+        str,
+        StringConstraints(strip_whitespace=True),
+        Field(min_length=1, max_length=MAX_CI_AGENT_MODEL_CHARS),
     ]
