@@ -4,6 +4,7 @@ import {
   Archive,
   CalendarCheck,
   LayoutGrid,
+  MessagesSquare,
   GitBranch,
   BookText,
   Library,
@@ -139,6 +140,7 @@ export function Sidebar({ onNavigate, hideBrand = false, width, compact = false 
       <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3", side, hideBrand && "pt-1")}>
         <nav className="flex flex-col gap-0.5">
           <NavItem to="/" label="Дашборд" icon={LayoutGrid} badge={awaitingCount?.count} compact={compact} />
+          <NavItem to="/chats" label="Чаты" icon={MessagesSquare} compact={compact} />
           <NavItem to="/daily" label="Дейли" icon={CalendarCheck} compact={compact} />
           <NavItem to="/categories" label="Категории" icon={Tags} compact={compact} />
           <NavItem to="/pipelines" label="Пайплайны" icon={GitBranch} compact={compact} />

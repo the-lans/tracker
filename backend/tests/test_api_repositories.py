@@ -20,6 +20,22 @@ if TYPE_CHECKING:
     from httpx import AsyncClient
 
 
+async def test_repository_chat_availability_can_be_changed(authed_client: AsyncClient) -> None:
+    created = await authed_client.post(
+        "/repositories", json={"name": "chat-repo", "git_url": "https://example.com/repo.git"}
+    )
+    assert created.status_code == 201
+    assert created.json()["available_for_chats"] is True
+    repository_id = created.json()["id"]
+    changed = await authed_client.patch(
+        f"/repositories/{repository_id}", json={"available_for_chats": False}
+    )
+    assert changed.status_code == 200
+    assert changed.json()["available_for_chats"] is False
+    fetched = await authed_client.get(f"/repositories/{repository_id}")
+    assert fetched.json()["available_for_chats"] is False
+
+
 async def test_delete_repository_bound_to_active_task_is_rejected(
     authed_client: AsyncClient,
     db_session: AsyncSession,

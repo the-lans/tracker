@@ -746,6 +746,7 @@ export type NodeUpdateRequest = Partial<NodeCreateRequest> & { is_archived?: boo
 // --- Репозитории / шаблоны -----------------------------------------------
 
 export interface Repository {
+  available_for_chats?: boolean;
   test_profile?: TestProfile | null;
   git_credential_id?: string | null;
   id: string;
@@ -757,6 +758,7 @@ export interface Repository {
 }
 
 export interface RepositoryCreateRequest {
+  available_for_chats?: boolean;
   test_profile?: TestProfile | null;
   name: string;
   git_url: string;

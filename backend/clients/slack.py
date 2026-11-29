@@ -1,0 +1,241 @@
+"""Slack Web API от имени подключённого пользователя."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from services.errors import ExternalServiceError
+
+SLACK_API = "https://slack.com/api/"
+TIMEOUT_SECONDS = 20.0
+MAX_FILE_BYTES = 100 * 1024 * 1024
+
+
+class SlackError(ExternalServiceError):
+    """Ответ Slack, который можно безопасно показать без токена и текста переписки."""
+
+    def __init__(self, code: str, *, transient: bool = False, retry_after: int | None = None):
+        super().__init__(f"Ошибка Slack: {code}", is_transient=transient)
+        self.slack_code = code
+        self.retry_after = retry_after
+
+
+class SlackSendUncertain(SlackError):
+    """Slack мог принять сообщение, но клиент не получил достоверного ответа."""
+
+    def __init__(self) -> None:
+        super().__init__("результат отправки неизвестен; проверьте Slack перед повтором")
+
+
+@dataclass(frozen=True, slots=True)
+class SlackIdentity:
+    team_id: str
+    user_id: str
+
+
+def _slack_file_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        return (
+            parts.scheme == "https"
+            and parts.username is None
+            and parts.password is None
+            and parts.port in (None, 443)
+            and (host == "slack.com" or host.endswith(".slack.com"))
+        )
+    except ValueError:
+        return False
+
+
+class SlackClient:
+    def __init__(self, *, token: str, http_client: httpx.AsyncClient) -> None:
+        self._token = token
+        self._client = http_client
+
+    async def call(
+        self, method: str, data: Mapping[str, Any], *, sending: bool = False
+    ) -> dict[str, Any]:
+        for attempt in range(3):
+            try:
+                if sending:
+                    response = await self._client.post(
+                        f"{SLACK_API}{method}",
+                        json=dict(data),
+                        headers={"Authorization": f"Bearer {self._token}"},
+                        follow_redirects=False,
+                    )
+                else:
+                    response = await self._client.get(
+                        f"{SLACK_API}{method}",
+                        params=dict(data),
+                        headers={"Authorization": f"Bearer {self._token}"},
+                        follow_redirects=False,
+                    )
+            except httpx.TransportError as exc:
+                if sending:
+                    raise SlackSendUncertain() from exc
+                raise SlackError("сервис недоступен", transient=True) from exc
+            if response.status_code != 429 or sending or attempt == 2:
+                break
+            retry = response.headers.get("Retry-After", "")
+            await asyncio.sleep(min(int(retry), 120) if retry.isdigit() else 1)
+        if response.status_code == 429:
+            raw = response.headers.get("Retry-After", "")
+            raise SlackError(
+                "превышен лимит запросов",
+                transient=True,
+                retry_after=int(raw) if raw.isdigit() else None,
+            )
+        if response.status_code >= 500 and sending:
+            raise SlackSendUncertain()
+        if response.status_code >= 400:
+            raise SlackError(f"HTTP {response.status_code}", transient=response.status_code >= 500)
+        try:
+            body = response.json()
+        except ValueError as exc:
+            if sending:
+                raise SlackSendUncertain() from exc
+            raise SlackError("некорректный ответ", transient=True) from exc
+        if not isinstance(body, dict) or not isinstance(body.get("ok"), bool):
+            if sending:
+                raise SlackSendUncertain()
+            raise SlackError("некорректный ответ", transient=True)
+        if not body["ok"]:
+            code = body.get("error")
+            if sending and code in {"fatal_error", "internal_error", "request_timeout"}:
+                raise SlackSendUncertain()
+            raise SlackError(code if isinstance(code, str) else "неизвестная ошибка")
+        return body
+
+    async def identity(self) -> SlackIdentity:
+        data = await self.call("auth.test", {})
+        team, user = data.get("team_id"), data.get("user_id")
+        if not isinstance(team, str) or not isinstance(user, str):
+            raise SlackError("неполный ответ auth.test")
+        return SlackIdentity(team_id=team, user_id=user)
+
+    async def messages(
+        self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Загружает все страницы истории диалога или ответов треда."""
+        method = "conversations.replies" if thread_ts else "conversations.history"
+        params: dict[str, Any] = {"channel": channel, "limit": 100}
+        if thread_ts:
+            params["ts"] = thread_ts
+        if oldest:
+            params["oldest"] = oldest
+        messages: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        while True:
+            data = await self.call(method, params)
+            items = data.get("messages")
+            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                raise SlackError("некорректный список сообщений")
+            messages.extend(items)
+            metadata = data.get("response_metadata") or {}
+            cursor = metadata.get("next_cursor", "") if isinstance(metadata, dict) else ""
+            if not cursor:
+                return messages
+            if not isinstance(cursor, str) or cursor in seen:
+                raise SlackError("некорректный курсор страниц")
+            seen.add(cursor)
+            params["cursor"] = cursor
+
+    async def direct_conversations(self) -> list[dict[str, Any]]:
+        """Личные и групповые диалоги пользователя с обработкой всех страниц."""
+        params: dict[str, Any] = {"types": "im,mpim", "exclude_archived": "true", "limit": 200}
+        result: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        while True:
+            data = await self.call("conversations.list", params)
+            channels = data.get("channels")
+            if not isinstance(channels, list) or not all(
+                isinstance(item, dict) for item in channels
+            ):
+                raise SlackError("некорректный список диалогов")
+            result.extend(channels)
+            metadata = data.get("response_metadata") or {}
+            cursor = metadata.get("next_cursor", "") if isinstance(metadata, dict) else ""
+            if not cursor:
+                return result
+            if not isinstance(cursor, str) or cursor in seen:
+                raise SlackError("некорректный курсор диалогов")
+            seen.add(cursor)
+            params["cursor"] = cursor
+
+    async def search_mentions(self, user_id: str, *, after_date: str) -> list[dict[str, Any]]:
+        """Восстановление упоминаний после потери доставки Events API."""
+        page = 1
+        result: list[dict[str, Any]] = []
+        while True:
+            data = await self.call(
+                "search.messages",
+                {
+                    "query": f"<@{user_id}> after:{after_date}",
+                    "count": 100,
+                    "page": page,
+                    "sort": "timestamp",
+                    "sort_dir": "asc",
+                },
+            )
+            matches = data.get("messages")
+            if not isinstance(matches, dict) or not isinstance(matches.get("matches"), list):
+                raise SlackError("некорректные результаты поиска")
+            items = matches["matches"]
+            if not all(isinstance(item, dict) for item in items):
+                raise SlackError("некорректные результаты поиска")
+            result.extend(items)
+            paging = matches.get("paging")
+            if not isinstance(paging, dict) or not isinstance(paging.get("pages"), int):
+                raise SlackError("Slack не вернул число страниц поиска")
+            if page >= paging["pages"]:
+                return result
+            page += 1
+
+    async def send(self, *, channel: str, text: str, thread_ts: str | None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"channel": channel, "text": text}
+        if thread_ts:
+            payload["thread_ts"] = thread_ts
+        result = await self.call("chat.postMessage", payload, sending=True)
+        if not isinstance(result.get("ts"), str) or not isinstance(result.get("channel"), str):
+            raise SlackSendUncertain()
+        return result
+
+    async def download(self, url: str, *, max_bytes: int = MAX_FILE_BYTES) -> bytes:
+        """Не отправляет токен на внешние хосты и не следует перенаправлениям."""
+        if not _slack_file_url(url):
+            raise SlackError("внешнее вложение нельзя скачать с токеном Slack")
+        try:
+            async with self._client.stream(
+                "GET",
+                url,
+                headers={"Authorization": f"Bearer {self._token}"},
+                follow_redirects=False,
+            ) as response:
+                if response.status_code != 200:
+                    raise SlackError(f"файл недоступен (HTTP {response.status_code})")
+                length = response.headers.get("content-length", "")
+                if length.isdigit() and int(length) > max_bytes:
+                    raise SlackError("файл превышает допустимый размер")
+                result = bytearray()
+                async for chunk in response.aiter_bytes():
+                    result.extend(chunk)
+                    if len(result) > max_bytes:
+                        raise SlackError("файл превышает допустимый размер")
+                return bytes(result)
+        except httpx.TransportError as exc:
+            raise SlackError("не удалось скачать файл", transient=True) from exc
+
+
+@asynccontextmanager
+async def open_slack_client(token: str) -> AsyncIterator[SlackClient]:
+    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
+        yield SlackClient(token=token, http_client=client)

@@ -21,6 +21,7 @@ class RepositoryCreateRequest(BaseModel):
     default_branch: str = DEFAULT_REPOSITORY_BRANCH
     default_template_id: uuid.UUID | None = None
     git_credential_id: uuid.UUID | None = None
+    available_for_chats: bool = True
 
     test_profile: TestProfile | None = None
 
@@ -33,6 +34,7 @@ class RepositoryUpdateRequest(BaseModel):
     default_branch: str | None = None
     default_template_id: uuid.UUID | None = None
     git_credential_id: uuid.UUID | None = None
+    available_for_chats: bool | None = None
 
     test_profile: TestProfile | None = None
 
@@ -46,6 +48,7 @@ class RepositoryResponse(BaseModel):
     default_branch: str
     default_template_id: uuid.UUID | None
     git_credential_id: uuid.UUID | None
+    available_for_chats: bool
 
     test_profile: TestProfile | None = None
 

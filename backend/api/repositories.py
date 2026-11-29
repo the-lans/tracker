@@ -66,6 +66,7 @@ async def create_repository(
         default_branch=validate_branch_name(body.default_branch),
         default_template_id=body.default_template_id,
         git_credential_id=body.git_credential_id,
+        available_for_chats=body.available_for_chats,
         test_profile=body.test_profile.model_dump() if body.test_profile else None,
     )
     db_session.add(repository)
@@ -139,6 +140,8 @@ async def update_repository(
         repository.git_url = validate_git_url(body.git_url)
     if body.default_branch is not None:
         repository.default_branch = validate_branch_name(body.default_branch)
+    if body.available_for_chats is not None:
+        repository.available_for_chats = body.available_for_chats
     if (
         "default_template_id" in body.model_fields_set
         and body.default_template_id != repository.default_template_id
