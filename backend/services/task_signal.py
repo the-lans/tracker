@@ -87,8 +87,7 @@ async def subscribe_task_signal(
         yield TaskSignalSubscription(pubsub, task_id)
     finally:
         await pubsub.unsubscribe(channel)
-        # redis-py: PubSub.aclose без аннотаций типов.
-        await pubsub.aclose()  # type: ignore[no-untyped-call]
+        await pubsub.aclose()
 
 
 async def wait_for_task_signal(

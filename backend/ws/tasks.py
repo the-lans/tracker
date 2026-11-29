@@ -152,8 +152,7 @@ async def stream_task_events(
                 await send({"type": OUTPUT_DELTA_EVENT, **delta})
     finally:
         await pubsub.unsubscribe()
-        # redis-py: PubSub.aclose без аннотаций типов.
-        await pubsub.aclose()  # type: ignore[no-untyped-call]
+        await pubsub.aclose()
 
 
 async def _wait_for_disconnect(websocket: WebSocket) -> None:

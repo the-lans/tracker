@@ -11,20 +11,20 @@ dependencies = [
     "alembic==1.20.1",
     "celery==5.7.0",
     # Redis-транспорт Kombu импортирует packaging во время работы.
-    "packaging==26.3",
-    "redis==8.1.0",
+    "packaging==26.4",
+    "redis==8.2.0",
     "structlog==26.1.0",
-    "claude-agent-sdk==0.2.185",
+    "claude-agent-sdk==0.2.189",
     "cryptography==50.0.2",
-    "httpx==0.28.1",
+    "httpx==0.29.0",
     "croniter==7.0.0",
-    "google-auth==2.62.2",
+    "google-auth==2.63.1",
     "requests==2.34.2",
     "pywebpush==2.5.0",
     "asyncssh==2.24.1",
     # Раздел 20.4: бэкап в S3-совместимое хранилище.
-    "boto3==1.44.6",
-    "pyyaml==6.0.3",
+    "boto3==1.44.12",
+    "pyyaml==6.0.4",
 ]
 
 [project.optional-dependencies]
@@ -35,8 +35,8 @@ dev = [
     "ruff==0.17.6",
     "mypy==2.4.1",
     # Типы парсера Compose-профиля.
-    "types-PyYAML==6.0.12.20261113",
-    "boto3-stubs[s3]==1.44.6",
+    "types-PyYAML==6.0.12.20261122",
+    "boto3-stubs[s3]==1.44.12",
     # Известные уязвимости зависимостей (`make audit`, .github/workflows/security.yml).
     "pip-audit==2.10.1",
 ]

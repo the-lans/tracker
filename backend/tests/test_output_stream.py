@@ -36,7 +36,7 @@ class TestOutputPublisher:
                 messages.append(json.loads(message["data"]))
                 break
             await asyncio.sleep(0)
-        await pubsub.aclose()  # type: ignore[no-untyped-call]
+        await pubsub.aclose()
 
         assert messages == [{"node_log_id": str(node_log_id), "text": "фрагмент"}]
 
