@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from db.models.backups import BackupRun
 from db.models.categories import TaskCategory, TaskCategoryLibraryPrompt
+from db.models.chats import Chat, ChatMessage, SlackConnection, SlackEvent
 from db.models.daily import (
     DailyEvent,
     DailyPlan,
@@ -42,6 +43,10 @@ from db.models.twg import TwgConnection
 from db.models.users import AllowedEmail, User
 
 __all__ = [
+    "Chat",
+    "ChatMessage",
+    "SlackConnection",
+    "SlackEvent",
     "TwgConnection",
     "TestRun",
     "AllowedEmail",

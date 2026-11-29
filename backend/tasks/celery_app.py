@@ -38,7 +38,14 @@ celery_app = Celery(
     broker=os.environ["REDIS_URL"],
     backend=os.environ["REDIS_URL"],
     # Модули с задачами: без них воркер не знает ни одной задачи.
-    include=["tasks.session_worker", "tasks.periodic", "tasks.jira_attachments", "tasks.test_runs"],
+    include=[
+        "tasks.session_worker",
+        "tasks.chat_generation",
+        "tasks.periodic",
+        "tasks.jira_attachments",
+        "tasks.test_runs",
+        "tasks.slack",
+    ],
 )
 
 celery_app.conf.update(
@@ -52,6 +59,7 @@ celery_app.conf.update(
         "execute_test_run": {"queue": "tests"},
         "cleanup_test_run": {"queue": "tests"},
         "run_task_session": {"queue": SESSIONS_QUEUE},
+        "generate_chat_reply": {"queue": SESSIONS_QUEUE},
         BACKUP_TO_S3: {"queue": BACKUPS_QUEUE},
         VERIFY_S3_BACKUP: {"queue": BACKUPS_QUEUE},
     },

@@ -431,6 +431,53 @@ def purge_orphaned_docker_containers() -> None:
     _run_periodic("purge_orphaned_docker_containers", body)
 
 
+@celery_app.task(name="recover_chats")
+def recover_chats() -> None:
+    async def body(_db_session: AsyncSession) -> None:
+        from tasks.chat_generation import recover_chat_generations
+        from tasks.slack import recover_slack_events
+
+        await recover_slack_events()
+        await recover_chat_generations()
+
+    _run_periodic("recover_chats", body)
+
+
+@celery_app.task(name="refresh_chat_repositories")
+def refresh_chat_repositories() -> None:
+    async def body(db_session: AsyncSession) -> None:
+        from services.chat_workspace import refresh_enabled_repositories
+
+        async with redis_connection() as redis:
+            await refresh_enabled_repositories(db_session, redis)
+
+    _run_periodic("refresh_chat_repositories", body)
+
+
+@celery_app.task(name="purge_chat_snapshots")
+def purge_chat_snapshots() -> None:
+    async def body(db_session: AsyncSession) -> None:
+        from services.chat_retention import (
+            SNAPSHOT_RETENTION_DAYS,
+            purge_old_chats,
+            retention_days,
+        )
+        from services.chat_retention import (
+            purge_chat_snapshots as purge,
+        )
+
+        now = datetime.now(UTC)
+        count = await purge(
+            db_session,
+            now=now,
+            retention_days=retention_days("CHAT_SNAPSHOT_RETENTION_DAYS", SNAPSHOT_RETENTION_DAYS),
+        )
+        artifacts, chats = await purge_old_chats(db_session, now=now)
+        logger.info("chat_data_purged", snapshots=count, artifacts=artifacts, chats=chats)
+
+    _run_periodic("purge_chat_snapshots", body)
+
+
 @celery_app.task(name="purge_orphaned_playwright_processes")
 def purge_orphaned_playwright_processes() -> None:
     async def body(_db_session: AsyncSession) -> None:

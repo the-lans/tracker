@@ -1,0 +1,316 @@
+"""Идемпотентная обработка полученных событий Slack."""
+
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from clients.slack import SlackClient, SlackError
+from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackConnection
+from services.task_artifacts import resolve_user_files_root
+
+_SLACK_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_TIMESTAMP = re.compile(r"^\d{1,16}(?:\.\d{1,6})?$")
+MISSING_SLACK_CONTENT = "Сообщение недоступно в Slack"
+
+
+def _timestamp(value: Any) -> Decimal | None:
+    if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
+        return None
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        return None
+
+
+def _id(value: Any) -> str | None:
+    return value if isinstance(value, str) and _SLACK_ID.fullmatch(value) else None
+
+
+def _mentioned(text: str, user_id: str) -> bool:
+    return bool(re.search(r"<@" + re.escape(user_id) + r"(?:\|[^>]*)?>", text))
+
+
+def chat_artifact_dir(chat_id: uuid.UUID) -> Path:
+    return resolve_user_files_root() / "chats" / str(chat_id)
+
+
+async def direct_history(
+    client: SlackClient, channel: str, *, oldest: str | None = None
+) -> list[dict[str, Any]]:
+    """История ЛС вместе с ответами внутри её тредов."""
+    messages = (
+        await client.messages(channel, oldest=oldest) if oldest else await client.messages(channel)
+    )
+    result = list(messages)
+    for message in messages:
+        ts, count = message.get("ts"), message.get("reply_count")
+        if _timestamp(ts) is not None and isinstance(count, int) and count > 0:
+            result.extend(await client.messages(channel, thread_ts=ts))
+    return result
+
+
+async def _attachments(
+    client: SlackClient, chat: Chat, items: Any, expired: dict[str, dict[str, str]]
+) -> list[dict[str, str]]:
+    if not isinstance(items, list):
+        return []
+    result = []
+    for item in items:
+        if not isinstance(item, dict) or not (file_id := _id(item.get("id"))):
+            continue
+        if file_id in expired:
+            result.append(expired[file_id])
+            continue
+        name = str(item.get("name") or "file")[:200]
+        # Имя Slack — только подпись; путь строится из проверенного file ID.
+        suffix = Path(name).suffix[:16]
+        suffix = suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,15}", suffix) else ""
+        relative = f"slack/{file_id}{suffix}"
+        directory = chat_artifact_dir(chat.id)
+        target = directory / relative
+        entry = {"id": file_id, "name": name, "path": relative, "status": "available"}
+        if not target.is_file():
+            url = item.get("url_private_download") or item.get("url_private")
+            if not isinstance(url, str):
+                entry.update(status="unavailable", error="Slack не предоставил адрес файла")
+            else:
+                try:
+                    data = await client.download(url)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+                    try:
+                        temporary.write_bytes(data)
+                        temporary.replace(target)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                except (SlackError, OSError) as exc:
+                    entry.update(status="unavailable", error=str(exc))
+        result.append(entry)
+    return result
+
+
+async def _save_message(
+    db: AsyncSession,
+    client: SlackClient,
+    chat: Chat,
+    item: dict[str, Any],
+    *,
+    revision: str | None = None,
+) -> bool:
+    ts = item.get("ts")
+    timestamp = _timestamp(ts)
+    if timestamp is None:
+        return False
+    text = item.get("text")
+    author = _id(item.get("user")) or _id(item.get("bot_id")) or "Slack"
+    edited = item.get("edited")
+    modified = edited.get("ts") if isinstance(edited, dict) else None
+    version = _timestamp(revision) or _timestamp(modified) or timestamp
+    previous = await db.scalar(
+        sa.select(ChatMessage.attachments).where(
+            ChatMessage.chat_id == chat.id, ChatMessage.slack_ts == ts
+        )
+    )
+    expired = {
+        entry["id"]: entry
+        for entry in previous or []
+        if entry.get("status") == "expired" and "id" in entry
+    }
+    attachments = await _attachments(client, chat, item.get("files"), expired)
+    values = {
+        "id": uuid.uuid4(),
+        "chat_id": chat.id,
+        "content": text if isinstance(text, str) else "",
+        "author": author,
+        "slack_ts": ts,
+        "slack_revision": version,
+        "created_at": datetime.fromtimestamp(float(timestamp), tz=UTC),
+        "attachments": attachments,
+        "deleted": False,
+    }
+    stmt = insert(ChatMessage).values(**values)
+    result = await db.scalar(
+        stmt.on_conflict_do_update(
+            constraint="uq_chat_messages_slack_ts",
+            set_={
+                "content": stmt.excluded.content,
+                "author": stmt.excluded.author,
+                "attachments": stmt.excluded.attachments,
+                "slack_revision": stmt.excluded.slack_revision,
+                "deleted": False,
+            },
+            where=sa.and_(
+                sa.or_(
+                    ChatMessage.slack_revision.is_(None),
+                    ChatMessage.slack_revision < version,
+                    sa.and_(
+                        ChatMessage.slack_revision == version,
+                        sa.or_(
+                            ChatMessage.deleted.is_(False),
+                            ChatMessage.content == MISSING_SLACK_CONTENT,
+                        ),
+                    ),
+                ),
+                sa.or_(
+                    ChatMessage.content.is_distinct_from(stmt.excluded.content),
+                    ChatMessage.author.is_distinct_from(stmt.excluded.author),
+                    ChatMessage.attachments.is_distinct_from(stmt.excluded.attachments),
+                    ChatMessage.slack_revision.is_distinct_from(stmt.excluded.slack_revision),
+                    ChatMessage.deleted.is_(True),
+                ),
+            ),
+        ).returning(ChatMessage.id)
+    )
+    return result is not None
+
+
+async def process_event(
+    db: AsyncSession, client: SlackClient, *, connection: SlackConnection, payload: dict[str, Any]
+) -> None:
+    event = payload.get("event")
+    if not isinstance(event, dict) or event.get("type") != "message":
+        return
+    subtype = event.get("subtype")
+    if subtype not in (None, "file_share", "message_changed", "message_deleted"):
+        return
+    channel = _id(event.get("channel"))
+    if channel is None:
+        return
+    changed = event.get("message")
+    item = changed if subtype == "message_changed" and isinstance(changed, dict) else event
+    ts = event.get("deleted_ts") if subtype == "message_deleted" else item.get("ts")
+    if _timestamp(ts) is None:
+        return
+    if subtype == "message_deleted":
+        version = _timestamp(event.get("event_ts")) or _timestamp(ts)
+        # Событие удаления обычно не содержит thread_ts. Находим сообщение
+        # среди уже привязанных тредов канала, а не считаем его корнем треда.
+        owned_chat_ids = list(
+            (
+                await db.scalars(
+                    sa.select(Chat.id)
+                    .where(
+                        Chat.user_id == connection.user_id,
+                        Chat.slack_team_id == connection.team_id,
+                        Chat.slack_channel_id == channel,
+                    )
+                    .order_by(Chat.id)
+                    .with_for_update()
+                )
+            ).all()
+        )
+        changed = await db.scalars(
+            sa.update(ChatMessage)
+            .where(
+                ChatMessage.chat_id.in_(owned_chat_ids),
+                ChatMessage.slack_ts == ts,
+                sa.or_(ChatMessage.slack_revision.is_(None), ChatMessage.slack_revision < version),
+            )
+            .values(content="Сообщение удалено в Slack", deleted=True, slack_revision=version)
+            .returning(ChatMessage.chat_id)
+        )
+        changed_chat_ids = list(changed)
+        if changed_chat_ids:
+            await db.execute(
+                sa.update(Chat)
+                .where(Chat.id.in_(changed_chat_ids))
+                .values(updated_at=datetime.now(UTC))
+            )
+        return
+    channel_type = event.get("channel_type") or item.get("channel_type")
+    direct = channel.startswith("D") or channel_type in ("im", "mpim")
+    if not direct and not channel_type:
+        # Изменения сообщения могут приходить без channel_type; групповой ЛС
+        # имеет ID с префиксом G, как и приватный канал.
+        direct = bool(
+            await db.scalar(
+                sa.select(
+                    sa.exists().where(
+                        Chat.user_id == connection.user_id,
+                        Chat.slack_team_id == connection.team_id,
+                        Chat.slack_channel_id == channel,
+                        Chat.slack_thread_ts == "",
+                    )
+                )
+            )
+        )
+    thread = item.get("thread_ts") or event.get("thread_ts") or ts
+    if not isinstance(thread, str) or _timestamp(thread) is None:
+        return
+    # ЛС — один чат; каналы — отдельный чат для каждого треда.
+    thread_key = "" if direct else thread
+    stmt = sa.select(Chat).where(
+        Chat.user_id == connection.user_id,
+        Chat.slack_team_id == connection.team_id,
+        Chat.slack_channel_id == channel,
+        Chat.slack_thread_ts == thread_key,
+    )
+    # Очистка и обработка события не должны одновременно менять файлы чата.
+    chat = await db.scalar(stmt.with_for_update())
+    created = False
+    if chat is None:
+        text = item.get("text")
+        expired_thread = (
+            await db.get(
+                ExpiredSlackThread, (connection.user_id, connection.team_id, channel, thread_key)
+            )
+            if not direct
+            else None
+        )
+        if (
+            not direct
+            and (not isinstance(text, str) or not _mentioned(text, connection.slack_user_id))
+            and expired_thread is None
+        ):
+            return
+        title = (f"Slack {channel}: " + (text if isinstance(text, str) else "Личные сообщения"))[
+            :200
+        ]
+        values = {
+            "id": uuid.uuid4(),
+            "user_id": connection.user_id,
+            "title": title,
+            "draft": "",
+            "slack_team_id": connection.team_id,
+            "slack_channel_id": channel,
+            "slack_thread_ts": thread_key,
+            "slack_channel_type": str(channel_type or "")[:16],
+        }
+        new = await db.scalar(
+            insert(Chat)
+            .values(**values)
+            .on_conflict_do_nothing(constraint="uq_chats_slack_thread")
+            .returning(Chat.id)
+        )
+        chat = await db.scalar(stmt.with_for_update())
+        if chat is None:
+            raise RuntimeError("Не удалось создать чат Slack")
+        if new is not None:
+            created = True
+            if expired_thread is not None:
+                await db.delete(expired_thread)
+            history = (
+                await direct_history(client, channel)
+                if direct
+                else await client.messages(channel, thread_ts=thread_key)
+            )
+            for historic in history:
+                await _save_message(db, client, chat, historic)
+    changed_message = await _save_message(
+        db,
+        client,
+        chat,
+        item,
+        revision=event.get("event_ts") if subtype == "message_changed" else None,
+    )
+    if created or changed_message:
+        chat.updated_at = datetime.now(UTC)

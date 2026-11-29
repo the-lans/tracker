@@ -850,7 +850,9 @@ _clear_maintenance_flag() {
 
 _live_session_count() {
   # to_jsonb сохраняет совместимость с версией БД до добавления chat_active.
-  local query="SELECT count(*) FROM tasks WHERE status IN (${LIVE_SESSION_STATUSES}) OR to_jsonb(tasks)->>'chat_active' = 'true'"
+  # query_to_xml разбирает запрос чатов только если таблица уже существует:
+  # установщик также обновляет базы, в которых раздела чатов ещё нет.
+  local query="SELECT (SELECT count(*) FROM tasks WHERE status IN (${LIVE_SESSION_STATUSES}) OR to_jsonb(tasks)->>'chat_active' = 'true') + CASE WHEN to_regclass('public.chats') IS NULL THEN 0 ELSE COALESCE((xpath('/row/count/text()', query_to_xml('SELECT count(*) AS count FROM public.chats WHERE generation_status = ''running''', false, true, '')))[1]::text::bigint, 0) END"
   ( cd "${INSTALL_DIR}" \
     && docker compose exec -T postgres \
       sh -c 'psql -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "${query}" )
