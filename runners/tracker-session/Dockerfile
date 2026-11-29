@@ -6,7 +6,7 @@
 # тегами, dependabot (docker) обновляет их вместе с базовым образом.
 FROM golang:1.27.4-bookworm AS go
 FROM golangci/golangci-lint:v2.15.0 AS golangci-lint
-FROM ghcr.io/astral-sh/uv:0.13.9 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
 
 FROM python:3.12-slim
 
