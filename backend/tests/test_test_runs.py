@@ -339,6 +339,38 @@ class TestComposeIsolation:
 
 
 class TestAgentChecks:
+    async def test_direct_environment_is_scoped_to_current_task(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task, _ = configured_task
+        tools: dict[str, Any] = {}
+        prepared: list[tuple[uuid.UUID, str]] = []
+
+        def capture(**kwargs: Any) -> Any:
+            tools.update({item.name: item for item in kwargs["tools"]})
+            return create_sdk_mcp_server(**kwargs)
+
+        def prepare(task_id: uuid.UUID, services: str) -> dict[str, Any]:
+            prepared.append((task_id, services))
+            return {"services": services}
+
+        monkeypatch.setattr(test_agent, "create_sdk_mcp_server", capture)
+        monkeypatch.setattr(test_agent, "prepare_environment", prepare)
+        monkeypatch.setattr(
+            test_agent,
+            "async_session_factory",
+            _non_closing_session_factory(db_session),
+        )
+        await test_agent.build_test_tools(task)
+        result = await tools["prepare_environment"].handler(
+            {"services": "mysql", "task_id": str(uuid.uuid4())},
+        )
+        assert not result["is_error"], result
+        assert prepared == [(task.id, "mysql")]
+
     async def test_mcp_scopes_runs_to_task(
         self,
         configured_task: tuple[Task, Repository],
