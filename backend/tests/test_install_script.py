@@ -55,6 +55,7 @@ _SYSTEM_TOOLS = (
     "cp",
     "rm",
     "chmod",
+    "install",
     "mktemp",
     "find",
     "sort",
@@ -218,6 +219,9 @@ def install_dir(tmp_path: Path) -> Path:
     directory = tmp_path / "opt-tracker"
     (directory / ".git").mkdir(parents=True)
     (directory / ".env.example").write_text("CLIPROXY_VERSION=v8.0.48\nCLIPROXY_API_KEY=\n")
+    helper = directory / "backend/services/session_test_environment.py"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("# test environment operator utility\n")
     return directory
 
 
@@ -1491,3 +1495,18 @@ class TestCleanupTimer:
         assert not any(call.startswith("systemctl") for call in _calls(stubs))
         assert _prune_calls(stubs)[-len(_CLEANUP_DOCKER_CALLS) :] == list(_CLEANUP_DOCKER_CALLS)
         assert "Обновление завершено" in result.stdout
+
+
+class TestTestEnvironmentUtility:
+    def test_installs_operator_copy(self, stubs: Path, install_dir: Path) -> None:
+        (install_dir / ".env").write_text(_installed_env())
+        result = _run_bash(
+            f'source "{_INSTALL_SCRIPT}" && step_build_images',
+            stubs=stubs,
+            install_dir=install_dir,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        source = install_dir / "backend/services/session_test_environment.py"
+        target = install_dir / ".deploy/session_test_environment.py"
+        assert target.read_bytes() == source.read_bytes()
+        assert target.stat().st_mode & 0o777 == 0o755

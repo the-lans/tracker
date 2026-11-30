@@ -30,14 +30,14 @@ COPY --from=test-python /usr/local/lib/libpython3.14.so* /usr/local/lib/
 RUN ldconfig
 COPY --from=go /tools/gocover-cobertura /usr/local/bin/gocover-cobertura
 COPY --from=go /usr/local/go /usr/local/go
-COPY --from=golangci-lint /usr/bin/golangci-lint /usr/local/bin/golangci-lint
+COPY --from=golangci-lint /usr/bin/golangci-lint /usr/local/bin/golangci-lint-v2
 COPY --from=uv /uv /uvx /usr/local/bin/
 ENV PATH="/usr/local/go/bin:${PATH}" GOPATH=/tmp/go GOCACHE=/tmp/go-cache
 
 # CLI — тот, что встроен в claude-agent-sdk той же версии, что у воркера
 # (backend/pyproject.toml; совпадение проверяет tests/test_session_container.py).
 ARG CLAUDE_AGENT_SDK_VERSION=0.2.189
-RUN pip install --no-cache-dir "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" \
+RUN pip install --no-cache-dir "PyYAML==6.0.3" "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" \
     && ln -s "$(python -c 'import claude_agent_sdk, pathlib; print(pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude")')" /usr/local/bin/claude
 
 WORKDIR /tmp
@@ -49,4 +49,5 @@ ENV TWG_AGENT_DEFAULTS=1 TWG_CONFIG_DIR=/tmp/twg
 
 # Project dependencies stay isolated and are installed from each repository lockfile.
 COPY prepare-python /usr/local/bin/tracker-prepare-python
-RUN chmod 755 /usr/local/bin/tracker-prepare-python
+COPY golangci-lint /usr/local/bin/golangci-lint
+RUN chmod 755 /usr/local/bin/tracker-prepare-python /usr/local/bin/golangci-lint

@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Run v1 YAML configurations through the official migrator without editing the repository."""
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import yaml
+
+BINARY = "/usr/local/bin/golangci-lint-v2"
+
+
+def main():
+    args = sys.argv[1:]
+    if (
+        not args
+        or args[0] != "run"
+        or any(x in args for x in ["--help", "-h", "--no-config"])
+    ):
+        return subprocess.call([BINARY, *args])
+    config = None
+    index = None
+    for i, arg in enumerate(args):
+        if arg in ("-c", "--config") and i + 1 < len(args):
+            config, index = Path(args[i + 1]), i
+            break
+        if arg.startswith("--config="):
+            config, index = Path(arg.split("=", 1)[1]), i
+            break
+    if config is None:
+        config = next(
+            (
+                p / name
+                for p in [Path.cwd(), *Path.cwd().parents]
+                for name in [".golangci.yml", ".golangci.yaml"]
+                if (p / name).is_file()
+            ),
+            None,
+        )
+    if config is None or config.suffix not in (".yml", ".yaml"):
+        return subprocess.call([BINARY, *args])
+    try:
+        original = yaml.safe_load(config.read_text())
+    except (OSError, yaml.YAMLError):
+        return subprocess.call([BINARY, *args])
+    if not isinstance(original, dict) or str(original.get("version", "1")) not in (
+        "",
+        "1",
+    ):
+        return subprocess.call([BINARY, *args])
+    with tempfile.TemporaryDirectory(prefix="tracker-golangci-") as directory:
+        source = Path(directory) / ".golangci.yml"
+        shutil.copyfile(config, source)
+        migrated = subprocess.run(
+            [BINARY, "migrate", "--config", str(source), "--format", "json"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if migrated.returncode:
+            sys.stderr.write(migrated.stdout + migrated.stderr)
+            return migrated.returncode
+        target = Path(directory) / ".golangci.json"
+        converted = json.loads(target.read_text())
+        # v1 resolves paths from the working directory; v2 defaults to its config directory.
+        converted.setdefault("run", {})["relative-path-mode"] = "wd"
+        target.write_text(json.dumps(converted))
+        if index is not None:
+            count = 1 if args[index].startswith("--config=") else 2
+            del args[index : index + count]
+        if not any(x == "--timeout" or x.startswith("--timeout=") for x in args):
+            timeout = (original.get("run") or {}).get("timeout", "1m")
+            args += ["--timeout", str(timeout)]
+        print(
+            f"Using temporary golangci-lint v2 configuration migrated from {config}",
+            file=sys.stderr,
+        )
+        return subprocess.call([BINARY, *args, "--config", str(target)])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

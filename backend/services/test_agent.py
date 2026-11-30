@@ -70,8 +70,7 @@ from services.session_test_environment import (
     EnvironmentError as TestEnvironmentError,
 )
 from services.session_test_environment import (
-    cleanup_environment,
-    prepare_environment,
+    run_environment_operation,
 )
 from services.system_settings import get_llm_week_threshold
 from services.task_artifacts import task_artifacts_dir
@@ -129,14 +128,9 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                                 "Подготовка или очистка тестового окружения уже идёт"
                             )
                         if name == "prepare_environment":
-                            payload = await asyncio.to_thread(
-                                prepare_environment,
-                                task_id,
-                                args["services"],
-                            )
+                            payload = await run_environment_operation(task_id, args["services"])
                             return response(payload)
-                        await asyncio.to_thread(cleanup_environment, task_id)
-                        return response({"cleanup_status": "done"})
+                        return response(await run_environment_operation(task_id))
                 if name == "profiles":
                     repositories = list(
                         (

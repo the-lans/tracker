@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -18,7 +20,7 @@ from db.models.enums import RepositoryRole
 from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
-from services import test_agent, test_runs
+from services import session_test_environment, test_agent, test_runs
 from services.ci_turn_gate import reservation_key, reservations
 from services.errors import ConflictError, ValidationError
 from services.test_profile import detect_directory
@@ -339,6 +341,51 @@ class TestComposeIsolation:
 
 
 class TestAgentChecks:
+    async def test_environment_lock_survives_cancellation(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task, _ = configured_task
+        tools: dict[str, Any] = {}
+        entered = asyncio.Event()
+        release = threading.Event()
+        cleaned: list[uuid.UUID] = []
+        loop = asyncio.get_running_loop()
+
+        def capture(**kwargs: Any) -> Any:
+            tools.update({item.name: item for item in kwargs["tools"]})
+            return create_sdk_mcp_server(**kwargs)
+
+        def prepare(task_id: uuid.UUID, services: str, **kwargs: Any) -> dict[str, Any]:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10)
+            raise session_test_environment.EnvironmentError("cancelled")
+
+        monkeypatch.setattr(test_agent, "create_sdk_mcp_server", capture)
+        monkeypatch.setattr(
+            test_agent, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(session_test_environment, "prepare_environment", prepare)
+        monkeypatch.setattr(session_test_environment, "cleanup_environment", cleaned.append)
+        await test_agent.build_test_tools(task)
+        work = asyncio.create_task(tools["prepare_environment"].handler({"services": "mysql"}))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            work.cancel()
+            await asyncio.sleep(0)
+            result = await tools["cleanup_environment"].handler({})
+            assert result["is_error"], result
+            assert cleaned == []
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+        result = await tools["cleanup_environment"].handler({})
+        assert not result["is_error"], result
+        assert cleaned == [task.id]
+
     async def test_direct_environment_is_scoped_to_current_task(
         self,
         configured_task: tuple[Task, Repository],
@@ -353,12 +400,12 @@ class TestAgentChecks:
             tools.update({item.name: item for item in kwargs["tools"]})
             return create_sdk_mcp_server(**kwargs)
 
-        def prepare(task_id: uuid.UUID, services: str) -> dict[str, Any]:
+        async def prepare(task_id: uuid.UUID, services: str) -> dict[str, Any]:
             prepared.append((task_id, services))
             return {"services": services}
 
         monkeypatch.setattr(test_agent, "create_sdk_mcp_server", capture)
-        monkeypatch.setattr(test_agent, "prepare_environment", prepare)
+        monkeypatch.setattr(test_agent, "run_environment_operation", prepare)
         monkeypatch.setattr(
             test_agent,
             "async_session_factory",

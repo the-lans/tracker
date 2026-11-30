@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import runpy
 import subprocess
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -43,7 +45,7 @@ class TestDirectEnvironment:
             return ""
 
         monkeypatch.setattr(env, "docker", docker)
-        monkeypatch.setattr(env, "connect_sessions", lambda task_id: None)
+        monkeypatch.setattr(env, "connect_sessions", lambda *args: None)
         monkeypatch.setattr(
             env.subprocess,
             "run",
@@ -68,7 +70,7 @@ class TestDirectEnvironment:
         calls: list[tuple[str, ...]] = []
         monkeypatch.setattr(env, "inspect_owned", lambda *a: {"State": {"Running": True}})
         monkeypatch.setattr(env, "docker", lambda *a, **kw: calls.append(a) or "")
-        monkeypatch.setattr(env, "connect_sessions", lambda task_id: None)
+        monkeypatch.setattr(env, "connect_sessions", lambda *args: None)
         monkeypatch.setattr(
             env.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0)
         )
@@ -157,3 +159,198 @@ class TestEnvironmentFailures:
         monkeypatch.setattr(env, "cleanup_environment", cleaned.append)
         await env.purge_orphaned_environments(redis_client)
         assert cleaned == [dead]
+
+
+class TestPreparationRollback:
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_rolls_back_only_new_resources(
+        self, monkeypatch: pytest.MonkeyPatch, existing: bool
+    ) -> None:
+        task_id = uuid.uuid4()
+        network = env.network_name(task_id)
+        containers = {f"{network}-mysql"} if existing else set()
+        present = {"network": existing}
+        removed: list[str] = []
+
+        def docker(*args: str, **kwargs: Any) -> str:
+            if args[1] == "inspect":
+                found = present["network"] if args[0] == "network" else args[2] in containers
+                if not found:
+                    return ""
+                labels = {env.ENV_LABEL: "1", env.TASK_LABEL: str(task_id)}
+                return json.dumps(
+                    [{"Labels": labels, "Config": {"Labels": labels}, "State": {"Running": True}}]
+                )
+            if args[:2] == ("network", "create"):
+                present["network"] = True
+            elif args[0] == "run":
+                containers.add(args[args.index("--name") + 1])
+            elif args[:2] == ("rm", "-f"):
+                removed.append(args[-1])
+                containers.remove(args[-1])
+            elif args[:2] == ("network", "rm"):
+                present["network"] = False
+            return ""
+
+        monkeypatch.setattr(env, "docker", docker)
+        monkeypatch.setattr(env, "READY_TIMEOUT", 0)
+        monkeypatch.setattr(
+            env.subprocess,
+            "run",
+            lambda args, **kw: subprocess.CompletedProcess(
+                args, 0 if args[2].endswith("mysql") else 1
+            ),
+        )
+        with pytest.raises(env.EnvironmentError, match="did not become ready"):
+            env.prepare_environment(task_id, "mysql,postgres")
+        assert containers == ({f"{network}-mysql"} if existing else set())
+        assert present["network"] is existing
+        assert removed[0] == f"{network}-postgres"
+        assert (f"{network}-mysql" in removed) is not existing
+
+    def test_rollback_continues_after_one_cleanup_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        called: list[str] = []
+        monkeypatch.setattr(env, "inspect_owned", lambda *a: {})
+
+        def docker(*args: str, **kwargs: Any) -> str:
+            called.append(args[-1])
+            if args[-1] == "second":
+                raise env.EnvironmentError("cleanup failed")
+            return ""
+
+        monkeypatch.setattr(env, "docker", docker)
+        with pytest.raises(env.EnvironmentError, match="cleanup failed"):
+            env.rollback_environment(
+                uuid.uuid4(), [("container", "first"), ("container", "second")]
+            )
+        assert called == ["second", "first"]
+
+
+class TestOperationCancellation:
+    async def test_waits_for_thread_after_repeated_cancellation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entered, finished = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def prepare(
+            task_id: uuid.UUID,
+            services: str,
+            *,
+            stop: threading.Event,
+            resources: list[tuple[str, str]],
+        ) -> dict[str, Any]:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10)
+            assert stop.is_set()
+            loop.call_soon_threadsafe(finished.set)
+            raise env.EnvironmentError("cancelled")
+
+        monkeypatch.setattr(env, "prepare_environment", prepare)
+        work = asyncio.create_task(env.run_environment_operation(uuid.uuid4(), "mysql"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            work.cancel()
+            await asyncio.sleep(0)
+            work.cancel()
+            await asyncio.sleep(0)
+            assert not work.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+        assert finished.is_set()
+
+
+class TestGoLintCompatibility:
+    @pytest.mark.parametrize(
+        "config_argument", [[], ["--config=.golangci.yml"], ["-c", ".golangci.yml"]]
+    )
+    def test_migrates_temporary_copy_and_preserves_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_argument: list[str]
+    ) -> None:
+        original = "linters:\n  enable: [govet, goimports]\nrun:\n  timeout: 5m\n"
+        config = tmp_path / ".golangci.yml"
+        config.write_text(original)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("sys.argv", ["golangci-lint", "run", *config_argument, "./..."])
+
+        def migrate(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            copied = Path(args[args.index("--config") + 1])
+            assert copied != config
+            assert copied.read_text() == original
+            (copied.parent / ".golangci.json").write_text(
+                json.dumps({"version": "2", "formatters": {"enable": ["goimports"]}})
+            )
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def lint(args: list[str]) -> int:
+            assert args[:2] == ["/usr/local/bin/golangci-lint-v2", "run"]
+            assert args[args.index("--timeout") + 1] == "5m"
+            converted = json.loads(Path(args[args.index("--config") + 1]).read_text())
+            assert converted["run"]["relative-path-mode"] == "wd"
+            assert converted["formatters"]["enable"] == ["goimports"]
+            return 7
+
+        monkeypatch.setattr(subprocess, "run", migrate)
+        monkeypatch.setattr(subprocess, "call", lint)
+        script = Path(__file__).resolve().parents[2] / "runners/tracker-session/golangci-lint"
+        with pytest.raises(SystemExit) as result:
+            runpy.run_path(str(script), run_name="__main__")
+        assert result.value.code == 7
+        assert config.read_text() == original
+        assert list(tmp_path.iterdir()) == [config]
+
+    def test_does_not_migrate_v2_or_override_explicit_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / ".golangci.yml").write_text('version: "2"\n')
+        monkeypatch.chdir(tmp_path)
+        args = ["run", "--timeout=2m", "./..."]
+        monkeypatch.setattr("sys.argv", ["golangci-lint", *args])
+        calls: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "call", lambda args: calls.append(args) or 0)
+        script = Path(__file__).resolve().parents[2] / "runners/tracker-session/golangci-lint"
+        with pytest.raises(SystemExit):
+            runpy.run_path(str(script), run_name="__main__")
+        assert calls == [["/usr/local/bin/golangci-lint-v2", *args]]
+
+
+class TestLateCancellation:
+    async def test_rolls_back_success_that_arrives_after_cancel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        removed: list[tuple[str, str]] = []
+
+        def prepare(
+            task_id: uuid.UUID,
+            services: str,
+            *,
+            stop: threading.Event,
+            resources: list[tuple[str, str]],
+        ) -> dict[str, Any]:
+            resources.append(("container", "created-by-this-attempt"))
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10)
+            return {"services": ["mysql"]}
+
+        monkeypatch.setattr(env, "prepare_environment", prepare)
+        monkeypatch.setattr(
+            env, "rollback_environment", lambda task_id, resources: removed.extend(resources)
+        )
+        work = asyncio.create_task(env.run_environment_operation(uuid.uuid4(), "mysql"))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            work.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+        assert removed == [("container", "created-by-this-attempt")]

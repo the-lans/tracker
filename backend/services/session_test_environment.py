@@ -8,6 +8,7 @@ import json
 import subprocess
 import time
 import uuid
+from threading import Event
 from typing import TYPE_CHECKING, Any, TypedDict
 
 if TYPE_CHECKING:
@@ -104,7 +105,7 @@ def attached_sessions(task_id: uuid.UUID) -> list[str]:
     return [name for name in raw.splitlines() if name.startswith(f"tracker-session-{task_id}-")]
 
 
-def connect_sessions(task_id: uuid.UUID) -> None:
+def connect_sessions(task_id: uuid.UUID, resources: list[tuple[str, str]]) -> None:
     network = network_name(task_id)
     info = inspect_owned("network", network, task_id)
     if info is None:
@@ -112,83 +113,192 @@ def connect_sessions(task_id: uuid.UUID) -> None:
     attached = {value["Name"] for value in info.get("Containers", {}).values()}
     for name in attached_sessions(task_id):
         if name not in attached:
+            resources.append(("connection", name))
             docker("network", "connect", network, name)
 
 
-def prepare_environment(task_id: uuid.UUID, services: str) -> dict[str, Any]:
+def check_cancelled(stop: Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise EnvironmentError("Test environment preparation cancelled")
+
+
+def rollback_environment(task_id: uuid.UUID, resources: list[tuple[str, str]]) -> None:
+    errors: list[str] = []
+    for kind, name in reversed(resources):
+        try:
+            if kind == "connection":
+                if inspect_owned("network", network_name(task_id), task_id) is not None:
+                    docker("network", "disconnect", network_name(task_id), name, required=False)
+            elif inspect_owned(kind, name, task_id) is not None:
+                if kind == "container":
+                    docker("rm", "-f", "-v", name, required=False)
+                else:
+                    docker("network", "rm", name, required=False)
+        except EnvironmentError as error:
+            errors.append(str(error))
+    if errors:
+        raise EnvironmentError("; ".join(errors))
+
+
+async def run_environment_operation(
+    task_id: uuid.UUID,
+    services: str | None = None,
+) -> dict[str, Any]:
+    """Keep the caller's lock until the thread stops, even after repeated cancellation."""
+    stop = Event()
+    resources: list[tuple[str, str]] = []
+
+    async def rollback() -> dict[str, Any]:
+        await asyncio.to_thread(rollback_environment, task_id, resources)
+        return {}
+
+    async def operation() -> dict[str, Any]:
+        if services is None:
+            await asyncio.to_thread(cleanup_environment, task_id)
+            return {"cleanup_status": "done"}
+        return await asyncio.to_thread(
+            prepare_environment,
+            task_id,
+            services,
+            stop=stop,
+            resources=resources,
+        )
+
+    work = asyncio.create_task(operation())
+    cancelled = False
+    rolling_back = False
+    while True:
+        try:
+            result = await asyncio.shield(work)
+        except asyncio.CancelledError:
+            cancelled = True
+            stop.set()
+            if work.cancelled():
+                raise
+        except EnvironmentError as error:
+            if cancelled:
+                # The standalone utility does not import the backend logging stack.
+                from app_logging.config import get_logger
+
+                get_logger("session_test_environment").warning(
+                    "test_environment_cancelled",
+                    task_id=str(task_id),
+                    error=str(error),
+                )
+                raise asyncio.CancelledError from None
+            raise
+        else:
+            if cancelled:
+                if services is not None and not rolling_back:
+                    # Cancellation can arrive after the final synchronous stop check.
+                    rolling_back = True
+                    work = asyncio.create_task(rollback())
+                    continue
+                raise asyncio.CancelledError
+            return result
+
+
+def prepare_environment(
+    task_id: uuid.UUID,
+    services: str,
+    *,
+    stop: Event | None = None,
+    resources: list[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     requested = list(dict.fromkeys(part.strip() for part in services.split(",")))
     if not requested or any(name not in SERVICES for name in requested):
         raise EnvironmentError("Choose one or more of: mysql,postgres,redis")
-    network = network_name(task_id)
-    if inspect_owned("network", network, task_id) is None:
-        docker(
-            "network",
-            "create",
-            "--internal",
-            "--label",
-            f"{ENV_LABEL}=1",
-            "--label",
-            f"{TASK_LABEL}={task_id}",
-            network,
-        )
-    for service in requested:
-        name = f"{network}-{service}"
-        spec = SERVICES[service]
-        existing = inspect_owned("container", name, task_id)
-        if existing is None:
-            args = [
-                "run",
-                "-d",
-                "--rm",
-                "--name",
-                name,
-                "--network",
-                network,
-                "--network-alias",
-                f"test-{service}",
+    if resources is None:
+        resources = []
+    try:
+        network = network_name(task_id)
+        if inspect_owned("network", network, task_id) is None:
+            resources.append(("network", network))
+            docker(
+                "network",
+                "create",
+                "--internal",
                 "--label",
                 f"{ENV_LABEL}=1",
                 "--label",
                 f"{TASK_LABEL}={task_id}",
-                "--memory",
-                str(spec["memory"]),
-                "--cpus",
-                "0.5",
-                "--pids-limit",
-                "128",
-                "--security-opt",
-                "no-new-privileges",
-                "--log-opt",
-                "max-size=2m",
-                "--log-opt",
-                "max-file=1",
-                "--tmpfs",
-                str(spec["tmpfs"]),
-            ]
-            for key, value in spec["environment"].items():
-                args += ["-e", f"{key}={value}"]
-            args += [str(spec["image"]), *spec["command"]]
-            docker(*args)
-        elif not existing["State"]["Running"]:
-            raise EnvironmentError(
-                f"Test service {service} is not running; clean up and prepare it again"
+                network,
             )
-        deadline = time.monotonic() + READY_TIMEOUT
-        while True:
-            try:
-                result = subprocess.run(
-                    ["docker", "exec", name, *spec["health"]],
-                    capture_output=True,
-                    timeout=10,
+        for service in requested:
+            check_cancelled(stop)
+            name = f"{network}-{service}"
+            spec = SERVICES[service]
+            existing = inspect_owned("container", name, task_id)
+            if existing is None:
+                args = [
+                    "run",
+                    "-d",
+                    "--rm",
+                    "--name",
+                    name,
+                    "--network",
+                    network,
+                    "--network-alias",
+                    f"test-{service}",
+                    "--label",
+                    f"{ENV_LABEL}=1",
+                    "--label",
+                    f"{TASK_LABEL}={task_id}",
+                    "--memory",
+                    str(spec["memory"]),
+                    "--cpus",
+                    "0.5",
+                    "--pids-limit",
+                    "128",
+                    "--security-opt",
+                    "no-new-privileges",
+                    "--log-opt",
+                    "max-size=2m",
+                    "--log-opt",
+                    "max-file=1",
+                    "--tmpfs",
+                    str(spec["tmpfs"]),
+                ]
+                for key, value in spec["environment"].items():
+                    args += ["-e", f"{key}={value}"]
+                args += [str(spec["image"]), *spec["command"]]
+                resources.append(("container", name))
+                docker(*args)
+            elif not existing["State"]["Running"]:
+                raise EnvironmentError(
+                    f"Test service {service} is not running; clean up and prepare it again"
                 )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise EnvironmentError(f"Test service {service} readiness probe failed") from exc
-            if result.returncode == 0:
-                break
-            if time.monotonic() >= deadline:
-                raise EnvironmentError(f"Test service {service} did not become ready")
-            time.sleep(1)
-    connect_sessions(task_id)
+            deadline = time.monotonic() + READY_TIMEOUT
+            while True:
+                check_cancelled(stop)
+                try:
+                    result = subprocess.run(
+                        ["docker", "exec", name, *spec["health"]],
+                        capture_output=True,
+                        timeout=10,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise EnvironmentError(
+                        f"Test service {service} readiness probe failed"
+                    ) from exc
+                if result.returncode == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    raise EnvironmentError(f"Test service {service} did not become ready")
+                if stop is None:
+                    time.sleep(1)
+                else:
+                    stop.wait(1)
+        check_cancelled(stop)
+        connect_sessions(task_id, resources)
+        check_cancelled(stop)
+    except BaseException as error:
+        # Roll back only this attempt, including Ctrl+C in the standalone operator utility.
+        try:
+            rollback_environment(task_id, resources)
+        except EnvironmentError as rollback_error:
+            raise EnvironmentError(f"{error}; rollback incomplete: {rollback_error}") from error
+        raise
     environment: dict[str, str] = {}
     if "mysql" in requested:
         environment.update(
@@ -271,7 +381,7 @@ async def purge_orphaned_environments(redis_client: Redis) -> None:
             wait_seconds=0,
         ) as locked:
             if locked and not await is_session_alive(redis_client, task_id):
-                await asyncio.to_thread(cleanup_environment, task_id)
+                await run_environment_operation(task_id)
 
 
 if __name__ == "__main__":
