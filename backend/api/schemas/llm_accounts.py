@@ -62,12 +62,18 @@ class LlmAccountFields(BaseModel):
     usage_5h_resets_at: datetime | None
     usage_week_resets_at: datetime | None
     usage_checked_at: datetime | None
+    usage_5h_supported: bool | None
+    usage_week_supported: bool | None
+    usage_plan: str | None
+    usage_attempted_at: datetime | None
+    usage_error: str | None
     created_by: uuid.UUID
 
 
 class LlmAccountResponse(LlmAccountFields):
     """Раздел 15.1: аккаунт и его состояние лимита для бейджа."""
 
+    reports_usage: bool
     limit_state: LimitState
     # Когда состояние кончится: сброс окна или недели; None — не ограничено.
     limit_state_until: datetime | None
@@ -91,7 +97,9 @@ class LlmLoginStatusResponse(BaseModel):
 
 
 class LlmThresholdsUpdateRequest(BaseModel):
-    """Раздел 19.7: порог 5-часового окна лимита, в процентах; недельного порога нет."""
+    """
+    Раздел 19.7: порог 5-часового окна лимита, в процентах; недельного порога нет.
+    """
 
     five_hour_pct: int = Field(ge=MIN_LLM_SWITCH_THRESHOLD_PCT, le=MAX_LLM_SWITCH_THRESHOLD_PCT)
 

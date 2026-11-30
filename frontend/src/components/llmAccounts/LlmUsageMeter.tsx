@@ -6,13 +6,22 @@ export function LlmUsageMeter({
   pct,
   resetsAt,
   threshold,
+  supported,
 }: {
   label: string;
   pct: string | null;
   resetsAt: string | null;
   /** Порог переключения пользователя: расход на пороге и выше выделяется. */
   threshold?: number;
+  supported?: boolean | null;
 }) {
+  if (supported === false) {
+    return (
+      <div className="text-caption text-text-3" aria-label={`${label}: лимит отсутствует`}>
+        {label}: лимит отсутствует
+      </div>
+    );
+  }
   const value = pct === null ? null : Number(pct);
   const above = value !== null && threshold !== undefined && value >= threshold;
   return (

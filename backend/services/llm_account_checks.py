@@ -27,7 +27,14 @@ from db.models.llm import LlmAccount
 from services.errors import ExternalServiceError
 from services.llm_account_login import cancel_expired_logins
 from services.llm_accounts import restore_expired_rate_limits
-from services.llm_usage import refresh_account_usage, turns_since_usage_check
+from services.llm_providers import get_provider
+from services.llm_usage import (
+    USAGE_LOGIN_REQUIRED_MESSAGE,
+    USAGE_PROXY_UNAVAILABLE_MESSAGE,
+    record_usage_failure,
+    refresh_account_usage,
+    turns_since_usage_check,
+)
 from services.notifications import NotificationEvent, notify_user_event
 
 if TYPE_CHECKING:
@@ -53,7 +60,9 @@ class AccountsCheckResult:
 
 
 async def require_login(db_session: AsyncSession, account_id: uuid.UUID) -> bool:
-    """`active`/`rate_limited` → `login_required`; True — переход выполнен этим вызовом."""
+    """
+    `active`/`rate_limited` → `login_required`; True — переход выполнен этим вызовом.
+    """
     stmt = (
         sa.update(LlmAccount)
         .where(LlmAccount.id == account_id, LlmAccount.status.in_(_SIGNED_IN_STATUSES))
@@ -88,25 +97,35 @@ async def _signed_in_accounts(db_session: AsyncSession) -> list[LlmAccount]:
 
 
 async def _check_account(
+    *,
     db_session: AsyncSession,
     cliproxy: CliproxyManagementClient,
     account: LlmAccount,
-    *,
     credential: Credential | None,
     now: datetime,
     result: AccountsCheckResult,
 ) -> None:
     if credential is None or credential.requires_sign_in:
-        if await require_login(db_session, account.id):
+        if await record_usage_failure(
+            db_session=db_session,
+            account=account,
+            credential_name=account.cliproxy_credential,
+            now=now,
+            message=USAGE_LOGIN_REQUIRED_MESSAGE,
+            requires_login=True,
+        ):
             result.login_required.append(account.id)
         return
     snapshot = await refresh_account_usage(
-        cliproxy,
-        account,
+        cliproxy=cliproxy,
+        account=account,
+        db_session=db_session,
         auth_index=credential.auth_index,
         now=now,
         turns=await turns_since_usage_check(db_session, account),
     )
+    if account.status is LlmAccountStatus.LOGIN_REQUIRED:
+        result.login_required.append(account.id)
     await db_session.commit()
     if snapshot is not None:
         result.polled.append(account.id)
@@ -128,16 +147,62 @@ async def check_llm_accounts(
     except ExternalServiceError as exc:
         # Без прокси сверять нечего: окна лимита уже восстановлены по времени.
         logger.warning("llm_accounts_check_proxy_unavailable", error=exc.message)
+        for account in accounts:
+            if get_provider(account.provider).usage_source is not None:
+                await record_usage_failure(
+                    db_session=db_session,
+                    account=account,
+                    credential_name=account.cliproxy_credential,
+                    now=now,
+                    message=USAGE_PROXY_UNAVAILABLE_MESSAGE,
+                )
+        await db_session.commit()
         return result
     credentials = {credential.name: credential for credential in listed}
     for account in accounts:
         await _check_account(
-            db_session,
-            cliproxy,
-            account,
+            db_session=db_session,
+            cliproxy=cliproxy,
+            account=account,
             credential=credentials.get(str(account.cliproxy_credential)),
             now=now,
             result=result,
         )
     result.cancelled_logins = await cancel_expired_logins(redis_client, cliproxy, now=now)
     return result
+
+
+async def poll_account_usage(
+    db_session: AsyncSession,
+    cliproxy: CliproxyManagementClient,
+    account: LlmAccount,
+    *,
+    now: datetime,
+) -> None:
+    """Ручной опрос и опрос после входа с теми же правилами, что у фонового."""
+    if account.cliproxy_credential is None:
+        return
+    if get_provider(account.provider).usage_source is None:
+        return
+    try:
+        credentials = await cliproxy.list_credentials()
+    except ExternalServiceError:
+        await record_usage_failure(
+            db_session=db_session,
+            account=account,
+            credential_name=account.cliproxy_credential,
+            now=now,
+            message=USAGE_PROXY_UNAVAILABLE_MESSAGE,
+        )
+        raise
+    credential = next(
+        (item for item in credentials if item.name == account.cliproxy_credential), None
+    )
+    await _check_account(
+        db_session=db_session,
+        cliproxy=cliproxy,
+        account=account,
+        credential=credential,
+        now=now,
+        result=AccountsCheckResult(),
+    )

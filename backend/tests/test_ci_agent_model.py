@@ -10,6 +10,7 @@ import pytest
 
 from clients.cliproxy import CliproxyManagementClient
 from services import test_agent
+from services.llm_usage import refresh_account_usage as original_usage
 from tests.factories import make_llm_account
 from tests.test_plan_mode import _non_closing_session_factory
 
@@ -101,7 +102,6 @@ class TestCiAgentModelRoute:
         from db.models.llm import LlmAccount
         from services.account_router import ROUTE_LOCK_KEY
         from services.ci_settings import ci_account_models as original_models
-        from services.llm_usage import refresh_account_usage as original_usage
 
         async def models(proxy: CliproxyManagementClient, account: LlmAccount) -> list[str]:
             assert not await redis_client.exists(ROUTE_LOCK_KEY.format(user_id=current_user.id))
@@ -114,9 +114,11 @@ class TestCiAgentModelRoute:
             )
             return result
 
-        async def usage(proxy: CliproxyManagementClient, account: LlmAccount, **kwargs: Any) -> Any:
+        async def usage(
+            *, cliproxy: CliproxyManagementClient, account: LlmAccount, **kwargs: Any
+        ) -> Any:
             assert not await redis_client.exists(ROUTE_LOCK_KEY.format(user_id=current_user.id))
-            return await original_usage(proxy, account, **kwargs)
+            return await original_usage(cliproxy=cliproxy, account=account, **kwargs)
 
         reservation = uuid.uuid4()
         monkeypatch.setattr(test_agent, "ci_account_models", models)

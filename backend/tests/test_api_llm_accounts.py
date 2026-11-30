@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,7 @@ import pytest
 from db.models.enums import LlmAccountStatus, TaskStatus
 from db.models.llm import LlmAccount
 from db.models.tasks import Task
+from services import llm_providers
 from tests.cliproxy_support import FakeCliproxy, NextLogin
 from tests.factories import make_llm_account, make_task, make_user
 
@@ -130,7 +132,9 @@ class TestList:
         current_user: User,
         db_session: AsyncSession,
     ) -> None:
-        """Раздел 19.7: недельный расход на пороге — «На пороге» со сбросом недели."""
+        """
+        Раздел 19.7: недельный расход на пороге — «На пороге» со сбросом недели.
+        """
         account = await make_llm_account(db_session, owner_id=current_user.id)
         resets_at = datetime.now(UTC) + timedelta(days=3)
         account.usage_week_pct = Decimal(98)
@@ -536,3 +540,107 @@ class TestTaskAccount:
         )
 
         assert response.status_code == 404
+
+
+class TestUsageRefresh:
+    async def test_fresh_limits(
+        self,
+        authed_client: AsyncClient,
+        current_user: User,
+        db_session: AsyncSession,
+        api_cliproxy: FakeCliproxy,
+    ) -> None:
+        account = await _signed_in(db_session, api_cliproxy, current_user.id)
+        api_cliproxy.api_responses["https://api.anthropic.com/api/oauth/usage"] = (
+            200,
+            '{"five_hour": {"utilization": 12}, "seven_day": {"utilization": 34}}',
+        )
+        response = await authed_client.post(f"/llm-accounts/{account.id}/usage/refresh")
+        assert response.status_code == 200
+        body = response.json()
+        assert (body["usage_5h_pct"], body["usage_week_pct"]) == ("12.00", "34.00")
+        assert body["usage_5h_supported"] is True
+        assert body["usage_checked_at"] is not None
+        assert body["usage_error"] is None
+
+    async def test_other_owner(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        api_cliproxy: FakeCliproxy,
+    ) -> None:
+        other = await make_user(db_session)
+        account = await make_llm_account(db_session, owner_id=other.id)
+        response = await authed_client.post(f"/llm-accounts/{account.id}/usage/refresh")
+        assert response.status_code == 404
+        assert api_cliproxy.api_calls == []
+
+    async def test_proxy_failure(
+        self,
+        *,
+        authed_client: AsyncClient,
+        current_user: User,
+        db_session: AsyncSession,
+        api_cliproxy: FakeCliproxy,
+    ) -> None:
+        account = await _signed_in(db_session, api_cliproxy, current_user.id)
+        api_cliproxy.down = True
+        response = await authed_client.post(f"/llm-accounts/{account.id}/usage/refresh")
+        assert response.status_code == 502
+        await db_session.refresh(account)
+        assert account.usage_attempted_at is not None
+        assert account.usage_checked_at is None
+        assert account.usage_error == "Прокси недоступен; лимиты не обновлены"
+        assert account.status is LlmAccountStatus.ACTIVE
+
+    async def test_restores_login(
+        self,
+        *,
+        authed_client: AsyncClient,
+        current_user: User,
+        db_session: AsyncSession,
+        api_cliproxy: FakeCliproxy,
+    ) -> None:
+        account = await _signed_in(db_session, api_cliproxy, current_user.id)
+        account.status = LlmAccountStatus.LOGIN_REQUIRED
+        await db_session.flush()
+        api_cliproxy.api_responses["https://api.anthropic.com/api/oauth/usage"] = (
+            200,
+            '{"five_hour": {"utilization": 12}, "seven_day": null}',
+        )
+        response = await authed_client.post(f"/llm-accounts/{account.id}/usage/refresh")
+        assert response.status_code == 200
+        assert response.json()["status"] == "active"
+
+
+class TestUsageCapability:
+    async def test_registry_views(
+        self,
+        *,
+        admin_client: AsyncClient,
+        current_user: User,
+        db_session: AsyncSession,
+        api_cliproxy: FakeCliproxy,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        custom = replace(llm_providers.PROVIDERS["openai"], id="future-provider", usage_source=None)
+        monkeypatch.setattr(
+            llm_providers, "PROVIDERS", {**llm_providers.PROVIDERS, custom.id: custom}
+        )
+        account = await make_llm_account(
+            db_session, owner_id=current_user.id, provider=custom.id, credential="future.json"
+        )
+        api_cliproxy.add_credential("future.json", provider="future-oauth")
+        response = await admin_client.get(f"/llm-accounts/{account.id}")
+        assert response.status_code == 200
+        assert response.json()["reports_usage"] is False
+        monitoring = await admin_client.get("/monitoring/llm-usage")
+        assert monitoring.status_code == 200
+        row = next(item for item in monitoring.json()["accounts"] if item["id"] == str(account.id))
+        assert row["reports_usage"] is False
+        proxy = await admin_client.get("/llm-proxy")
+        assert proxy.status_code == 200
+        row = next(
+            item for item in proxy.json()["credentials"] if item["account_id"] == str(account.id)
+        )
+        assert row["reports_usage"] is False

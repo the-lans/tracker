@@ -1,5 +1,6 @@
 import { RefreshCw, TimerReset } from "lucide-react";
 import { toast } from "sonner";
+import { LlmUsageStatus } from "@/components/llmAccounts/LlmUsageStatus";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -15,8 +16,12 @@ import type { ProxyCredential } from "@/lib/types";
 
 function usageText(credential: ProxyCredential): string | null {
   const parts = [
-    credential.usage_5h_pct !== null ? `5 ч ${Number(credential.usage_5h_pct)}%` : null,
-    credential.usage_week_pct !== null ? `нед. ${Number(credential.usage_week_pct)}%` : null,
+    credential.usage_5h_supported === false
+      ? "5 ч: лимит отсутствует"
+      : credential.usage_5h_pct !== null ? `5 ч ${Number(credential.usage_5h_pct)}%` : null,
+    credential.usage_week_supported === false
+      ? "нед.: лимит отсутствует"
+      : credential.usage_week_pct !== null ? `нед. ${Number(credential.usage_week_pct)}%` : null,
   ].filter(Boolean);
   return parts.length ? parts.join(" · ") : null;
 }
@@ -50,6 +55,13 @@ export function ProxyCredentialRow({ credential }: { credential: ProxyCredential
           {credential.provider} · {credential.owner_email ?? "—"}
           {usage && ` · ${usage}`}
         </div>
+        {!orphan && (
+          <div className="text-caption text-text-3">
+            <LlmUsageStatus
+              account={{ ...credential, usage_checked_at: credential.usage_checked_at ?? null }}
+            />
+          </div>
+        )}
       </div>
       <div className="flex flex-wrap items-center gap-1">
         <Button

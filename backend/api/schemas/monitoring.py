@@ -153,11 +153,19 @@ class AccountUsageResponse(BaseModel):
     usage_5h_resets_at: datetime | None
     usage_week_resets_at: datetime | None
     usage_checked_at: datetime | None
+    reports_usage: bool
+    usage_5h_supported: bool | None
+    usage_week_supported: bool | None
+    usage_plan: str | None
+    usage_attempted_at: datetime | None
+    usage_error: str | None
     switches_to_24h: int
 
 
 class LlmUsageResponse(BaseModel):
-    """Раздел 15.5, 19.7: расход окон лимита и переключения аккаунтов за сутки."""
+    """
+    Раздел 15.5, 19.7: расход окон лимита и переключения аккаунтов за сутки.
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -171,7 +179,9 @@ class VolumeUsageResponse(BaseModel):
 
 
 class DiskUsageResponse(BaseModel):
-    """Раздел 15.5: размеры volume по последнему замеру, база и свободное место."""
+    """
+    Раздел 15.5: размеры volume по последнему замеру, база и свободное место.
+    """
 
     volumes: list[VolumeUsageResponse]
     measured_at: datetime | None
@@ -181,7 +191,9 @@ class DiskUsageResponse(BaseModel):
 
 
 class ContainerResponse(BaseModel):
-    """Раздел 15.5: контейнер сессии или script-ноды; `orphaned` — как у уборки (16.2)."""
+    """
+    Раздел 15.5: контейнер сессии или script-ноды; `orphaned` — как у уборки (16.2).
+    """
 
     model_config = ConfigDict(from_attributes=True)
 

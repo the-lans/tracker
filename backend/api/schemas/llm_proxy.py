@@ -5,6 +5,7 @@ LLM-прокси в администрировании (раздел 15.5).
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,6 +28,13 @@ class ProxyCredentialResponse(BaseModel):
     owner_email: str | None
     usage_5h_pct: Decimal | None
     usage_week_pct: Decimal | None
+    reports_usage: bool | None
+    usage_5h_supported: bool | None
+    usage_week_supported: bool | None
+    usage_plan: str | None
+    usage_checked_at: datetime | None
+    usage_attempted_at: datetime | None
+    usage_error: str | None
 
 
 class ProxyStateResponse(BaseModel):

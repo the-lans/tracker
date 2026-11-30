@@ -1,4 +1,6 @@
-"""Правило выбора LLM-аккаунта хода: состояния, окна, баланс, ожидание (раздел 19.7 ТЗ)."""
+"""
+Правило выбора LLM-аккаунта хода: состояния, окна, баланс, ожидание (раздел 19.7 ТЗ).
+"""
 
 from __future__ import annotations
 
@@ -34,8 +36,8 @@ def _at(hours: float) -> datetime:
 
 
 def _account(
-    order: int,
     *,
+    order: int,
     status: LlmAccountStatus = LlmAccountStatus.ACTIVE,
     provider: str = "anthropic",
     model: str | None = "claude-opus-5-5",
@@ -178,7 +180,7 @@ class TestLimitState:
         plan_prompt: bool,
         expected: tuple[LimitState, datetime | None],
     ) -> None:
-        view = AccountView(_account(1, **fields), running_turns=running_turns)
+        view = AccountView(_account(order=1, **fields), running_turns=running_turns)
 
         limit = limit_state(
             view,
@@ -193,7 +195,7 @@ class TestLimitState:
 
 class TestStart:
     def test_start_account(self) -> None:
-        first, start = _account(1), _account(2)
+        first, start = _account(order=1), _account(order=2)
 
         choice = _choose([first, start], start=start)
 
@@ -201,8 +203,8 @@ class TestStart:
         assert isinstance(choice, AccountChoice) and choice.opens_window
 
     def test_start_joins_running_window(self) -> None:
-        running = _account(1, pct_5h="10", resets_5h_in=4)
-        free = _account(2)
+        running = _account(order=1, pct_5h="10", resets_5h_in=4)
+        free = _account(order=2)
 
         choice = _choose([running, free], tasks_in_work=3)
 
@@ -225,15 +227,15 @@ class TestStart:
         start_fields: dict[str, Any],
         reason: LlmSwitchReason,
     ) -> None:
-        start, second = _account(1, **start_fields), _account(2)
+        start, second = _account(order=1, **start_fields), _account(order=2)
 
         assert _picked(_choose([start, second], start=start)) == (second, reason)
 
 
 class TestCurrentAccount:
     def test_kept_between_boundaries(self) -> None:
-        current = _account(1, pct_5h="80", resets_5h_in=4)
-        urgent = _account(2, pct_5h="0", resets_5h_in=0.5)
+        current = _account(order=1, pct_5h="80", resets_5h_in=4)
+        urgent = _account(order=2, pct_5h="0", resets_5h_in=0.5)
 
         choice = _choose([current, urgent], current=current, boundary=False, tasks_in_work=3)
 
@@ -257,8 +259,8 @@ class TestCurrentAccount:
         reason: LlmSwitchReason,
         boundary: bool,
     ) -> None:
-        current = _account(1, **current_fields)
-        other = _account(2, provider="openai", pct_5h="10", resets_5h_in=2)
+        current = _account(order=1, **current_fields)
+        other = _account(order=2, provider="openai", pct_5h="10", resets_5h_in=2)
 
         choice = _choose(
             [current, other],
@@ -270,9 +272,9 @@ class TestCurrentAccount:
         assert _picked(choice) == (other, reason)
 
     def test_reset_window_reopened_by_current(self) -> None:
-        other_free = _account(1)
-        running = _account(2, pct_5h="10", resets_5h_in=2)
-        current = _account(3, started_ago=6)
+        other_free = _account(order=1)
+        running = _account(order=2, pct_5h="10", resets_5h_in=2)
+        current = _account(order=3, started_ago=6)
 
         choice = _choose([other_free, running, current], current=current, tasks_in_work=2)
 
@@ -292,8 +294,8 @@ class TestPlannedWindow:
         ids=["step_passed", "step_ahead", "windows_enough", "more_tasks"],
     )
     def test_opens_on_step(self, started_ago: float, tasks_in_work: int, opens: bool) -> None:
-        current = _account(1, started_ago=started_ago)
-        free = _account(2)
+        current = _account(order=1, started_ago=started_ago)
+        free = _account(order=2)
 
         choice = _choose([current, free], current=current, tasks_in_work=tasks_in_work)
 
@@ -303,17 +305,17 @@ class TestPlannedWindow:
         assert _picked(choice) == expected
 
     def test_not_opened_between_boundaries(self) -> None:
-        current = _account(1, started_ago=4)
-        free = _account(2)
+        current = _account(order=1, started_ago=4)
+        free = _account(order=2)
 
         choice = _choose([current, free], current=current, tasks_in_work=2, boundary=False)
 
         assert _picked(choice) == (current, LlmSwitchReason.KEPT)
 
     def test_forced_switch_between_boundaries_joins_running(self) -> None:
-        current = _account(1, pct_5h="93", resets_5h_in=2)
-        running = _account(2, started_ago=4)
-        free = _account(3)
+        current = _account(order=1, pct_5h="93", resets_5h_in=2)
+        running = _account(order=2, started_ago=4)
+        free = _account(order=3)
 
         choice = _choose(
             [current, running, free],
@@ -325,9 +327,9 @@ class TestPlannedWindow:
         assert _picked(choice) == (running, LlmSwitchReason.THRESHOLD_5H)
 
     def test_step_counts_latest_window(self) -> None:
-        old = _account(1, started_ago=4)
-        current = _account(2, started_ago=1)
-        free = _account(3)
+        old = _account(order=1, started_ago=4)
+        current = _account(order=2, started_ago=1)
+        free = _account(order=3)
 
         choice = _choose([old, current, free], current=current, tasks_in_work=3)
 
@@ -360,8 +362,8 @@ class TestPlannedWindow:
         candidates: dict[int, dict[str, Any]],
         expected_order: int,
     ) -> None:
-        current = _account(1, started_ago=4)
-        free = {order: _account(order, **fields) for order, fields in candidates.items()}
+        current = _account(order=1, started_ago=4)
+        free = {order: _account(order=order, **fields) for order, fields in candidates.items()}
 
         choice = _choose([current, *free.values()], current=current, tasks_in_work=2)
 
@@ -384,8 +386,8 @@ class TestBalance:
         other_tasks: int,
         moves: bool,
     ) -> None:
-        current = _account(1, pct_5h="50", resets_5h_in=4)
-        other = _account(2, **other_fields)
+        current = _account(order=1, pct_5h="50", resets_5h_in=4)
+        other = _account(order=2, **other_fields)
 
         choice = _choose([current, other], current=current, tasks={other.id: other_tasks})
 
@@ -395,8 +397,8 @@ class TestBalance:
         assert _picked(choice) == expected
 
     def test_new_task_takes_urgent_window(self) -> None:
-        relaxed = _account(1, pct_5h="10", resets_5h_in=4.5)
-        urgent = _account(2, pct_5h="40", resets_5h_in=0.5)
+        relaxed = _account(order=1, pct_5h="10", resets_5h_in=4.5)
+        urgent = _account(order=2, pct_5h="40", resets_5h_in=0.5)
 
         assert _picked(_choose([relaxed, urgent])) == (urgent, LlmSwitchReason.START)
 
@@ -404,20 +406,20 @@ class TestBalance:
 class TestLimitWait:
     def test_waits_for_nearest_reset(self) -> None:
         accounts = [
-            _account(1, pct_5h="95", resets_5h_in=3),
-            _account(2, pct_week="100", resets_week_in=1.5),
-            _account(3, status=LlmAccountStatus.LOGIN_REQUIRED),
+            _account(order=1, pct_5h="95", resets_5h_in=3),
+            _account(order=2, pct_week="100", resets_week_in=1.5),
+            _account(order=3, status=LlmAccountStatus.LOGIN_REQUIRED),
         ]
 
         assert _choose(accounts, current=accounts[0]) == LimitWait(until=_at(1.5))
 
     def test_unknown_reset(self) -> None:
-        account = _account(1, status=LlmAccountStatus.RATE_LIMITED)
+        account = _account(order=1, status=LlmAccountStatus.RATE_LIMITED)
 
         assert _choose([account]) == LimitWait(until=_at(5))
 
     def test_not_shorter_than_minute(self) -> None:
-        account = _account(1, pct_5h="95", resets_5h_in=1 / 3600)
+        account = _account(order=1, pct_5h="95", resets_5h_in=1 / 3600)
 
         assert _choose([account]) == LimitWait(until=_NOW + MIN_LIMIT_WAIT)
 
@@ -425,9 +427,9 @@ class TestLimitWait:
         ("accounts", "plan_prompt"),
         [
             ([], False),
-            ([_account(1, status=LlmAccountStatus.DISABLED)], False),
-            ([_account(1, model=None), _account(2, provider="mistral")], False),
-            ([_account(1, provider="xai")], True),
+            ([_account(order=1, status=LlmAccountStatus.DISABLED)], False),
+            ([_account(order=1, model=None), _account(order=2, provider="mistral")], False),
+            ([_account(order=1, provider="xai")], True),
         ],
         ids=["none", "disabled", "unsuitable", "plan_prompt"],
     )
@@ -442,14 +444,20 @@ class TestWeekThreshold:
     @pytest.mark.parametrize(
         ("account", "expected"),
         [
-            (_account(1, pct_week="98", resets_week_in=30), (LimitState.AT_THRESHOLD, _at(30))),
-            (_account(1, pct_week="99", resets_week_in=30), (LimitState.AT_THRESHOLD, _at(30))),
-            (_account(1, pct_week="97", resets_week_in=30), (LimitState.FREE, None)),
-            (_account(1, pct_week="100", resets_week_in=30), (LimitState.EXHAUSTED, _at(30))),
-            (_account(1, pct_week="99", resets_week_in=-1), (LimitState.FREE, None)),
-            (_account(1), (LimitState.FREE, None)),
             (
-                _account(1, pct_week="98", resets_week_in=30, started_ago=1, resets_5h_in=4),
+                _account(order=1, pct_week="98", resets_week_in=30),
+                (LimitState.AT_THRESHOLD, _at(30)),
+            ),
+            (
+                _account(order=1, pct_week="99", resets_week_in=30),
+                (LimitState.AT_THRESHOLD, _at(30)),
+            ),
+            (_account(order=1, pct_week="97", resets_week_in=30), (LimitState.FREE, None)),
+            (_account(order=1, pct_week="100", resets_week_in=30), (LimitState.EXHAUSTED, _at(30))),
+            (_account(order=1, pct_week="99", resets_week_in=-1), (LimitState.FREE, None)),
+            (_account(order=1), (LimitState.FREE, None)),
+            (
+                _account(order=1, pct_week="98", resets_week_in=30, started_ago=1, resets_5h_in=4),
                 (LimitState.AT_THRESHOLD, _at(30)),
             ),
         ],
@@ -467,7 +475,7 @@ class TestWeekThreshold:
         assert limit.by_week is (limit.state is LimitState.AT_THRESHOLD)
 
     def test_threshold_from_settings(self) -> None:
-        account = _account(1, pct_week="91", resets_week_in=30)
+        account = _account(order=1, pct_week="91", resets_week_in=30)
 
         limit = limit_state(
             AccountView(account),
@@ -479,7 +487,7 @@ class TestWeekThreshold:
         assert limit.state is LimitState.AT_THRESHOLD
 
     def test_unknown_reset_waits_a_week(self) -> None:
-        account = _account(1, pct_week="99")
+        account = _account(order=1, pct_week="99")
 
         limit = limit_state(
             AccountView(account),
@@ -491,16 +499,16 @@ class TestWeekThreshold:
         assert (limit.state, limit.until) == (LimitState.AT_THRESHOLD, _NOW + timedelta(days=7))
 
     def test_task_moves_to_other_account(self) -> None:
-        first = _account(1, pct_week="98", resets_week_in=30)
-        second = _account(2)
+        first = _account(order=1, pct_week="98", resets_week_in=30)
+        second = _account(order=2)
 
         account, reason = _picked(_choose([first, second], current=first))
 
         assert (account, reason) == (second, LlmSwitchReason.THRESHOLD_WEEK)
 
     def test_task_stays_below_threshold(self) -> None:
-        first = _account(1, pct_week="97", resets_week_in=30, started_ago=1, resets_5h_in=4)
-        second = _account(2)
+        first = _account(order=1, pct_week="97", resets_week_in=30, started_ago=1, resets_5h_in=4)
+        second = _account(order=2)
 
         account, reason = _picked(_choose([first, second], current=first, boundary=False))
 
@@ -508,8 +516,8 @@ class TestWeekThreshold:
 
     def test_all_at_threshold_wait_for_nearest_week_reset(self) -> None:
         accounts = [
-            _account(1, pct_week="98", resets_week_in=70),
-            _account(2, pct_week="99", resets_week_in=30),
+            _account(order=1, pct_week="98", resets_week_in=70),
+            _account(order=2, pct_week="99", resets_week_in=30),
         ]
 
         choice = _choose(accounts, current=accounts[0])
@@ -517,7 +525,7 @@ class TestWeekThreshold:
         assert choice == LimitWait(until=_at(30))
 
     def test_gate_waits_for_week_reset(self) -> None:
-        account = _account(1, pct_week="98", resets_week_in=50)
+        account = _account(order=1, pct_week="98", resets_week_in=50)
         request = ChoiceRequest(
             now=_NOW,
             threshold_pct=_THRESHOLD,
@@ -533,9 +541,9 @@ class TestWaitUntil:
     @pytest.mark.parametrize(
         ("accounts", "expected"),
         [
-            ([_account(1, pct_5h="93", resets_5h_in=2)], _at(2)),
-            ([_account(1, pct_5h="93", resets_5h_in=2), _account(2)], None),
-            ([_account(1, status=LlmAccountStatus.DISABLED)], None),
+            ([_account(order=1, pct_5h="93", resets_5h_in=2)], _at(2)),
+            ([_account(order=1, pct_5h="93", resets_5h_in=2), _account(order=2)], None),
+            ([_account(order=1, status=LlmAccountStatus.DISABLED)], None),
         ],
         ids=["all_at_threshold", "free_left", "no_account"],
     )
@@ -552,10 +560,12 @@ class TestWaitUntil:
 
 
 class TestStaggeredWindows:
-    """Пример ТЗ: три задачи в работе и четыре аккаунта — окна стартуют с шагом 5 ч / 4."""
+    """
+    Пример ТЗ: три задачи в работе и четыре аккаунта — окна стартуют с шагом 5 ч / 4.
+    """
 
     def test_three_tasks_four_accounts(self) -> None:
-        accounts = [_account(order) for order in range(1, 5)]
+        accounts = [_account(order=order) for order in range(1, 5)]
         current: dict[str, LlmAccount] = {}
         timeline = [
             (0, "A"),
@@ -592,3 +602,42 @@ class TestStaggeredWindows:
             "B": "acc-3",
             "C": "acc-1",
         }
+
+
+class TestWithoutShortLimit:
+    def test_ignores_short_window(self) -> None:
+        account = _account(order=0, pct_5h="100", pct_week="20", started_ago=1, resets_5h_in=4)
+        account.usage_5h_supported = False
+        state = limit_state(
+            AccountView(account, running_turns=100),
+            threshold_pct=93,
+            week_threshold_pct=98,
+            now=_NOW,
+        )
+        assert state.state is LimitState.FREE
+        choice = _choose([account])
+        assert isinstance(choice, AccountChoice)
+        assert choice.account is account
+        assert choice.opens_window is False
+
+    def test_weekly_threshold_still_blocks(self) -> None:
+        account = _account(order=0, pct_week="99", resets_week_in=24)
+        account.usage_5h_supported = False
+        choice = _choose([account])
+        assert isinstance(choice, LimitWait)
+        assert choice.until == _at(24)
+
+    def test_keeps_current_account(self) -> None:
+        pro = _account(order=0, provider="openai", pct_week="20")
+        pro.usage_5h_supported = False
+        claude = _account(order=1, pct_5h="10", started_ago=1)
+        choice = _choose([pro, claude], current=pro)
+        assert isinstance(choice, AccountChoice)
+        assert choice.account is pro
+        assert not choice.opens_window
+
+    def test_switch_at_threshold(self) -> None:
+        claude = _account(order=0, pct_5h="99", started_ago=1)
+        pro = _account(order=1, provider="openai", pct_week="20")
+        pro.usage_5h_supported = False
+        assert _picked(_choose([claude, pro], current=claude))[0] is pro

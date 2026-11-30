@@ -70,6 +70,12 @@ export interface AccountUsage {
   usage_5h_resets_at: string | null;
   usage_week_resets_at: string | null;
   usage_checked_at: string | null;
+  reports_usage?: boolean | null;
+  usage_5h_supported?: boolean | null;
+  usage_week_supported?: boolean | null;
+  usage_plan?: string | null;
+  usage_attempted_at?: string | null;
+  usage_error?: string | null;
   switches_to_24h: number;
 }
 
