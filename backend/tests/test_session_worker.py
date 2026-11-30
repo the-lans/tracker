@@ -2975,3 +2975,59 @@ class TestInjection:
 
         with pytest.raises(asyncio.CancelledError):
             await outer
+
+
+class TestContinueAfterFailure:
+    async def test_pauses_then_runs_prompt_and_next_node(
+        self,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task = await _make_task(db_session, status=TaskStatus.FAILED)
+        failed_node = await _add_node(db_session, task, order_index=0)
+        await _add_node(db_session, task, order_index=1)
+        task.last_failed_order_index = 0
+        task.finished_at = datetime.now(UTC)
+        task.session_id = "session-before-failure"
+        task.manual_requests_closed = True
+        failure_at = task.finished_at.isoformat()
+        failed_log = NodeLog(
+            task_id=task.id,
+            node_id=failed_node.id,
+            trigger_type=NodeLogTriggerType.PIPELINE,
+            status=NodeLogStatus.FAILED,
+            started_at=datetime.now(UTC),
+            finished_at=datetime.now(UTC),
+        )
+        db_session.add(failed_log)
+        await db_session.commit()
+
+        async def stop_container(_task_id: uuid.UUID, *, task_code: str | None = None) -> None:
+            pass
+
+        async def while_paused(observed: list[TaskStatus]) -> None:
+            await db_session.refresh(task)
+            observed.append(task.status)
+            assert task.status is TaskStatus.PAUSED
+            assert worker_env.client.queries == []
+            assert task.manual_requests_closed is False
+            await _enqueue_freeform(db_session, task, "исправь причину ошибки")
+            await request_task_control(redis_client, task.id, TaskControlCommand.RESUME)
+
+        monkeypatch.setattr(session_worker, "stop_task_session_containers", stop_container)
+        observed = _patch_pause_wait(monkeypatch, while_paused)
+        worker_env.client = FakeClaudeAgentClient(messages_per_query=_results(2))
+        await session_worker._continue_failed_task(task.id, failure_at)
+
+        assert observed == [TaskStatus.PAUSED]
+        assert worker_env.client.queries == ["исправь причину ошибки", "шаг 1"]
+        assert worker_env.options[0].resume == "session-before-failure"
+        assert task.status is TaskStatus.DONE
+        assert failed_log.status is NodeLogStatus.FAILED
+        binding = await db_session.scalar(
+            sa.select(TaskNode).where(TaskNode.task_id == task.id, TaskNode.order_index == 0)
+        )
+        assert binding is not None and binding.is_enabled is False
+        assert failed_node.is_skipped is False

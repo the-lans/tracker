@@ -1,13 +1,13 @@
-import { Ban, Pause, Play, RotateCcw } from "lucide-react";
+import { Ban, Pause, Play } from "lucide-react";
 import { toast } from "sonner";
 import { HEADER_BUTTON } from "@/styles/classes";
 import { MANUAL_REQUEST_STATUSES } from "@/components/tasks/taskStatusMeta";
 import { TaskStopButton } from "@/components/tasks/TaskStopButton";
+import { FailureRecoveryButton } from "@/components/tasks/FailureRecoveryButton";
 import { TaskLifecycleActions } from "@/components/tasks/TaskLifecycleActions";
 import {
   useCancelQueuedTask,
   usePauseTask,
-  useRestartTask,
   useStartTask,
   useResumeTask,
   useLlmLimit,
@@ -30,7 +30,6 @@ export function TaskControlButtons({ task }: { task: Task }) {
   const pauseTask = usePauseTask(task.id);
   const resumeTask = useResumeTask(task.id);
   const cancelTask = useCancelQueuedTask(task.id);
-  const restartTask = useRestartTask(task.id);
   const startTask = useStartTask(task.id);
   const limitWait = task.status === TaskStatus.AWAITING_LIMIT;
   const canPause =
@@ -121,24 +120,7 @@ export function TaskControlButtons({ task }: { task: Task }) {
         </button>
       )}
       {(canStop || canStopRequests) && <TaskStopButton taskId={task.id} canStopTask={canStop} />}
-      {task.status === TaskStatus.FAILED && (
-        <button
-          type="button"
-          className={HEADER_BUTTON}
-          aria-label="Перезапустить с текущей ноды"
-          title="Перезапустить с текущей ноды"
-          disabled={restartTask.isPending}
-          onClick={() =>
-            restartTask.mutate(undefined, {
-              onSuccess: () => toast.success("Задача перезапускается с упавшей ноды"),
-              onError: toastError("Не удалось перезапустить"),
-            })
-          }
-        >
-          <RotateCcw className="size-3.5" />
-          <ButtonLabel>Перезапустить с текущей ноды</ButtonLabel>
-        </button>
-      )}
+      {task.status === TaskStatus.FAILED && <FailureRecoveryButton taskId={task.id} />}
 
       <TaskLifecycleActions task={task} />
       {launchWaitUntil && (

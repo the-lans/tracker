@@ -83,7 +83,11 @@ async def task_uses_llm(db_session: AsyncSession, task: Task) -> bool:
     Сессия задачи — с Claude Code (раздел 3.1): выбран стартовый аккаунт,
     задаче нужен LLM или идёт чат «Уточняется»; иначе — без LLM.
     """
-    if task.llm_account_id is not None or task.status is TaskStatus.REFINING:
+    if (
+        task.llm_account_id is not None
+        or task.current_llm_account_id is not None
+        or task.status is TaskStatus.REFINING
+    ):
         return True
     return await task_needs_llm(db_session, task)
 

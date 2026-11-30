@@ -36,7 +36,7 @@ from services.task_status import PRE_LAUNCH_STATUSES, reset_task_run, transition
 from services.task_workspace import resolve_repos_root
 from services.test_runs import cancel_task_runs
 from tasks.celery_app import wake_task_dispatcher
-from tasks.session_worker import run_task_session
+from tasks.session_worker import continue_failed_task, run_task_session
 
 router = APIRouter(prefix=TASKS_PREFIX, tags=TASKS_TAGS)
 
@@ -118,6 +118,19 @@ async def restart_task(
     )
     await db_session.refresh(task)
     return task
+
+
+@router.post("/{task_id}/continue-after-failure", status_code=202)
+async def continue_after_failure(
+    task_id: uuid.UUID,
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> None:
+    task = await get_task_or_404(db_session, task_id, current_user)
+    require_status(task, frozenset({TaskStatus.FAILED}), "Продолжить дальше можно после ошибки")
+    await ensure_task_launchable(db_session, task)
+    failure_at = task.finished_at.isoformat() if task.finished_at is not None else None
+    continue_failed_task.delay(str(task_id), failure_at)
 
 
 @router.post("/{task_id}/reset", response_model=TaskResponse)
