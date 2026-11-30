@@ -69,7 +69,9 @@ from services.session_container import build_session_cli_env
 from services.session_test_environment import (
     EnvironmentError as TestEnvironmentError,
 )
-from services.session_test_environment import (
+from services.session_test_environment_worker import (
+    ENVIRONMENT_LOCK_TTL_SECONDS,
+    environment_lock_key,
     run_environment_operation,
 )
 from services.system_settings import get_llm_week_threshold
@@ -118,8 +120,8 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                         redis_connection() as redis,
                         wait_for_lock(
                             redis,
-                            f"test-environment:{task_id}",
-                            ttl_seconds=900,
+                            environment_lock_key(task_id),
+                            ttl_seconds=ENVIRONMENT_LOCK_TTL_SECONDS,
                             wait_seconds=0,
                         ) as locked,
                     ):

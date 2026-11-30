@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Check session tools and disposable SQL/Redis connectivity without production data."""
+"""
+Check session tools and disposable SQL/Redis connectivity without production data.
+"""
 
 from __future__ import annotations
 

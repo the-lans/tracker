@@ -43,7 +43,7 @@ from services.container_monitor import (
     run_docker,
 )
 from services.notifications import NotificationEvent, notify_task_event, notify_user_event
-from services.session_test_environment import purge_orphaned_environments
+from services.session_test_environment_worker import purge_orphaned_environments
 from services.task_status import SESSION_ACTIVE_STATUSES
 
 if TYPE_CHECKING:

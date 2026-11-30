@@ -1,4 +1,6 @@
-"""Isolation, lifecycle and failure handling of disposable direct-test services."""
+"""
+Isolation, lifecycle and failure handling of disposable direct-test services.
+"""
 
 from __future__ import annotations
 
@@ -9,18 +11,20 @@ import subprocess
 import threading
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from services import session_test_environment as env
+from services import session_test_environment_worker as worker
 from services.session_heartbeat import beat
+
+if TYPE_CHECKING:
+    from redis.asyncio import Redis
 
 
 class TestDirectEnvironment:
-    def test_rejects_unknown_services_before_touching_docker(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_invalid_services(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def forbidden(*args: str, **kwargs: Any) -> str:
             pytest.fail("Invalid input must not reach Docker")
 
@@ -28,15 +32,13 @@ class TestDirectEnvironment:
         with pytest.raises(env.EnvironmentError, match="Choose"):
             env.prepare_environment(uuid.uuid4(), "mysql,production")
 
-    def test_refuses_resources_owned_by_another_task(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_foreign_resource(self, monkeypatch: pytest.MonkeyPatch) -> None:
         info = {"Labels": {env.ENV_LABEL: "1", env.TASK_LABEL: str(uuid.uuid4())}}
         monkeypatch.setattr(env, "docker", lambda *a, **kw: json.dumps([info]))
         with pytest.raises(env.EnvironmentError, match="unrelated"):
             env.inspect_owned("network", "occupied", uuid.uuid4())
 
-    def test_prepares_only_requested_service_in_private_network(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_private_network(self, monkeypatch: pytest.MonkeyPatch) -> None:
         task_id = uuid.uuid4()
         calls: list[tuple[str, ...]] = []
 
@@ -64,9 +66,7 @@ class TestDirectEnvironment:
         assert "test-mysql:3306" in result["environment"]["TEST_MYSQL_DSN"]
         assert "TEST_POSTGRES_DSN" not in result["environment"]
 
-    def test_reuses_running_service_without_resetting_data(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_reuse_service(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: list[tuple[str, ...]] = []
         monkeypatch.setattr(env, "inspect_owned", lambda *a: {"State": {"Running": True}})
         monkeypatch.setattr(env, "docker", lambda *a, **kw: calls.append(a) or "")
@@ -77,9 +77,7 @@ class TestDirectEnvironment:
         env.prepare_environment(uuid.uuid4(), "mysql,mysql")
         assert not calls
 
-    def test_reports_unready_service_instead_of_success(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_unready_service(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(env, "inspect_owned", lambda *a: {"State": {"Running": True}})
         monkeypatch.setattr(
             env.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1)
@@ -89,7 +87,7 @@ class TestDirectEnvironment:
         with pytest.raises(env.EnvironmentError, match="did not become ready"):
             env.prepare_environment(uuid.uuid4(), "mysql")
 
-    def test_cleanup_disconnects_only_own_sessions(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_cleanup_scope(self, monkeypatch: pytest.MonkeyPatch) -> None:
         task_id = uuid.uuid4()
         own = f"tracker-session-{task_id}-abc"
         other = f"tracker-session-{uuid.uuid4()}-xyz"
@@ -135,9 +133,7 @@ class TestPythonPreparation:
 
 
 class TestEnvironmentFailures:
-    def test_cleanup_does_not_report_success_when_docker_is_unavailable(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_cleanup_requires_docker(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
             env.subprocess,
             "run",
@@ -148,8 +144,8 @@ class TestEnvironmentFailures:
         with pytest.raises(env.EnvironmentError, match="Cannot connect"):
             env.cleanup_environment(uuid.uuid4())
 
-    async def test_orphan_cleanup_preserves_live_tasks(
-        self, redis_client: Any, monkeypatch: pytest.MonkeyPatch
+    async def test_live_task_survives_cleanup(
+        self, redis_client: Redis, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         live, dead = uuid.uuid4(), uuid.uuid4()
         await beat(redis_client, live)
@@ -157,15 +153,13 @@ class TestEnvironmentFailures:
         monkeypatch.setattr(env, "docker", lambda *a, **kw: listing)
         cleaned: list[uuid.UUID] = []
         monkeypatch.setattr(env, "cleanup_environment", cleaned.append)
-        await env.purge_orphaned_environments(redis_client)
+        await worker.purge_orphaned_environments(redis_client)
         assert cleaned == [dead]
 
 
 class TestPreparationRollback:
     @pytest.mark.parametrize("existing", [False, True])
-    def test_rolls_back_only_new_resources(
-        self, monkeypatch: pytest.MonkeyPatch, existing: bool
-    ) -> None:
+    def test_rollback_scope(self, monkeypatch: pytest.MonkeyPatch, existing: bool) -> None:
         task_id = uuid.uuid4()
         network = env.network_name(task_id)
         containers = {f"{network}-mysql"} if existing else set()
@@ -208,9 +202,7 @@ class TestPreparationRollback:
         assert removed[0] == f"{network}-postgres"
         assert (f"{network}-mysql" in removed) is not existing
 
-    def test_rollback_continues_after_one_cleanup_failure(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_cleanup_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         called: list[str] = []
         monkeypatch.setattr(env, "inspect_owned", lambda *a: {})
 
@@ -229,9 +221,7 @@ class TestPreparationRollback:
 
 
 class TestOperationCancellation:
-    async def test_waits_for_thread_after_repeated_cancellation(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_repeated_cancellation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         entered, finished = asyncio.Event(), asyncio.Event()
         release = threading.Event()
         loop = asyncio.get_running_loop()
@@ -250,7 +240,7 @@ class TestOperationCancellation:
             raise env.EnvironmentError("cancelled")
 
         monkeypatch.setattr(env, "prepare_environment", prepare)
-        work = asyncio.create_task(env.run_environment_operation(uuid.uuid4(), "mysql"))
+        work = asyncio.create_task(worker.run_environment_operation(uuid.uuid4(), "mysql"))
         try:
             await asyncio.wait_for(entered.wait(), 5)
             work.cancel()
@@ -269,7 +259,7 @@ class TestGoLintCompatibility:
     @pytest.mark.parametrize(
         "config_argument", [[], ["--config=.golangci.yml"], ["-c", ".golangci.yml"]]
     )
-    def test_migrates_temporary_copy_and_preserves_timeout(
+    def test_legacy_config(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_argument: list[str]
     ) -> None:
         original = "linters:\n  enable: [govet, goimports]\nrun:\n  timeout: 5m\n"
@@ -304,9 +294,7 @@ class TestGoLintCompatibility:
         assert config.read_text() == original
         assert list(tmp_path.iterdir()) == [config]
 
-    def test_does_not_migrate_v2_or_override_explicit_timeout(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_native_config(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         (tmp_path / ".golangci.yml").write_text('version: "2"\n')
         monkeypatch.chdir(tmp_path)
         args = ["run", "--timeout=2m", "./..."]
@@ -320,9 +308,7 @@ class TestGoLintCompatibility:
 
 
 class TestLateCancellation:
-    async def test_rolls_back_success_that_arrives_after_cancel(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_late_cancel(self, monkeypatch: pytest.MonkeyPatch) -> None:
         entered = asyncio.Event()
         release = threading.Event()
         loop = asyncio.get_running_loop()
@@ -344,7 +330,7 @@ class TestLateCancellation:
         monkeypatch.setattr(
             env, "rollback_environment", lambda task_id, resources: removed.extend(resources)
         )
-        work = asyncio.create_task(env.run_environment_operation(uuid.uuid4(), "mysql"))
+        work = asyncio.create_task(worker.run_environment_operation(uuid.uuid4(), "mysql"))
         try:
             await asyncio.wait_for(entered.wait(), 5)
             work.cancel()

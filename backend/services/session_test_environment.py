@@ -1,18 +1,16 @@
-"""Task-local disposable databases for direct tests; also usable by the deploy operator."""
+"""
+Task-local disposable databases for direct tests; also usable by the deploy operator.
+"""
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import subprocess
 import time
 import uuid
 from threading import Event
-from typing import TYPE_CHECKING, Any, TypedDict
-
-if TYPE_CHECKING:
-    from redis.asyncio import Redis
+from typing import Any, TypedDict
 
 
 class ServiceSpec(TypedDict):
@@ -60,10 +58,20 @@ SERVICES: dict[str, ServiceSpec] = {
 }
 COMMAND_TIMEOUT = 180
 READY_TIMEOUT = 120
+READY_PROBE_TIMEOUT = 10
+READY_POLL_SECONDS = 1
+ERROR_DETAIL_LIMIT = 500
+SERVICE_CPU_LIMIT = "0.5"
+SERVICE_PIDS_LIMIT = "128"
+LOG_MAX_SIZE = "2m"
+LOG_MAX_FILES = "1"
+DOCKER_MISSING_ERRORS = ("No such", "not found", "is not connected")
 
 
 class EnvironmentError(RuntimeError):
-    """An isolated test environment could not be prepared or removed."""
+    """
+    An isolated test environment could not be prepared or removed.
+    """
 
 
 def docker(*args: str, required: bool = True) -> str:
@@ -77,11 +85,12 @@ def docker(*args: str, required: bool = True) -> str:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise EnvironmentError(f"Docker {args[0]} unavailable or timed out") from exc
     if result.returncode:
-        missing = ("No such", "not found", "is not connected")
-        if not required and any(text in result.stderr for text in missing):
+        if not required and any(text in result.stderr for text in DOCKER_MISSING_ERRORS):
             return ""
         # Do not echo Docker arguments or configuration: future credentials may be sensitive.
-        raise EnvironmentError(f"Docker {args[0]} failed: {result.stderr.strip()[:500]}")
+        raise EnvironmentError(
+            f"Docker {args[0]} failed: {result.stderr.strip()[:ERROR_DETAIL_LIMIT]}"
+        )
     return result.stdout.strip()
 
 
@@ -140,64 +149,6 @@ def rollback_environment(task_id: uuid.UUID, resources: list[tuple[str, str]]) -
         raise EnvironmentError("; ".join(errors))
 
 
-async def run_environment_operation(
-    task_id: uuid.UUID,
-    services: str | None = None,
-) -> dict[str, Any]:
-    """Keep the caller's lock until the thread stops, even after repeated cancellation."""
-    stop = Event()
-    resources: list[tuple[str, str]] = []
-
-    async def rollback() -> dict[str, Any]:
-        await asyncio.to_thread(rollback_environment, task_id, resources)
-        return {}
-
-    async def operation() -> dict[str, Any]:
-        if services is None:
-            await asyncio.to_thread(cleanup_environment, task_id)
-            return {"cleanup_status": "done"}
-        return await asyncio.to_thread(
-            prepare_environment,
-            task_id,
-            services,
-            stop=stop,
-            resources=resources,
-        )
-
-    work = asyncio.create_task(operation())
-    cancelled = False
-    rolling_back = False
-    while True:
-        try:
-            result = await asyncio.shield(work)
-        except asyncio.CancelledError:
-            cancelled = True
-            stop.set()
-            if work.cancelled():
-                raise
-        except EnvironmentError as error:
-            if cancelled:
-                # The standalone utility does not import the backend logging stack.
-                from app_logging.config import get_logger
-
-                get_logger("session_test_environment").warning(
-                    "test_environment_cancelled",
-                    task_id=str(task_id),
-                    error=str(error),
-                )
-                raise asyncio.CancelledError from None
-            raise
-        else:
-            if cancelled:
-                if services is not None and not rolling_back:
-                    # Cancellation can arrive after the final synchronous stop check.
-                    rolling_back = True
-                    work = asyncio.create_task(rollback())
-                    continue
-                raise asyncio.CancelledError
-            return result
-
-
 def prepare_environment(
     task_id: uuid.UUID,
     services: str,
@@ -247,15 +198,15 @@ def prepare_environment(
                     "--memory",
                     str(spec["memory"]),
                     "--cpus",
-                    "0.5",
+                    SERVICE_CPU_LIMIT,
                     "--pids-limit",
-                    "128",
+                    SERVICE_PIDS_LIMIT,
                     "--security-opt",
                     "no-new-privileges",
                     "--log-opt",
-                    "max-size=2m",
+                    f"max-size={LOG_MAX_SIZE}",
                     "--log-opt",
-                    "max-file=1",
+                    f"max-file={LOG_MAX_FILES}",
                     "--tmpfs",
                     str(spec["tmpfs"]),
                 ]
@@ -275,7 +226,7 @@ def prepare_environment(
                     result = subprocess.run(
                         ["docker", "exec", name, *spec["health"]],
                         capture_output=True,
-                        timeout=10,
+                        timeout=READY_PROBE_TIMEOUT,
                     )
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     raise EnvironmentError(
@@ -286,9 +237,9 @@ def prepare_environment(
                 if time.monotonic() >= deadline:
                     raise EnvironmentError(f"Test service {service} did not become ready")
                 if stop is None:
-                    time.sleep(1)
+                    time.sleep(READY_POLL_SECONDS)
                 else:
-                    stop.wait(1)
+                    stop.wait(READY_POLL_SECONDS)
         check_cancelled(stop)
         connect_sessions(task_id, resources)
         check_cancelled(stop)
@@ -352,36 +303,6 @@ def cleanup_environment(task_id: uuid.UUID) -> None:
         if name.startswith(f"tracker-session-{task_id}-"):
             docker("network", "disconnect", network, name, required=False)
     docker("network", "rm", network)
-
-
-async def purge_orphaned_environments(redis_client: Redis) -> None:
-    from services.distributed_lock import wait_for_lock
-    from services.session_heartbeat import is_session_alive
-
-    listing = await asyncio.to_thread(
-        docker,
-        "network",
-        "ls",
-        "--filter",
-        f"label={ENV_LABEL}=1",
-        "--format",
-        "{{.Name}}",
-    )
-    for name in listing.splitlines():
-        if not name.startswith(PREFIX):
-            continue
-        try:
-            task_id = uuid.UUID(name.removeprefix(PREFIX))
-        except ValueError:
-            continue
-        async with wait_for_lock(
-            redis_client,
-            f"test-environment:{task_id}",
-            ttl_seconds=900,
-            wait_seconds=0,
-        ) as locked:
-            if locked and not await is_session_alive(redis_client, task_id):
-                await run_environment_operation(task_id)
 
 
 if __name__ == "__main__":

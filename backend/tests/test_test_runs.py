@@ -341,7 +341,7 @@ class TestComposeIsolation:
 
 
 class TestAgentChecks:
-    async def test_environment_lock_survives_cancellation(
+    async def test_cancel_holds_environment_lock(
         self,
         configured_task: tuple[Task, Repository],
         db_session: AsyncSession,
@@ -386,7 +386,7 @@ class TestAgentChecks:
         assert not result["is_error"], result
         assert cleaned == [task.id]
 
-    async def test_direct_environment_is_scoped_to_current_task(
+    async def test_environment_scope(
         self,
         configured_task: tuple[Task, Repository],
         db_session: AsyncSession,
