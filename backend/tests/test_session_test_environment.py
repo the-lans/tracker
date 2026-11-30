@@ -9,6 +9,7 @@ import json
 import runpy
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,7 +50,7 @@ class TestDirectEnvironment:
         monkeypatch.setattr(env, "docker", docker)
         monkeypatch.setattr(env, "connect_sessions", lambda *args: None)
         monkeypatch.setattr(
-            env.subprocess,
+            subprocess,
             "run",
             lambda *a, **kw: subprocess.CompletedProcess(a, 0),
         )
@@ -69,21 +70,22 @@ class TestDirectEnvironment:
     def test_reuse_service(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls: list[tuple[str, ...]] = []
         monkeypatch.setattr(env, "inspect_owned", lambda *a: {"State": {"Running": True}})
-        monkeypatch.setattr(env, "docker", lambda *a, **kw: calls.append(a) or "")
+
+        def docker(*args: str, **kwargs: Any) -> str:
+            calls.append(args)
+            return ""
+
+        monkeypatch.setattr(env, "docker", docker)
         monkeypatch.setattr(env, "connect_sessions", lambda *args: None)
-        monkeypatch.setattr(
-            env.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0)
-        )
+        monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0))
         env.prepare_environment(uuid.uuid4(), "mysql,mysql")
         assert not calls
 
     def test_unready_service(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(env, "inspect_owned", lambda *a: {"State": {"Running": True}})
-        monkeypatch.setattr(
-            env.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1)
-        )
+        monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1))
         ticks = iter([0, env.READY_TIMEOUT + 1])
-        monkeypatch.setattr(env.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
         with pytest.raises(env.EnvironmentError, match="did not become ready"):
             env.prepare_environment(uuid.uuid4(), "mysql")
 
@@ -96,7 +98,12 @@ class TestDirectEnvironment:
         monkeypatch.setattr(
             env, "inspect_owned", lambda kind, *a: info if kind == "network" else {}
         )
-        monkeypatch.setattr(env, "docker", lambda *a, **kw: calls.append(a) or "")
+
+        def docker(*args: str, **kwargs: Any) -> str:
+            calls.append(args)
+            return ""
+
+        monkeypatch.setattr(env, "docker", docker)
         env.cleanup_environment(task_id)
         removed = [call[-1] for call in calls if call[:2] == ("rm", "-f")]
         assert len(removed) == len(env.SERVICES)
@@ -114,8 +121,13 @@ class TestPythonPreparation:
         (tmp_path / "uv.lock").write_text("version = 1\n")
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr("sys.argv", ["tracker-prepare-python"])
-        calls: list[Any] = []
-        monkeypatch.setattr(subprocess, "call", lambda args, **kw: calls.append((args, kw)) or 0)
+        calls: list[tuple[list[str], dict[str, Any]]] = []
+
+        def call(args: list[str], **kwargs: Any) -> int:
+            calls.append((args, kwargs))
+            return 0
+
+        monkeypatch.setattr(subprocess, "call", call)
         script = Path(__file__).resolve().parents[2] / "runners/tracker-session/prepare-python"
         with pytest.raises(SystemExit) as result:
             runpy.run_path(str(script), run_name="__main__")
@@ -135,7 +147,7 @@ class TestPythonPreparation:
 class TestEnvironmentFailures:
     def test_cleanup_requires_docker(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(
-            env.subprocess,
+            subprocess,
             "run",
             lambda *a, **kw: subprocess.CompletedProcess(
                 a, 1, "", "Cannot connect to Docker daemon"
@@ -189,7 +201,7 @@ class TestPreparationRollback:
         monkeypatch.setattr(env, "docker", docker)
         monkeypatch.setattr(env, "READY_TIMEOUT", 0)
         monkeypatch.setattr(
-            env.subprocess,
+            subprocess,
             "run",
             lambda args, **kw: subprocess.CompletedProcess(
                 args, 0 if args[2].endswith("mysql") else 1
@@ -300,7 +312,12 @@ class TestGoLintCompatibility:
         args = ["run", "--timeout=2m", "./..."]
         monkeypatch.setattr("sys.argv", ["golangci-lint", *args])
         calls: list[list[str]] = []
-        monkeypatch.setattr(subprocess, "call", lambda args: calls.append(args) or 0)
+
+        def call(arguments: list[str]) -> int:
+            calls.append(arguments)
+            return 0
+
+        monkeypatch.setattr(subprocess, "call", call)
         script = Path(__file__).resolve().parents[2] / "runners/tracker-session/golangci-lint"
         with pytest.raises(SystemExit):
             runpy.run_path(str(script), run_name="__main__")
