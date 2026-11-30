@@ -486,6 +486,12 @@ step_build_images() {
   # Контейнер сессии — процесс Claude Code CLI задачи (раздел 19.3); имя —
   # `services/session_container.py::DEFAULT_SESSION_IMAGE`.
   docker build --label "${RUNNER_IMAGE_LABEL}" -t tracker-session:latest "${INSTALL_DIR}/runners/tracker-session"
+  # Prefetch disposable direct-test services; task workers start them only on demand.
+  docker pull mysql:8.0
+  docker pull postgres:16-alpine
+  docker pull redis:7-alpine
+  mkdir -p "${DEPLOY_STATE_DIR}"
+  install -m 755 "${INSTALL_DIR}/backend/services/session_test_environment.py" "${DEPLOY_STATE_DIR}/session_test_environment.py"
 }
 
 # Шаг 6: поднятие инфраструктурных сервисов первыми, с healthcheck

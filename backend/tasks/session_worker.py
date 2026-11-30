@@ -54,6 +54,7 @@ from services.claude_config import (
 )
 from services.container_monitor import DockerCommandError, stop_task_session_containers
 from services.errors import ConflictError
+from services.failure_continuation import pause_after_failure
 from services.go_cache import remove_go_cache, trim_go_cache
 from services.knowledge_agent import build_knowledge_tools
 from services.knowledge_sections import section_snapshot
@@ -217,6 +218,56 @@ def run_task_session(
             limit_resume=limit_resume,
         ),
     )
+
+
+@celery_app.task(name="continue_failed_task", queue="sessions")
+def continue_failed_task(task_id: str, expected_failure_at: str | None) -> None:
+    run_with_fresh_pool(_continue_failed_task(uuid.UUID(task_id), expected_failure_at))
+
+
+async def _continue_failed_task(task_id: uuid.UUID, expected_failure_at: str | None) -> None:
+    with bind_task_context(task_id):
+        async with async_session_factory() as db_session, redis_connection() as redis_client:
+            task = await db_session.get(Task, task_id)
+            if task is None or task.status is not TaskStatus.FAILED:
+                return
+            if await maintenance_active(redis_client):
+                continue_failed_task.apply_async(
+                    args=[str(task_id), expected_failure_at],
+                    countdown=MAINTENANCE_RETRY_SECONDS,
+                )
+                return
+            try:
+                async with keep_session_heartbeat(
+                    redis_client,
+                    task_id,
+                    acquire_timeout=SESSION_OWNER_WAIT_SECONDS,
+                ):
+                    task = await db_session.get(Task, task_id, populate_existing=True)
+                    if task is None or task.status is not TaskStatus.FAILED:
+                        return
+                    failure_at = (
+                        task.finished_at.isoformat() if task.finished_at is not None else None
+                    )
+                    if failure_at != expected_failure_at:
+                        return
+                    await clear_task_control(redis_client, task_id)
+                    task = await pause_after_failure(
+                        db_session,
+                        task_id=task_id,
+                        expected_failure_at=expected_failure_at,
+                    )
+                    if task is not None:
+                        await _restore_paused_session(
+                            db_session,
+                            task=task,
+                            redis_client=redis_client,
+                        )
+            except SessionAlreadyOwnedError:
+                continue_failed_task.apply_async(
+                    args=[str(task_id), expected_failure_at],
+                    countdown=MAINTENANCE_RETRY_SECONDS,
+                )
 
 
 @celery_app.task(name="restore_paused_task", queue="sessions")
@@ -641,12 +692,15 @@ class _SessionControl:
         """
         Работа между нодами (правило 16): мост, добавленные репозитории,
         ребейз, ручные запросы — и команда управления после них.
-        Неразобранный конфликт ребейза означает сбой.
+        На паузе ребейз откладывается до «Продолжить», чтобы промптом можно
+        было исправить конфликт. При выполнении неразобранный конфликт — сбой.
         """
         await require_session_owner()
         await self.reconnect_bridge_if_requested()
         await self.clone_added_repositories()
-        if not await self.resolve_rebase_conflict_if_any(resume_status=status):
+        if status is not TaskStatus.PAUSED and not await self.resolve_rebase_conflict_if_any(
+            resume_status=status,
+        ):
             return CheckpointDecision.FAIL
         await self.process_manual_queue()
         return await read_task_control(self.redis_client, self.task.id)
@@ -680,8 +734,10 @@ class _SessionControl:
         logger.info("task_paused_after_node", task_id=str(self.task.id))
         return await self._stay_paused()
 
-    async def stay_paused_after_limit_wait(self) -> CheckpointDecision:
-        """Задача ждала лимита на паузе и вернулась в `paused` — пауза продолжается."""
+    async def resume_pause(self) -> CheckpointDecision:
+        """
+        Сессия восстановлена в `paused` — сначала чат и ожидание команды пользователя.
+        """
         self.resume_paused = False
         return await self._stay_paused(already_paused=True)
 
@@ -708,6 +764,8 @@ class _SessionControl:
             if command is TaskControlCommand.STOP:
                 return CheckpointDecision.STOP
             if command is TaskControlCommand.RESUME:
+                if not await self.resolve_rebase_conflict_if_any(resume_status=TaskStatus.PAUSED):
+                    return CheckpointDecision.FAIL
                 await require_session_owner()
                 # Команда забирается только после перехода: проигранный
                 # переход не должен терять «Продолжить».
@@ -1605,6 +1663,18 @@ async def _run_connected_session(
     """
     task = control.task
     session = control.claude_session
+    if control.resume_paused:
+        await require_session_owner()
+        if control.on_paused_ready is not None:
+            await control.on_paused_ready()
+        decision = await control.resume_pause()
+        if decision is not CheckpointDecision.CONTINUE:
+            resume_index = 0 if start_after_order_index is None else start_after_order_index + 1
+            return PipelineRunOutcome(
+                completed=False,
+                failed_order_index=resume_index,
+                stopped=decision is CheckpointDecision.STOP,
+            ), True
     if parent_summary is not None and parent_summary.delivered_at is None:
         if parent_summary.status is ParentSummaryStatus.READY:
             # Пересказ — ход модели: на пороге он ждёт сброса и не теряется.
@@ -1621,18 +1691,6 @@ async def _run_connected_session(
     # продолжение после `clear_context`), — до первой же ноды.
     if not await control.resolve_rebase_conflict_if_any(resume_status=TaskStatus.IN_PROGRESS):
         return None, False
-    if control.resume_paused:
-        await require_session_owner()
-        if control.on_paused_ready is not None:
-            await control.on_paused_ready()
-        decision = await control.stay_paused_after_limit_wait()
-        if decision is not CheckpointDecision.CONTINUE:
-            resume_index = 0 if start_after_order_index is None else start_after_order_index + 1
-            return PipelineRunOutcome(
-                completed=False,
-                failed_order_index=resume_index,
-                stopped=decision is CheckpointDecision.STOP,
-            ), True
     outcome = await run_pipeline(
         db_session,
         task=task,

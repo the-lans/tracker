@@ -145,7 +145,8 @@ ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
     # сменить пайплайн и запустить заново, в том числе из очереди.
     # `-> archived` — через N дней автора (раздел 14.2, `services/task_archive.py`).
     TaskStatus.FAILED: (
-        frozenset({TaskStatus.IN_PROGRESS, TaskStatus.ARCHIVED}) | PRE_LAUNCH_STATUSES
+        frozenset({TaskStatus.IN_PROGRESS, TaskStatus.PAUSED, TaskStatus.ARCHIVED})
+        | PRE_LAUNCH_STATUSES
     ),
     TaskStatus.DONE: PRE_LAUNCH_STATUSES | {TaskStatus.ARCHIVED},
     TaskStatus.ARCHIVED: PRE_LAUNCH_STATUSES,

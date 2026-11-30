@@ -53,10 +53,10 @@ export function TaskHeader({ task }: { task: Task }) {
         <TaskHeaderInfo task={task} className="mt-1 max-sm:hidden" />
       </div>
       <div
-        className="ml-auto flex flex-col items-end gap-1 max-sm:w-full max-sm:flex-row max-sm:items-center max-sm:gap-3"
+        className="ml-auto flex flex-col items-end gap-1 max-sm:w-full max-sm:flex-row max-sm:flex-wrap max-sm:items-center max-sm:gap-3"
       >
         <TaskHeaderInfo task={task} className="min-w-0 flex-1 sm:hidden" />
-        <div className="flex flex-wrap items-center justify-end gap-2 max-sm:shrink-0">
+        <div className="flex flex-wrap items-center justify-end gap-2 max-sm:max-w-full max-sm:shrink-0">
           <TaskControlButtons task={task} />
           {bridgeView === "reconnect" && <RemoteControlButton task={task} />}
         </div>

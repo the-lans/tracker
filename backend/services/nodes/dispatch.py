@@ -595,8 +595,12 @@ async def execute_node(
         )
     if node.test_repository_id is not None and prompt is not None:
         prompt += (
-            "\nТестовое окружение этой ноды: repository_id="
-            f"{node.test_repository_id}. Для проверок используй MCP tracker-tests."
+            "\nTest environment for this node: repository_id="
+            f"{node.test_repository_id}. Use MCP tracker-tests for configured checks. "
+            "If MCP or the required profile/check is unavailable, use the repository's "
+            "existing commands directly in the available isolated task environment. "
+            "A missing profile alone is not a blocker. Report actual execution results "
+            "and any unavailable dependencies; do not claim unexecuted checks passed."
         )
     if prompt is None:
         message = f"Для ноды типа {node.node_type} не передан prompt"
