@@ -26,10 +26,21 @@ def main() -> None:
         environment = module.prepare_environment(task_id, "mysql,postgres,redis")
         probe = r"""
 set -eu
-python3.14 -c 'import ssl, sqlite3, ctypes, sysconfig; from pathlib import Path; assert Path(sysconfig.get_path("include"), "Python.h").is_file()'
-for tool in go gofmt gcc pkg-config golangci-lint gocover-cobertura uv tracker-prepare-python; do command -v "$tool"; done
-MYSQL_PWD=tracker_test mysql --skip-ssl -h test-mysql -u root -e 'CREATE DATABASE direct_test_smoke; DROP DATABASE direct_test_smoke;'
-PGPASSWORD=tracker_test psql -h test-postgres -U postgres -d tracker_test -v ON_ERROR_STOP=1 -c 'CREATE TABLE direct_test_smoke(id int); DROP TABLE direct_test_smoke;'
+python3.14 - <<'PYTHON'
+import ssl, sqlite3, ctypes, sysconfig
+from pathlib import Path
+
+assert Path(sysconfig.get_path("include"), "Python.h").is_file()
+PYTHON
+for tool in go gofmt gcc pkg-config golangci-lint gocover-cobertura uv tracker-prepare-python
+do
+    command -v "$tool"
+done
+MYSQL_PWD=tracker_test mysql --skip-ssl -h test-mysql -u root \
+    -e 'CREATE DATABASE direct_test_smoke; DROP DATABASE direct_test_smoke;'
+PGPASSWORD=tracker_test psql -h test-postgres -U postgres -d tracker_test \
+    -v ON_ERROR_STOP=1 \
+    -c 'CREATE TABLE direct_test_smoke(id int); DROP TABLE direct_test_smoke;'
 redis-cli -h test-redis SET direct-test-smoke ready
 redis-cli -h test-redis DEL direct-test-smoke
 """
