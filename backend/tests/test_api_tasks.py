@@ -2352,7 +2352,7 @@ class TestContinueAfterFailure:
         response = await authed_client.post(f"/tasks/{task.id}/continue-after-failure")
         assert response.status_code == 409
 
-    async def test_queues_worker_without_changing_status(
+    async def test_queues_continuation(
         self, authed_client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         body = await _create_launchable_task(authed_client, db_session)

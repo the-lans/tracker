@@ -2979,26 +2979,13 @@ class TestInjection:
 
 
 class TestContinueAfterFailure:
-    @pytest.mark.parametrize("restore_session", [False, True])
-    @pytest.mark.parametrize(
-        ("command", "fix_conflict"),
-        [
-            (TaskControlCommand.RESUME, True),
-            (TaskControlCommand.RESUME, False),
-            (TaskControlCommand.STOP, False),
-        ],
-    )
-    async def test_rebase_waits_for_resume(
+    @pytest.fixture
+    async def failed_rebase_task(
         self,
         db_session: AsyncSession,
         worker_env: WorkerEnv,
-        redis_client: Redis,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        command: TaskControlCommand,
-        fix_conflict: bool,
-        restore_session: bool,
-    ) -> None:
+    ) -> tuple[Task, Path, Path]:
         origin = init_bare_origin(tmp_path)
         task = await _make_task(db_session, status=TaskStatus.QUEUED, origin=origin)
         await _add_node(db_session, task, order_index=0)
@@ -3030,6 +3017,30 @@ class TestContinueAfterFailure:
         )
         await _run_worker(task)
         assert await _refreshed_status(db_session, task) is TaskStatus.FAILED
+        return task, repo_dir, origin
+
+    @pytest.mark.parametrize("restore_session", [False, True])
+    @pytest.mark.parametrize(
+        ("command", "fix_conflict"),
+        [
+            (TaskControlCommand.RESUME, True),
+            (TaskControlCommand.RESUME, False),
+            (TaskControlCommand.STOP, False),
+        ],
+    )
+    async def test_rebase_on_resume(
+        self,
+        *,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        redis_client: Redis,
+        failed_rebase_task: tuple[Task, Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+        command: TaskControlCommand,
+        fix_conflict: bool,
+        restore_session: bool,
+    ) -> None:
+        task, repo_dir, origin = failed_rebase_task
         assert task.finished_at is not None
         failure_at = task.finished_at.isoformat()
 
@@ -3113,7 +3124,7 @@ class TestContinueAfterFailure:
             assert repository.merge_status is MergeStatus.CONFLICT
             assert repository.pushed_at is None
 
-    async def test_pauses_then_runs_prompt_and_next_node(
+    async def test_prompt_then_next_node(
         self,
         db_session: AsyncSession,
         worker_env: WorkerEnv,

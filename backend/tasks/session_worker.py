@@ -734,8 +734,10 @@ class _SessionControl:
         logger.info("task_paused_after_node", task_id=str(self.task.id))
         return await self._stay_paused()
 
-    async def stay_paused_after_limit_wait(self) -> CheckpointDecision:
-        """Сессия восстановлена в `paused` — сначала чат и ожидание команды пользователя."""
+    async def resume_pause(self) -> CheckpointDecision:
+        """
+        Сессия восстановлена в `paused` — сначала чат и ожидание команды пользователя.
+        """
         self.resume_paused = False
         return await self._stay_paused(already_paused=True)
 
@@ -1665,7 +1667,7 @@ async def _run_connected_session(
         await require_session_owner()
         if control.on_paused_ready is not None:
             await control.on_paused_ready()
-        decision = await control.stay_paused_after_limit_wait()
+        decision = await control.resume_pause()
         if decision is not CheckpointDecision.CONTINUE:
             resume_index = 0 if start_after_order_index is None else start_after_order_index + 1
             return PipelineRunOutcome(

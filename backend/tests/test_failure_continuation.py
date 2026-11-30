@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 class TestFailureContinuation:
     @pytest.mark.parametrize("failure_index", [None, 0])
-    async def test_startup_failure_preserves_first_node(
+    async def test_startup_failure(
         self, db_session: AsyncSession, failure_index: int | None
     ) -> None:
         task = await _make_task(db_session, status=TaskStatus.FAILED)
@@ -34,7 +34,7 @@ class TestFailureContinuation:
         assert result is not None and result.status is TaskStatus.PAUSED
         assert await first_unfinished_order_index(db_session, task.id) == 0
 
-    async def test_old_delivery_cannot_skip_new_failure(self, db_session: AsyncSession) -> None:
+    async def test_stale_delivery(self, db_session: AsyncSession) -> None:
         task = await _make_task(db_session, status=TaskStatus.FAILED)
         node = await _add_node(db_session, task, order_index=0)
         task.last_failed_order_index = 0
@@ -57,7 +57,7 @@ class TestFailureContinuation:
         binding = await db_session.scalar(sa.select(TaskNode).where(TaskNode.task_id == task.id))
         assert binding is not None and binding.is_enabled
 
-    async def test_redelivery_is_noop(self, db_session: AsyncSession) -> None:
+    async def test_redelivery(self, db_session: AsyncSession) -> None:
         task = await _make_task(db_session, status=TaskStatus.FAILED)
         node = await _add_node(db_session, task, order_index=0)
         task.last_failed_order_index = 0

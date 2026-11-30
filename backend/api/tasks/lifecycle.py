@@ -10,6 +10,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.status import HTTP_202_ACCEPTED
 
 from api.dependencies import get_current_user
 from api.schemas import BindPipelineRequest, TaskResponse, TaskStatusChangeRequest
@@ -120,7 +121,7 @@ async def restart_task(
     return task
 
 
-@router.post("/{task_id}/continue-after-failure", status_code=202)
+@router.post("/{task_id}/continue-after-failure", status_code=HTTP_202_ACCEPTED)
 async def continue_after_failure(
     task_id: uuid.UUID,
     db_session: Annotated[AsyncSession, Depends(get_session)],
