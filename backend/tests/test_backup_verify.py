@@ -208,7 +208,9 @@ class TestVerify:
         storage: S3Storage,
         environment: VerifyEnvironment,
     ) -> None:
-        client.objects[_KEY].body = client.objects[_KEY].body[:-1] + b"\x00"
+        original = client.objects[_KEY].body
+        # Фиксированный байт мог совпасть с исходным; XOR всегда меняет содержимое.
+        client.objects[_KEY].body = original[:-1] + bytes([original[-1] ^ 1])
 
         with pytest.raises(BackupError, match="SHA-256"):
             await _verify(db_session, redis_client, storage, environment)
