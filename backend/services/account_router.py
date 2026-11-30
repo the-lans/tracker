@@ -67,6 +67,8 @@ from services.llm_accounts import mark_account_rate_limited
 from services.llm_providers import PROVIDERS, get_provider, provider_effort
 from services.llm_routing import TurnPlan, TurnRoute, publish_route
 from services.llm_usage import (
+    USAGE_PROXY_UNAVAILABLE_MESSAGE,
+    record_usage_failure,
     refresh_account_usage,
     turns_since_usage_check,
 )
@@ -117,7 +119,9 @@ def _utcnow() -> datetime:
 
 
 class TaskAccountRouter:
-    """Выбор аккаунта на каждый ход сессии одной задачи; живёт, пока воркер держит сессию."""
+    """
+    Выбор аккаунта на каждый ход сессии одной задачи; живёт, пока воркер держит сессию.
+    """
 
     def __init__(
         self,
@@ -180,7 +184,9 @@ class TaskAccountRouter:
         return TurnPlan(route=route, compact_with=compact_with)
 
     async def finish_compaction(self, plan: TurnPlan, *, succeeded: bool) -> None:
-        """Сжатие выполнено: событие `llm_context_compacted` и маршрут самого хода."""
+        """
+        Сжатие выполнено: событие `llm_context_compacted` и маршрут самого хода.
+        """
         compact_with = plan.compact_with
         assert compact_with is not None
         if compact_with != plan.route:
@@ -382,7 +388,9 @@ class TaskAccountRouter:
         return author.llm_switch_threshold_5h_pct
 
     async def _views(self, accounts: Sequence[LlmAccount]) -> list[AccountView]:
-        """Нагрузка аккаунтов: задачи в работе на них и идущие ходы других задач."""
+        """
+        Нагрузка аккаунтов: задачи в работе на них и идущие ходы других задач.
+        """
         task = self._task
         tasks_stmt = (
             sa.select(Task.current_llm_account_id, sa.func.count(Task.id))
@@ -415,7 +423,9 @@ class TaskAccountRouter:
         ]
 
     async def _tasks_in_work(self) -> int:
-        """Задачи автора в работе; выбирающая задача — среди них, в каком бы статусе ни была."""
+        """
+        Задачи автора в работе; выбирающая задача — среди них, в каком бы статусе ни была.
+        """
         task = self._task
         stmt = sa.select(sa.func.count(Task.id)).where(
             Task.created_by == task.created_by,
@@ -433,6 +443,7 @@ class TaskAccountRouter:
             sa.update(LlmAccount)
             .where(
                 LlmAccount.id == account.id,
+                LlmAccount.usage_5h_supported.is_not(False),
                 sa.or_(
                     LlmAccount.window_started_at.is_(None),
                     LlmAccount.window_started_at <= now - FIVE_HOUR_WINDOW,
@@ -461,8 +472,9 @@ class TaskAccountRouter:
         if auth_index is None:
             return
         await refresh_account_usage(
-            self._cliproxy,
-            account,
+            cliproxy=self._cliproxy,
+            account=account,
+            db_session=self._db,
             auth_index=auth_index,
             now=self._clock(),
             turns=await turns_since_usage_check(self._db, account),
@@ -475,6 +487,13 @@ class TaskAccountRouter:
         except ExternalServiceError as exc:
             # Выбор продолжается по прежнему расходу (раздел 19.7, «Расход окон лимита»).
             logger.warning("llm_usage_credentials_unavailable", error=exc.message)
+            await record_usage_failure(
+                db_session=self._db,
+                account=account,
+                credential_name=account.cliproxy_credential,
+                now=self._clock(),
+                message=USAGE_PROXY_UNAVAILABLE_MESSAGE,
+            )
             return None
         return next(
             (item.auth_index for item in credentials if item.name == account.cliproxy_credential),

@@ -19,7 +19,11 @@ const LOGIN_POLL_MS = 2000;
 
 /** Аккаунты пользователя в порядке переключения (`switch_order`, раздел 19.7). */
 export function useLlmAccounts() {
-  return useQuery({ queryKey: KEY, queryFn: () => api.get<LlmAccount[]>("/llm-accounts") });
+  return useQuery({
+    queryKey: KEY,
+    queryFn: () => api.get<LlmAccount[]>("/llm-accounts"),
+    refetchInterval: 60_000,
+  });
 }
 
 /**
@@ -117,4 +121,12 @@ export function useLlmLoginStatus(llmAccountId: string, enabled: boolean) {
     enabled,
     refetchInterval: (query) => (query.state.data?.state === "wait" ? LOGIN_POLL_MS : false),
   });
+}
+
+
+export function useRefreshLlmUsage(llmAccountId: string) {
+  return useInvalidatingMutation(
+    () => api.post<LlmAccount>(`/llm-accounts/${llmAccountId}/usage/refresh`),
+    [KEY, ["admin", "monitoring"]],
+  );
 }

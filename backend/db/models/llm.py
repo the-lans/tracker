@@ -19,7 +19,9 @@ USAGE_PCT_TYPE = sa.Numeric(5, 2)
 
 
 class LlmAccount(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
-    """Вход пользователя в подписку провайдера, сохранённый в LLM-прокси (раздел 19.5)."""
+    """
+    Вход пользователя в подписку провайдера, сохранённый в LLM-прокси (раздел 19.5).
+    """
 
     __tablename__ = "llm_accounts"
     __table_args__ = (
@@ -60,12 +62,23 @@ class LlmAccount(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     )
     # Когда истекает исчерпанное окно лимита (раздел 16.2, `check_llm_account_limits`).
     rate_limit_resets_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    # Реальный отказ модели/провайдера: общий снимок расхода его не отменяет.
+    provider_rate_limit_resets_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True)
+    )
     # Расход окон по последнему опросу через прокси (раздел 19.7); NULL — неизвестен.
     usage_5h_pct: Mapped[Decimal | None] = mapped_column(USAGE_PCT_TYPE)
     usage_week_pct: Mapped[Decimal | None] = mapped_column(USAGE_PCT_TYPE)
     usage_5h_resets_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     usage_week_resets_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     usage_checked_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    # None — неизвестно, False — подтверждено отсутствие окна.
+    usage_5h_supported: Mapped[bool | None] = mapped_column(sa.Boolean)
+    usage_week_supported: Mapped[bool | None] = mapped_column(sa.Boolean)
+    usage_plan: Mapped[str | None] = mapped_column(sa.String)
+    usage_attempted_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    usage_error: Mapped[str | None] = mapped_column(sa.String)
+
     # Раздел 19.7: окно открыл трекер первым ходом — опрос видит его с задержкой.
     window_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     # Средняя стоимость хода в процентах 5-часового окна — резерв идущих ходов.

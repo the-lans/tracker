@@ -26,7 +26,7 @@ from services.access import owner_filter
 from services.errors import ConflictError, ValidationError
 from services.integrity import ACCOUNT_IN_USE, commit_or_conflict, ensure_llm_account_deletable
 from services.llm_providers import get_provider
-from services.llm_usage import UNKNOWN_RATE_LIMIT_WINDOW
+from services.llm_usage import UNKNOWN_RATE_LIMIT_WINDOW, managed_limit_write
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -42,12 +42,16 @@ _PREFIX_ID_LENGTH = 12
 
 
 def account_prefix(account_id: uuid.UUID) -> str:
-    """Префикс учётки аккаунта в прокси (раздел 3.1): `acc-` и 12 hex-символов id."""
+    """
+    Префикс учётки аккаунта в прокси (раздел 3.1): `acc-` и 12 hex-символов id.
+    """
     return _PREFIX_TEMPLATE.format(account_id.hex[:_PREFIX_ID_LENGTH])
 
 
 async def next_switch_order(db_session: AsyncSession, owner_id: uuid.UUID) -> int:
-    """Место нового аккаунта — в конце порядка переключения владельца (раздел 15.1)."""
+    """
+    Место нового аккаунта — в конце порядка переключения владельца (раздел 15.1).
+    """
     stmt = sa.select(sa.func.coalesce(sa.func.max(LlmAccount.switch_order), 0)).where(
         LlmAccount.created_by == owner_id,
     )
@@ -67,7 +71,11 @@ async def restore_expired_rate_limits(
             LlmAccount.rate_limit_resets_at.is_not(None),
             LlmAccount.rate_limit_resets_at <= now,
         )
-        .values(status=LlmAccountStatus.ACTIVE, rate_limit_resets_at=None)
+        .values(
+            status=LlmAccountStatus.ACTIVE,
+            rate_limit_resets_at=None,
+            provider_rate_limit_resets_at=None,
+        )
         .returning(LlmAccount.id)
     )
     restored = list((await db_session.execute(stmt)).scalars().all())
@@ -84,7 +92,9 @@ async def create_account(
     label: str,
     provider: str,
 ) -> LlmAccount:
-    """Новый аккаунт — в конце порядка переключения, до входа `login_required`."""
+    """
+    Новый аккаунт — в конце порядка переключения, до входа `login_required`.
+    """
     get_provider(provider)
     account_id = uuid.uuid4()
     account = LlmAccount(
@@ -126,7 +136,9 @@ async def ensure_model_available(
     account: LlmAccount,
     model: str,
 ) -> None:
-    """Раздел 3.1: модель по умолчанию — из списка моделей учётки, иначе 422."""
+    """
+    Раздел 3.1: модель по умолчанию — из списка моделей учётки, иначе 422.
+    """
     if account.cliproxy_credential is None:
         raise ValidationError("Модель выбирается после входа в аккаунт")
     if model not in await account_models(cliproxy, account):
@@ -139,7 +151,9 @@ async def reorder_accounts(
     owner_id: uuid.UUID,
     account_ids: list[uuid.UUID],
 ) -> list[LlmAccount]:
-    """Раздел 15.1: новый порядок переключения — все аккаунты владельца по одному разу."""
+    """
+    Раздел 15.1: новый порядок переключения — все аккаунты владельца по одному разу.
+    """
     accounts = await owned_accounts(db_session, owner_id)
     by_id = {account.id: account for account in accounts}
     if len(account_ids) != len(set(account_ids)) or set(account_ids) != by_id.keys():
@@ -161,7 +175,9 @@ async def owned_accounts(db_session: AsyncSession, owner_id: uuid.UUID) -> list[
 
 
 async def visible_accounts(db_session: AsyncSession, user: User) -> list[LlmAccount]:
-    """Раздел 15.1: свои аккаунты в порядке переключения, у `admin` — все, по владельцам."""
+    """
+    Раздел 15.1: свои аккаунты в порядке переключения, у `admin` — все, по владельцам.
+    """
     stmt = (
         sa.select(LlmAccount)
         .where(owner_filter(LlmAccount.created_by, user))
@@ -224,7 +240,8 @@ async def set_account_enabled(
         return
     if account.cliproxy_credential is not None:
         await cliproxy.set_credential_disabled(account.cliproxy_credential, disabled=not enabled)
-    account.status = _enabled_status(account, now=now) if enabled else LlmAccountStatus.DISABLED
+    async with managed_limit_write(db_session):
+        account.status = _enabled_status(account, now=now) if enabled else LlmAccountStatus.DISABLED
     await db_session.commit()
     logger.info("llm_account_enabled_changed", account_id=str(account.id), enabled=enabled)
 
@@ -269,21 +286,31 @@ async def mark_account_rate_limited(
 ) -> None:
     moment = now or datetime.now(UTC)
     until = resets_at or moment + UNKNOWN_RATE_LIMIT_WINDOW
-    changed = await db_session.scalar(
-        sa.update(LlmAccount)
-        .where(
-            LlmAccount.id == account_id,
-            sa.or_(
-                LlmAccount.status == LlmAccountStatus.ACTIVE,
-                sa.and_(
-                    LlmAccount.status == LlmAccountStatus.RATE_LIMITED,
-                    LlmAccount.rate_limit_resets_at <= moment,
-                ),
-            ),
-        )
-        .values(status=LlmAccountStatus.RATE_LIMITED, rate_limit_resets_at=until)
-        .returning(LlmAccount.id)
+    later_reset = (
+        LlmAccount.provider_rate_limit_resets_at < until if resets_at is not None else sa.false()
     )
+    async with managed_limit_write(db_session):
+        changed = await db_session.scalar(
+            sa.update(LlmAccount)
+            .where(
+                LlmAccount.id == account_id,
+                LlmAccount.status.in_((LlmAccountStatus.ACTIVE, LlmAccountStatus.RATE_LIMITED)),
+                sa.or_(
+                    LlmAccount.status == LlmAccountStatus.ACTIVE,
+                    LlmAccount.provider_rate_limit_resets_at.is_(None),
+                    LlmAccount.provider_rate_limit_resets_at <= moment,
+                    later_reset,
+                ),
+            )
+            .values(
+                status=LlmAccountStatus.RATE_LIMITED,
+                provider_rate_limit_resets_at=sa.func.greatest(
+                    LlmAccount.provider_rate_limit_resets_at, until
+                ),
+                rate_limit_resets_at=sa.func.greatest(LlmAccount.rate_limit_resets_at, until),
+            )
+            .returning(LlmAccount.id)
+        )
     await db_session.commit()
     if changed is not None:
         logger.info("llm_account_rate_limited", account_id=str(account_id), resets_at=until)

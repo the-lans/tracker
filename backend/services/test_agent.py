@@ -231,8 +231,9 @@ async def ci_agent_route(owner_id: uuid.UUID, *, run_id: uuid.UUID | None = None
             )
             if credential is not None:
                 await refresh_account_usage(
-                    proxy,
-                    account,
+                    cliproxy=proxy,
+                    account=account,
+                    db_session=db,
                     auth_index=credential.auth_index,
                     now=datetime.now(UTC),
                 )

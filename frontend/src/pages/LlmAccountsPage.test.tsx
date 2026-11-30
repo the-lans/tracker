@@ -65,11 +65,11 @@ describe("LlmAccountsPage", () => {
       expect(await screen.findByRole("button", { name: button })).toBeInTheDocument();
     });
 
-    test("у активного аккаунта кнопки входа нет", async ({ api }) => {
+    test("повторный вход доступен у активного аккаунта", async ({ api }) => {
       renderPage(api, [claude]);
 
       await screen.findByText("Claude — основной");
-      expect(screen.queryByRole("button", { name: /Войти/ })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Войти заново" })).toBeInTheDocument();
     });
   });
 
@@ -106,4 +106,38 @@ describe("LlmAccountsPage", () => {
 
     expect(await screen.findByLabelText("5 часов: неизвестно")).toHaveTextContent("—");
   });
+});
+
+
+test("отсутствующее окно не показывает старый процент", async ({ api }) => {
+  renderPage(api, [makeLlmAccount({
+    usage_5h_supported: false, usage_5h_pct: "99.00", usage_plan: "pro",
+    usage_week_pct: "20.00", usage_checked_at: new Date().toISOString(),
+  })]);
+  expect(await screen.findByLabelText("5 часов: лимит отсутствует")).toBeInTheDocument();
+  expect(screen.queryByText("99%")).not.toBeInTheDocument();
+  expect(screen.getByText(/Тариф: pro/)).toBeInTheDocument();
+});
+
+test("ошибка опроса видна вместе с устаревшими данными", async ({ api }) => {
+  renderPage(api, [makeLlmAccount({ usage_error: "Требуется повторный вход в аккаунт" })]);
+  expect(await screen.findByText(/Данные устарели/)).toHaveTextContent("Требуется повторный вход");
+});
+
+test("ручное обновление опрашивает лимиты на сервере", async ({ api }) => {
+  api.respond("POST /llm-accounts/acc1/usage/refresh", claude);
+  const { user } = renderPage(api, [makeLlmAccount()]);
+  await user.click(await screen.findByRole("button", { name: "Обновить лимиты" }));
+  expect(api.mutations()).toEqual([
+    { method: "POST", path: "/llm-accounts/acc1/usage/refresh" },
+  ]);
+});
+
+test("новый провайдер без опроса использует серверный признак поддержки", async ({ api }) => {
+  renderPage(api, [makeLlmAccount({ provider: "future-provider", reports_usage: false })]);
+  expect(await screen.findByText("Данные лимитов недоступны через текущую интеграцию")).toBeInTheDocument();
+  expect(screen.queryByLabelText(/5 часов:/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Обновить лимиты" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Войти заново" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Выключить" })).toBeInTheDocument();
 });

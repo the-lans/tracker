@@ -1,10 +1,10 @@
+import { LlmUsageStatus } from "@/components/llmAccounts/LlmUsageStatus";
 import { Badge } from "@/components/ui/badge";
 import { LlmUsageMeter } from "@/components/llmAccounts/LlmUsageMeter";
 import { MonitoringCard } from "@/components/monitoring/MonitoringCard";
 import { useLlmUsage } from "@/hooks/useMonitoring";
 import { LLM_ACCOUNT_STATUS_LABEL, LLM_ACCOUNT_STATUS_TONE } from "@/lib/labels";
 import type { AccountUsage } from "@/lib/monitoring.types";
-import { formatRelativeShort } from "@/lib/utils";
 
 function AccountUsageRow({ account }: { account: AccountUsage }) {
   return (
@@ -20,12 +20,24 @@ function AccountUsageRow({ account }: { account: AccountUsage }) {
           {account.owner_email}
         </span>
       </div>
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <LlmUsageMeter label="5 часов" pct={account.usage_5h_pct} resetsAt={account.usage_5h_resets_at} />
-        <LlmUsageMeter label="Неделя" pct={account.usage_week_pct} resetsAt={account.usage_week_resets_at} />
-      </div>
+      {account.reports_usage !== false && (
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <LlmUsageMeter
+            label="5 часов"
+            supported={account.usage_5h_supported}
+            pct={account.usage_5h_pct}
+            resetsAt={account.usage_5h_resets_at}
+          />
+          <LlmUsageMeter
+            label="Неделя"
+            supported={account.usage_week_supported}
+            pct={account.usage_week_pct}
+            resetsAt={account.usage_week_resets_at}
+          />
+        </div>
+      )}
       <div className="text-caption text-text-3">
-        Опрос: {formatRelativeShort(account.usage_checked_at)} · переключений на аккаунт за сутки:{" "}
+        <LlmUsageStatus account={account} /> · переключений на аккаунт за сутки:{" "}
         {account.switches_to_24h}
       </div>
     </li>

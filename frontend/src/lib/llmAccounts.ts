@@ -50,3 +50,20 @@ export function hasUsableAccount(accounts: LlmAccount[], ownerId: string | undef
 export function launchWaitHint(waitUntil: string): string {
   return `Все LLM-аккаунты на пороге — задача начнёт работу в ${formatResetTime(waitUntil)}`;
 }
+
+export interface UsageStatus {
+  provider: string;
+  reports_usage?: boolean | null;
+  usage_checked_at: string | null;
+  usage_attempted_at?: string | null;
+  usage_error?: string | null;
+  usage_plan?: string | null;
+}
+
+export function usageIsStale(account: UsageStatus): boolean {
+  if (account.reports_usage === false) return false;
+  return (
+    Boolean(account.usage_error) || !account.usage_checked_at
+    || Date.now() - Date.parse(account.usage_checked_at) > 10 * 60 * 1000
+  );
+}

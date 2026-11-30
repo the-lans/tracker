@@ -1,4 +1,4 @@
-import { LogIn, Power } from "lucide-react";
+import { LogIn, Power, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -8,8 +8,9 @@ import { EditButton } from "@/components/common/actions/EditButton";
 import { ReorderButton } from "@/components/common/actions/ReorderButton";
 import { OwnerLabel } from "@/components/common/avatar/OwnerLabel";
 import { LlmLimitStateBadge } from "@/components/llmAccounts/LlmLimitStateBadge";
+import { LlmUsageStatus } from "@/components/llmAccounts/LlmUsageStatus";
 import { LlmUsageMeter } from "@/components/llmAccounts/LlmUsageMeter";
-import { useDeleteLlmAccount, useUpdateLlmAccount } from "@/hooks/useLlmAccounts";
+import { useDeleteLlmAccount, useUpdateLlmAccount, useRefreshLlmUsage } from "@/hooks/useLlmAccounts";
 import { errorMessage } from "@/lib/errors";
 import {
   LLM_ACCOUNT_STATUS_LABEL,
@@ -17,7 +18,7 @@ import {
   REASONING_EFFORT_LABEL,
 } from "@/lib/labels";
 import { LlmAccountStatus, type LlmAccount, type LlmProvider, type User } from "@/lib/types";
-import { formatDateTime, formatRelativeShort } from "@/lib/utils";
+import { formatDateTime } from "@/lib/utils";
 
 /**
  * Раздел 15.1: строка аккаунта в порядке переключения — провайдер, модель,
@@ -45,7 +46,8 @@ export function LlmAccountRow({
   const deleteAccount = useDeleteLlmAccount();
   const disabled = account.status === LlmAccountStatus.DISABLED;
   const loginLabel = account.signed_in ? "Войти заново" : "Войти";
-  const needsLogin = !account.signed_in || account.status === LlmAccountStatus.LOGIN_REQUIRED;
+  const reportsUsage = account.reports_usage ?? provider?.reports_usage;
+  const refreshUsage = useRefreshLlmUsage(account.id);
 
   function toggleEnabled() {
     update.mutate(
@@ -55,10 +57,10 @@ export function LlmAccountRow({
   }
 
   return (
-    // Строка в одну линию — только на широком экране: уже бейджи состояния
-    // наезжали бы на шкалы расхода, поэтому ниже xl шкалы и кнопки — под названием.
-    <Card className="flex flex-col gap-3 xl:flex-row xl:items-center">
-      <div className="flex min-w-0 flex-1 items-start gap-2 xl:items-center">
+    // На широком экране блоки могут стоять рядом, пока названию остаётся
+    // достаточно места; иначе лимиты и кнопки переносятся целиком под него.
+    <Card className="flex flex-col gap-3 xl:flex-row xl:flex-wrap xl:items-center">
+      <div className="flex min-w-0 flex-1 items-start gap-2 xl:min-w-64 xl:items-center">
         <div className="flex shrink-0 flex-col">
           <ReorderButton name={account.label} direction="up" disabled={!onMoveUp} onMove={() => onMoveUp?.()} />
           <ReorderButton name={account.label} direction="down" disabled={!onMoveDown} onMove={() => onMoveDown?.()} />
@@ -85,29 +87,47 @@ export function LlmAccountRow({
           <OwnerLabel ownerId={account.created_by} />
         </div>
       </div>
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between xl:shrink-0">
-        {provider?.reports_usage !== false && account.signed_in && (
+      <div className="flex min-w-0 max-w-full flex-col gap-3 sm:flex-row sm:items-center sm:justify-between xl:shrink-0">
+        {account.signed_in && (
           <div className="grid grid-cols-2 gap-3 sm:w-72">
-            <LlmUsageMeter
-              label="5 часов"
-              pct={account.usage_5h_pct}
-              resetsAt={account.usage_5h_resets_at}
-              threshold={thresholds?.llm_switch_threshold_5h_pct}
-            />
-            <LlmUsageMeter
-              label="Неделя"
-              pct={account.usage_week_pct}
-              resetsAt={account.usage_week_resets_at}
-            />
+            {reportsUsage !== false && (
+              <>
+                <LlmUsageMeter
+                  label="5 часов"
+                  supported={account.usage_5h_supported}
+                  pct={account.usage_5h_pct}
+                  resetsAt={account.usage_5h_resets_at}
+                  threshold={thresholds?.llm_switch_threshold_5h_pct}
+                />
+                <LlmUsageMeter
+                  label="Неделя"
+                  supported={account.usage_week_supported}
+                  pct={account.usage_week_pct}
+                  resetsAt={account.usage_week_resets_at}
+                />
+              </>
+            )}
             <span className="col-span-2 text-caption text-text-3">
-              опрос: {formatRelativeShort(account.usage_checked_at)}
+              <LlmUsageStatus account={{ ...account, reports_usage: reportsUsage }} />
             </span>
           </div>
         )}
         <div className="flex flex-wrap items-center gap-1">
-          {needsLogin && (
-            <Button size="sm" onClick={onLogin}>
-              <LogIn className="size-4" /> {loginLabel}
+          <Button size="sm" onClick={onLogin}>
+            <LogIn className="size-4" /> {loginLabel}
+          </Button>
+          {account.signed_in && reportsUsage !== false && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={refreshUsage.isPending}
+              onClick={() =>
+                refreshUsage.mutate(undefined, {
+                  onError: (error) => toast.error(errorMessage(error, "Не удалось обновить лимиты")),
+                })
+              }
+            >
+              <RefreshCw className="size-4" /> Обновить лимиты
             </Button>
           )}
           <Button size="sm" variant="secondary" onClick={toggleEnabled} disabled={update.isPending}>

@@ -31,7 +31,7 @@ describe("TaskLlmAccountBadge", () => {
     renderBadge(api, { llm_account_id: "a1", current_llm_account_id: "a2" });
 
     expect(await screen.findByLabelText("Текущий LLM-аккаунт")).toHaveTextContent(
-      "Codex — запасной · Codex (OpenAI) · gpt-5.5-codex · 5 ч 4% · нед. 20.5%",
+      "Codex — запасной · Codex (OpenAI) · gpt-5.5-codex · данные лимитов устарели · 5 ч 4% · нед. 20.5%",
     );
   });
 

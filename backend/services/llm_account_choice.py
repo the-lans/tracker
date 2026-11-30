@@ -52,7 +52,9 @@ _STATUS_REASONS = {
 
 
 class NoLlmAccountAvailableError(Exception):
-    """У автора задачи нет ни одного аккаунта, которым можно выполнить ход (п. 5)."""
+    """
+    У автора задачи нет ни одного аккаунта, которым можно выполнить ход (п. 5).
+    """
 
     message = "Нет доступного LLM-аккаунта"
 
@@ -151,6 +153,8 @@ def _suitable(account: LlmAccount, *, plan_prompt: bool, model_override: str | N
 
 def window_end(account: LlmAccount, *, now: datetime) -> datetime | None:
     """Когда сбросится идущее 5-часовое окно; None — окно не идёт."""
+    if account.usage_5h_supported is False:
+        return None
     resets_at = account.usage_5h_resets_at
     if resets_at is not None and resets_at > now:
         return resets_at
@@ -166,7 +170,11 @@ def _window_start(account: LlmAccount, *, now: datetime) -> datetime | None:
 
 
 def _usage_5h(account: LlmAccount, *, now: datetime) -> Decimal | None:
-    """Расход идущего 5-часового окна; после его сброса прежний расход не действует."""
+    """
+    Расход идущего 5-часового окна; после его сброса прежний расход не действует.
+    """
+    if account.usage_5h_supported is False:
+        return None
     resets_at = account.usage_5h_resets_at
     if resets_at is not None and resets_at <= now:
         return None
@@ -190,7 +198,7 @@ def _exhausted(account: LlmAccount, *, now: datetime) -> AccountLimit | None:
     resets_at = account.rate_limit_resets_at
     if account.status is LlmAccountStatus.RATE_LIMITED and _not_reset(resets_at, now=now):
         return AccountLimit(LimitState.EXHAUSTED, until=resets_at)
-    week = account.usage_week_pct
+    week = account.usage_week_pct if account.usage_week_supported is not False else None
     resets_at = account.usage_week_resets_at
     if week is not None and week >= FULL_USAGE_PCT and _not_reset(resets_at, now=now):
         return AccountLimit(LimitState.EXHAUSTED, until=resets_at)
@@ -201,7 +209,7 @@ def _week_at_threshold(account: LlmAccount, *, week_threshold_pct: int, now: dat
     """
     Недельный расход дошёл до порога; после сброса недели прежний расход не действует.
     """
-    week = account.usage_week_pct
+    week = account.usage_week_pct if account.usage_week_supported is not False else None
     return (
         week is not None
         and week >= week_threshold_pct
@@ -260,7 +268,7 @@ def _free_order(account: LlmAccount, *, now: datetime) -> tuple[int, float, int]
     Какое свободное окно открыть первым: неделя, которая сгорит раньше
     одного окна, затем — наибольшее недельное давление.
     """
-    week = account.usage_week_pct
+    week = account.usage_week_pct if account.usage_week_supported is not False else None
     if week is None:
         return (2, 0.0, account.switch_order)
     hours = _hours_until(account.usage_week_resets_at, now=now, default=_WEEK)
@@ -309,7 +317,11 @@ class _Pool:
             for view in self.views.values()
             if (start := _window_start(view.account, now=request.now)) is not None
         ]
-        available = len(self.ids(LimitState.RUNNING)) + len(self.ids(LimitState.FREE))
+        available = sum(
+            limit.state in (LimitState.RUNNING, LimitState.FREE)
+            and self.account(key).usage_5h_supported is not False
+            for key, limit in self.limits.items()
+        )
         if not starts or available == 0:
             return True
         return request.now - max(starts) >= FIVE_HOUR_WINDOW / available
@@ -364,7 +376,11 @@ def _choice(pool: _Pool, account_id: uuid.UUID) -> AccountChoice:
         reason = LlmSwitchReason.START
     else:
         reason = _switch_reason(pool, chosen_running=not opens)
-    return AccountChoice(pool.account(account_id), reason, opens_window=opens)
+    return AccountChoice(
+        pool.account(account_id),
+        reason,
+        opens_window=opens and pool.account(account_id).usage_5h_supported is not False,
+    )
 
 
 def _should_open_window(pool: _Pool, running: list[uuid.UUID]) -> bool:
@@ -394,6 +410,7 @@ def choose_account(
     pool = _pool(views, request)
     running = pool.ids(LimitState.RUNNING)
     free = pool.ids(LimitState.FREE)
+    windowless = [key for key in free if pool.account(key).usage_5h_supported is False]
     if not running and not free:
         return _wait_or_fail(pool)
     current = request.current_id
@@ -402,6 +419,20 @@ def choose_account(
     start = request.start_id
     if current is None and start is not None and (start in running or start in free):
         return _choice(pool, start)
+    if current in windowless:
+        return _choice(pool, current)
+    if windowless and not running:
+        if current in free:
+            return _choice(pool, current)
+        chosen = min(
+            free,
+            key=lambda key: (
+                pool.views[key].tasks,
+                _free_order(pool.account(key), now=request.now),
+            ),
+        )
+        return _choice(pool, chosen)
+    free = [key for key in free if key not in windowless]
     if free and _should_open_window(pool, running):
         # Окно сбросилось у текущего аккаунта — он и открывает новое: кеш промта тот же.
         if current in free:

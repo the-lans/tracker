@@ -89,6 +89,8 @@ class TestParseOpenai:
         assert parse_usage(UsageSource.OPENAI_WHAM, body) == UsageSnapshot(
             five_hour=UsageWindow(Decimal("4.00"), _RESET_5H),
             week=UsageWindow(Decimal("42.00"), _RESET_WEEK),
+            plan="plus",
+            allowed=True,
         )
 
     def test_swapped_windows(self) -> None:
@@ -189,9 +191,9 @@ class TestApplyUsage:
 
     @pytest.mark.parametrize(
         "status",
-        [LlmAccountStatus.DISABLED, LlmAccountStatus.LOGIN_REQUIRED, LlmAccountStatus.RATE_LIMITED],
+        [LlmAccountStatus.DISABLED, LlmAccountStatus.LOGIN_REQUIRED],
     )
-    def test_only_active_rate_limited(self, status: LlmAccountStatus) -> None:
+    def test_disabled_and_login_required_statuses_preserved(self, status: LlmAccountStatus) -> None:
         account = _account(status)
 
         apply_usage(account, _snapshot("100", None), now=_NOW)
@@ -308,19 +310,35 @@ def app_logs(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     async def record(**kwargs: Any) -> None:
         written.append(kwargs)
 
+    async def no_notification(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr("services.llm_account_checks.notify_user_event", no_notification)
     monkeypatch.setattr(llm_usage, "write_app_log", record)
     return written
 
 
+async def _persist_usage_account(db_session: AsyncSession, account: LlmAccount) -> None:
+    account.created_by = (await make_user(db_session)).id
+    account.cliproxy_prefix = f"acc-{account.id.hex[:12]}"
+    account.switch_order = 1
+    db_session.add(account)
+    await db_session.flush()
+
+
 class TestRefreshAccountUsage:
-    async def test_polls_through_proxy(self, app_logs: list[dict[str, Any]]) -> None:
+    async def test_polls_through_proxy(
+        self, app_logs: list[dict[str, Any]], db_session: AsyncSession
+    ) -> None:
         body = _anthropic({"utilization": 20}, {"utilization": 30})
         calls: list[dict[str, Any]] = []
         account = _account()
 
+        await _persist_usage_account(db_session, account)
         snapshot = await refresh_account_usage(
-            _cliproxy(httpx.Response(200, json={"status_code": 200, "body": body}), calls),
-            account,
+            cliproxy=_cliproxy(httpx.Response(200, json={"status_code": 200, "body": body}), calls),
+            account=account,
+            db_session=db_session,
             auth_index="idx-1",
             now=_NOW,
         )
@@ -349,13 +367,16 @@ class TestRefreshAccountUsage:
         self,
         reply: httpx.Response,
         app_logs: list[dict[str, Any]],
+        db_session: AsyncSession,
     ) -> None:
         account = _account()
         account.usage_5h_pct = Decimal("10")
 
+        await _persist_usage_account(db_session, account)
         snapshot = await refresh_account_usage(
-            _cliproxy(reply, []),
-            account,
+            cliproxy=_cliproxy(reply, []),
+            account=account,
+            db_session=db_session,
             auth_index="idx-1",
             now=_NOW,
         )
@@ -364,14 +385,200 @@ class TestRefreshAccountUsage:
         assert (account.usage_5h_pct, account.usage_checked_at) == (Decimal("10"), None)
         assert [entry["source"] for entry in app_logs] == ["llm_usage"]
 
-    async def test_provider_without_usage(self, app_logs: list[dict[str, Any]]) -> None:
+    async def test_provider_without_usage(
+        self, app_logs: list[dict[str, Any]], db_session: AsyncSession
+    ) -> None:
         calls: list[dict[str, Any]] = []
 
         snapshot = await refresh_account_usage(
-            _cliproxy(httpx.Response(500), calls),
-            _account(provider="google"),
+            cliproxy=_cliproxy(httpx.Response(500), calls),
+            account=_account(provider="google"),
+            db_session=db_session,
             auth_index="idx-1",
             now=_NOW,
         )
 
         assert (snapshot, calls, app_logs) == (None, [], [])
+
+
+class TestSubscriptionWindows:
+    @pytest.mark.parametrize("plan", ["pro", "pro_100", "pro_200", "pro_500"])
+    def test_pro_weekly_window(self, plan: str) -> None:
+        body = json.dumps(
+            {
+                "plan_type": plan,
+                "rate_limit": {
+                    "allowed": True,
+                    "primary_window": _openai_window(24, 604800, _RESET_WEEK),
+                    "secondary_window": None,
+                },
+            }
+        )
+        snapshot = parse_usage(UsageSource.OPENAI_WHAM, body)
+        assert snapshot.five_hour == UsageWindow(None, None, supported=False)
+        assert snapshot.week.pct == Decimal("24.00")
+        assert snapshot.plan == plan
+
+    @pytest.mark.parametrize("plan", ["plus", "future_plan", None])
+    def test_unknown_plan(self, plan: str | None) -> None:
+        body = json.dumps(
+            {
+                "plan_type": plan,
+                "rate_limit": {
+                    "primary_window": _openai_window(24, 604800, _RESET_WEEK),
+                },
+            }
+        )
+        assert parse_usage(UsageSource.OPENAI_WHAM, body).five_hour == _UNKNOWN
+
+    def test_pro_short_window(self) -> None:
+        body = json.loads(_openai(primary_window=_openai_window(14, 18000, _RESET_5H)))
+        body["plan_type"] = "pro"
+        assert parse_usage(UsageSource.OPENAI_WHAM, json.dumps(body)).five_hour.pct == Decimal(14)
+
+    @pytest.mark.parametrize("length", [3600, "18000", True, [], 604800.0])
+    def test_unknown_duration(self, length: Any) -> None:
+        with pytest.raises(UsageFormatError):
+            parse_usage(
+                UsageSource.OPENAI_WHAM,
+                _openai(
+                    primary_window={
+                        "used_percent": 40,
+                        "limit_window_seconds": length,
+                    }
+                ),
+            )
+
+    @pytest.mark.parametrize("pct", ["NaN", "Infinity", "-Infinity"])
+    def test_non_finite_usage(self, pct: str) -> None:
+        with pytest.raises(UsageFormatError):
+            parse_usage(UsageSource.OPENAI_WHAM, _openai(primary_window={"used_percent": pct}))
+
+    def test_upgrade_clears_short_window(self) -> None:
+        account = _measured("99", "5")
+        account.window_started_at = _NOW
+        account.usage_error = "старая ошибка"
+        snapshot = UsageSnapshot(
+            UsageWindow(None, None, supported=False),
+            UsageWindow(Decimal(30), _RESET_WEEK),
+            plan="pro",
+            allowed=True,
+        )
+        account.status = LlmAccountStatus.RATE_LIMITED
+        account.rate_limit_resets_at = _RESET_5H
+        apply_usage(account, snapshot, now=_NOW)
+        assert account.usage_5h_supported is False
+        assert (account.usage_5h_pct, account.usage_5h_resets_at) == (None, None)
+        assert account.window_started_at is None
+        assert account.turn_cost_pct is None
+        assert account.usage_error is None
+        assert account.rate_limit_resets_at is None
+        assert account.status is LlmAccountStatus.ACTIVE
+        assert account.usage_week_supported is True
+        assert account.usage_plan == "pro"
+        assert account.usage_attempted_at == _NOW
+        apply_usage(account, _snapshot("40", "30"), now=_NOW)
+        assert account.usage_5h_supported is True
+        assert account.usage_5h_pct == Decimal(40)
+
+
+class TestTokenRecovery:
+    @pytest.mark.parametrize("recovered", [True, False])
+    async def test_refresh_once_then_retry(
+        self,
+        recovered: bool,
+        app_logs: list[dict[str, Any]],
+        db_session: AsyncSession,
+    ) -> None:
+        account = _account()
+        account.cliproxy_credential = "owner.json"
+        calls: list[str] = []
+        probes = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal probes
+            calls.append(request.url.path)
+            if request.url.path.endswith("/credentials/refresh"):
+                return httpx.Response(200, json={})
+            if request.url.path.endswith("/credentials"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "files": [
+                            {
+                                "name": "owner.json",
+                                "auth_index": "new-index",
+                                "provider": "claude",
+                            }
+                        ]
+                    },
+                )
+            probes += 1
+            if probes == 1 or not recovered:
+                return httpx.Response(200, json={"status_code": 401, "body": "{}"})
+            assert json.loads(request.content)["auth_index"] == "new-index"
+            return httpx.Response(
+                200,
+                json={
+                    "status_code": 200,
+                    "body": _anthropic({"utilization": 12}, None),
+                },
+            )
+
+        client = CliproxyManagementClient(
+            settings=CliproxySettings(url="http://proxy", management_key="key"),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        await _persist_usage_account(db_session, account)
+        snapshot = await refresh_account_usage(
+            cliproxy=client, account=account, db_session=db_session, auth_index="old", now=_NOW
+        )
+        assert probes == 2
+        assert sum(path.endswith("/credentials/refresh") for path in calls) == 1
+        assert (snapshot is not None) is recovered
+        assert account.status is (
+            LlmAccountStatus.ACTIVE if recovered else LlmAccountStatus.LOGIN_REQUIRED
+        )
+        assert account.usage_attempted_at == _NOW
+        assert bool(account.usage_error) is not recovered
+
+    @pytest.mark.parametrize("status", [403, 429, 503])
+    async def test_non_auth_failure(
+        self,
+        status: int,
+        app_logs: list[dict[str, Any]],
+        db_session: AsyncSession,
+    ) -> None:
+        account = _account()
+        account.cliproxy_credential = "owner.json"
+        calls: list[dict[str, Any]] = []
+        await _persist_usage_account(db_session, account)
+        result = await refresh_account_usage(
+            cliproxy=_cliproxy(
+                httpx.Response(200, json={"status_code": status, "body": "{}"}), calls
+            ),
+            account=account,
+            db_session=db_session,
+            auth_index="idx",
+            now=_NOW,
+        )
+        assert result is None
+        assert account.status is LlmAccountStatus.ACTIVE
+        assert len(calls) == 1
+        assert account.usage_error is not None
+
+
+class TestReportedAvailability:
+    def test_updates_reset(self) -> None:
+        account = _account(LlmAccountStatus.RATE_LIMITED)
+        account.rate_limit_resets_at = _RESET_5H
+        apply_usage(account, _snapshot("0", "100"), now=_NOW)
+        assert account.status is LlmAccountStatus.RATE_LIMITED
+        assert account.rate_limit_resets_at == _RESET_WEEK
+
+    def test_explicit_block(self) -> None:
+        body = json.loads(_openai(primary_window=_openai_window(99, 18000, _RESET_5H)))
+        body["rate_limit"]["allowed"] = False
+        account = _account()
+        apply_usage(account, parse_usage(UsageSource.OPENAI_WHAM, json.dumps(body)), now=_NOW)
+        assert account.status is LlmAccountStatus.RATE_LIMITED

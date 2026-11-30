@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,7 @@ from db.models.enums import LlmAccountStatus
 from db.models.llm import LlmAccount
 from db.models.users import User
 from services.errors import ConflictError, ExternalServiceError, NotFoundError
+from services.llm_providers import get_provider
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +50,13 @@ class ProxyCredentialView:
     owner_email: str | None
     usage_5h_pct: Decimal | None
     usage_week_pct: Decimal | None
+    reports_usage: bool | None
+    usage_5h_supported: bool | None
+    usage_week_supported: bool | None
+    usage_plan: str | None
+    usage_checked_at: datetime | None
+    usage_attempted_at: datetime | None
+    usage_error: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +69,9 @@ class ProxyState:
 
 
 def installed_version() -> str:
-    """Версия, закреплённая при сборке прокси (`CLIPROXY_VERSION`, раздел 20.2)."""
+    """
+    Версия, закреплённая при сборке прокси (`CLIPROXY_VERSION`, раздел 20.2).
+    """
     return os.environ.get(_VERSION_ENV_VAR) or _UNKNOWN_VERSION
 
 
@@ -89,11 +100,22 @@ def _view(credential: Credential, bound: tuple[LlmAccount, str] | None) -> Proxy
         owner_email=email,
         usage_5h_pct=account.usage_5h_pct if account else None,
         usage_week_pct=account.usage_week_pct if account else None,
+        reports_usage=(get_provider(account.provider).usage_source is not None)
+        if account
+        else None,
+        usage_5h_supported=account.usage_5h_supported if account else None,
+        usage_week_supported=account.usage_week_supported if account else None,
+        usage_plan=account.usage_plan if account else None,
+        usage_checked_at=account.usage_checked_at if account else None,
+        usage_attempted_at=account.usage_attempted_at if account else None,
+        usage_error=account.usage_error if account else None,
     )
 
 
 async def _latest_version(cliproxy: CliproxyManagementClient) -> str | None:
-    """Последняя версия прокси узнаёт с GitHub — её недоступность не мешает остальному."""
+    """
+    Последняя версия прокси узнаёт с GitHub — её недоступность не мешает остальному.
+    """
     try:
         return await cliproxy.latest_version()
     except ExternalServiceError as exc:
@@ -102,7 +124,9 @@ async def _latest_version(cliproxy: CliproxyManagementClient) -> str | None:
 
 
 async def proxy_state(db_session: AsyncSession, cliproxy: CliproxyManagementClient) -> ProxyState:
-    """Недоступный прокси — `available=False` с причиной, а не ошибка запроса."""
+    """
+    Недоступный прокси — `available=False` с причиной, а не ошибка запроса.
+    """
     try:
         credentials = await cliproxy.list_credentials()
     except ExternalServiceError as exc:
@@ -147,7 +171,9 @@ async def delete_orphan_credential(
     cliproxy: CliproxyManagementClient,
     name: str,
 ) -> None:
-    """Удалить отсюда можно только учётку без аккаунта: аккаунт удаляется на своей странице."""
+    """
+    Удалить отсюда можно только учётку без аккаунта: аккаунт удаляется на своей странице.
+    """
     credential = await _credential(cliproxy, name)
     bound = sa.select(LlmAccount.id).where(LlmAccount.cliproxy_credential == name)
     if await db_session.scalar(bound) is not None:

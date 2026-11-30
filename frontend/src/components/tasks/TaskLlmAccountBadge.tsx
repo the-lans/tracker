@@ -1,5 +1,6 @@
 import { Cpu } from "lucide-react";
 import { useLlmAccounts, useLlmProviders } from "@/hooks/useLlmAccounts";
+import { usageIsStale } from "@/lib/llmAccounts";
 import type { Task } from "@/lib/types";
 
 function usagePart(label: string, pct: string | null): string | null {
@@ -18,7 +19,14 @@ export function TaskLlmAccountBadge({ task }: { task: Task }) {
   const account = accounts?.find((item) => item.id === accountId);
   if (!account) return null;
   const provider = providers?.find((item) => item.id === account.provider);
-  const usage = [usagePart("5 ч", account.usage_5h_pct), usagePart("нед.", account.usage_week_pct)]
+  const usage = account.reports_usage === false ? "" : [
+    account.usage_5h_supported === false
+      ? "5 ч: лимит отсутствует"
+      : usagePart("5 ч", account.usage_5h_pct),
+    account.usage_week_supported === false
+      ? "нед.: лимит отсутствует"
+      : usagePart("нед.", account.usage_week_pct),
+  ]
     .filter(Boolean)
     .join(" · ");
 
@@ -34,6 +42,7 @@ export function TaskLlmAccountBadge({ task }: { task: Task }) {
         {" · "}
         {provider?.label ?? account.provider}
         {account.default_model && ` · ${account.default_model}`}
+        {usageIsStale(account) && <span> · данные лимитов устарели</span>}
         {usage && <span className="text-text-3"> · {usage}</span>}
       </span>
     </div>
