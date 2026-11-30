@@ -61,7 +61,7 @@ async def test_sync_recovers_direct_messages_mentions_and_thread_edits(
         ) -> list[dict[str, Any]]:
             if channel == "D1":
                 return [{"ts": "101.000001", "user": "U2", "text": "Личное"}]
-            result = [
+            result: list[dict[str, Any]] = [
                 {"ts": "100.000001", "user": "U2", "text": "<@U1> вопрос"},
                 {
                     "ts": "100.000002",
