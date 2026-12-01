@@ -62,21 +62,6 @@ class TestBackupWorker:
 
 
 class TestBackendImages:
-    def test_slack_secrets_only_go_to_services_that_need_them(
-        self, compose: dict[str, Any]
-    ) -> None:
-        services = compose["services"]
-        token = "${SLACK_USER_TOKEN:-}"
-        signing = "${SLACK_SIGNING_SECRET:-}"
-        assert services["backend"]["environment"]["SLACK_USER_TOKEN"] == token
-        assert services["backend"]["environment"]["SLACK_SIGNING_SECRET"] == signing
-        assert services["worker"]["environment"]["SLACK_USER_TOKEN"] == token
-        assert not services["worker"]["environment"]["SLACK_SIGNING_SECRET"]
-        for name in ("session-worker", "test-worker", "beat", "backup-worker"):
-            env = services[name]["environment"]
-            assert not env["SLACK_USER_TOKEN"]
-            assert not env["SLACK_SIGNING_SECRET"]
-
     def test_docker_socket_only_for_executors(self, compose: dict[str, Any]) -> None:
         holders = {
             name

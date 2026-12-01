@@ -37,7 +37,7 @@ describe("Sidebar", () => {
     const start = names.indexOf("Дашборд");
     expect(screen.getByRole("link", { name: "Дейли" })).toHaveAttribute("href", "/daily");
     expect(screen.getByRole("link", { name: "Категории" })).toHaveAttribute("href", "/categories");
-    expect(names.slice(start, start + 5)).toEqual(["Дашборд", "Чаты", "Дейли", "Категории", "Пайплайны"]);
+    expect(names.slice(start, start + 4)).toEqual(["Дашборд", "Дейли", "Категории", "Пайплайны"]);
   });
 
   test("«Архив» — сразу после «События»", () => {

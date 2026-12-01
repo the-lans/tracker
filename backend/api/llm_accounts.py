@@ -34,6 +34,7 @@ from db.models.llm import LlmAccount
 from db.models.users import User
 from db.session import get_session
 from services.access import get_llm_account_for_user
+from services.llm_account_checks import poll_account_usage
 from services.llm_account_login import (
     LoginResult,
     LoginStart,
@@ -51,7 +52,7 @@ from services.llm_accounts import (
     visible_accounts,
 )
 from services.llm_limit_state import account_limit_states
-from services.llm_providers import PROVIDERS
+from services.llm_providers import PROVIDERS, get_provider
 from services.redis_connection import redis_connection
 
 router = APIRouter(prefix="/llm-accounts", tags=["llm-accounts"])
@@ -70,6 +71,7 @@ async def _responses(
     return [
         LlmAccountResponse(
             **LlmAccountFields.model_validate(account).model_dump(),
+            reports_usage=get_provider(account.provider).usage_source is not None,
             limit_state=states[account.id].state,
             limit_state_until=states[account.id].until,
             active_tasks=states[account.id].active_tasks,
@@ -200,7 +202,9 @@ async def start_llm_account_login(
     current_user: CurrentUser,
     cliproxy: Cliproxy,
 ) -> LoginStart:
-    """Раздел 19.5: ссылка входа у провайдера; повторный вход — в учётку этого аккаунта."""
+    """
+    Раздел 19.5: ссылка входа у провайдера; повторный вход — в учётку этого аккаунта.
+    """
     llm_account = await get_llm_account_for_user(db_session, llm_account_id, user=current_user)
     async with redis_connection() as redis_client:
         return await start_login(redis_client, cliproxy, llm_account, now=datetime.now(UTC))
@@ -214,7 +218,9 @@ async def submit_llm_account_login(
     current_user: CurrentUser,
     cliproxy: Cliproxy,
 ) -> LoginResult:
-    """Адрес, на который вернулся браузер после входа; ответ — итог входа или `wait`."""
+    """
+    Адрес, на который вернулся браузер после входа; ответ — итог входа или `wait`.
+    """
     llm_account = await get_llm_account_for_user(db_session, llm_account_id, user=current_user)
     async with redis_connection() as redis_client:
         return await submit_login_callback(
@@ -255,3 +261,16 @@ async def cancel_llm_account_login(
     llm_account = await get_llm_account_for_user(db_session, llm_account_id, user=current_user)
     async with redis_connection() as redis_client:
         await cancel_login(redis_client, cliproxy, llm_account)
+
+
+@router.post("/{llm_account_id}/usage/refresh", response_model=LlmAccountResponse)
+async def refresh_llm_account_usage(
+    llm_account_id: uuid.UUID,
+    db_session: DbSession,
+    current_user: CurrentUser,
+    cliproxy: Cliproxy,
+) -> LlmAccountResponse:
+    """Обновить лимиты своего аккаунта; администратор может обновлять любой."""
+    account = await get_llm_account_for_user(db_session, llm_account_id, user=current_user)
+    await poll_account_usage(db_session, cliproxy, account, now=datetime.now(UTC))
+    return await _response(db_session, account)

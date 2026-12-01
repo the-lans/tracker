@@ -6,7 +6,6 @@ import { SshKeyCard } from "@/components/profile/SshKeyCard";
 import { SftpConnectionCard } from "@/components/profile/SftpConnectionCard";
 import { GoogleCalendarCard } from "@/components/profile/GoogleCalendarCard";
 import { JiraConnectionCard } from "@/components/profile/JiraConnectionCard";
-import { SlackConnectionCard } from "@/components/profile/SlackConnectionCard";
 import { TwgConnectionCard } from "@/components/profile/TwgConnectionCard";
 import { LlmCompactSwitchCard } from "@/components/profile/LlmCompactSwitchCard";
 import { CiAgentModelCard } from "@/components/profile/CiAgentModelCard";
@@ -46,7 +45,6 @@ export function ProfilePage() {
         <div className="flex max-w-lg flex-col gap-4">
           <JiraConnectionCard />
           <TwgConnectionCard />
-          <SlackConnectionCard />
           <GoogleCalendarCard />
         </div>
       ),

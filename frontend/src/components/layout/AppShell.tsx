@@ -15,7 +15,6 @@ const AWAITING_BADGE_MAX = 99;
 
 const TITLES: Record<string, string> = {
   "/": "Дашборд",
-  "/chats": "Чаты",
   "/daily": "Дейли",
   "/pipelines": "Пайплайны",
   "/knowledge": "База знаний",

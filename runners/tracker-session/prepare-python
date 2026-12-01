@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""
+Install locked test dependencies in the current repository, without changing its lockfile.
+"""
+
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+
+def main() -> int:
+    root = Path.cwd()
+    if not (root / "pyproject.toml").is_file() or not (root / "uv.lock").is_file():
+        sys.exit(
+            "Run in a repository containing pyproject.toml and uv.lock; no dependencies were installed."
+        )
+    env = {**os.environ, "UV_PYTHON_DOWNLOADS": "never"}
+    # uv selects the installed Python matching requires-python. Include non-default test groups.
+    project = tomllib.loads((root / "pyproject.toml").read_text())
+    groups = (
+        ["--group", "test"] if "test" in project.get("dependency-groups", {}) else []
+    )
+    return subprocess.call(["uv", "sync", "--locked", *groups, *sys.argv[1:]], env=env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

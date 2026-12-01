@@ -45,6 +45,7 @@ jobs:
           docker build -t tracker-runner-bash:latest runners/tracker-runner-bash/
           docker build -t tracker-session:latest runners/tracker-session/
           bash scripts/smoke_twg_image.sh
+          python scripts/smoke_session_test_environment.py
 
       # make check сам устанавливает зависимости backend (backend/.venv через
       # pip install -e ".[dev]") и frontend (npm install), затем прогоняет

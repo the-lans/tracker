@@ -15,7 +15,6 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from api.auth import router as auth_router
 from api.calendar import router as calendar_router
-from api.chats import router as chats_router
 from api.daily import router as daily_router
 from api.env_variables import router as env_variables_router
 from api.events import router as events_router
@@ -34,7 +33,6 @@ from api.preview import router as preview_router
 from api.profile import router as profile_router
 from api.push import router as push_router
 from api.repositories import router as repositories_router
-from api.slack import router as slack_router
 from api.system_settings import router as system_settings_router
 from api.task_categories import router as task_categories_router
 from api.tasks import router as tasks_router
@@ -84,7 +82,6 @@ app.include_router(auth_router)
 app.include_router(tasks_router)
 app.include_router(daily_router)
 app.include_router(calendar_router)
-app.include_router(chats_router)
 app.include_router(task_categories_router)
 app.include_router(repositories_router)
 app.include_router(git_credentials_router)
@@ -102,7 +99,6 @@ app.include_router(periodic_tasks_router)
 app.include_router(app_logs_router)
 app.include_router(monitoring_router)
 app.include_router(system_settings_router)
-app.include_router(slack_router)
 app.include_router(push_router)
 app.include_router(jira_router)
 app.include_router(events_router)
@@ -137,13 +133,9 @@ async def protect_browser_requests(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
-    if (
-        request.method in UNSAFE_HTTP_METHODS
-        and not (request.method == "POST" and request.url.path == "/slack/events")
-        and (
-            request.headers.get("origin") != public_origin()
-            or request.headers.get(CSRF_HEADER) != CSRF_HEADER_VALUE
-        )
+    if request.method in UNSAFE_HTTP_METHODS and (
+        request.headers.get("origin") != public_origin()
+        or request.headers.get(CSRF_HEADER) != CSRF_HEADER_VALUE
     ):
         return _error_response(
             request, status_code=403, code="forbidden", message="Недопустимый Origin запроса"

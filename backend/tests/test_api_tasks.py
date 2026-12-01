@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -2340,3 +2341,33 @@ class TestActiveSessions:
 
         assert response.status_code == 200
         assert sorted(item["title"] for item in response.json()) == ["in_progress", "paused"]
+
+
+class TestContinueAfterFailure:
+    @pytest.mark.parametrize("status", [TaskStatus.NEW, TaskStatus.IN_PROGRESS, TaskStatus.DONE])
+    async def test_requires_error(
+        self, authed_client: AsyncClient, db_session: AsyncSession, status: TaskStatus
+    ) -> None:
+        task = await _task_in_status(authed_client, db_session, status)
+        response = await authed_client.post(f"/tasks/{task.id}/continue-after-failure")
+        assert response.status_code == 409
+
+    async def test_queues_continuation(
+        self, authed_client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        body = await _create_launchable_task(authed_client, db_session)
+        task = await db_session.get(Task, uuid.UUID(body["id"]))
+        assert task is not None
+        task.status = TaskStatus.FAILED
+        task.finished_at = datetime.now(UTC)
+        expected = task.finished_at.isoformat()
+        await db_session.commit()
+        calls: list[tuple[Any, ...]] = []
+        monkeypatch.setattr(
+            "api.tasks.lifecycle.continue_failed_task.delay", lambda *args: calls.append(args)
+        )
+        response = await authed_client.post(f"/tasks/{task.id}/continue-after-failure")
+        assert response.status_code == 202, response.text
+        assert calls == [(str(task.id), expected)]
+        await db_session.refresh(task)
+        assert task.status is TaskStatus.FAILED

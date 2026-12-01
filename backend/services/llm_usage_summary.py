@@ -20,6 +20,7 @@ from db.models.llm import LlmAccount
 from db.models.logs import AppLog
 from db.models.users import User
 from services.account_router import ACCOUNT_ROUTER_LOG_SOURCE, ACCOUNT_SWITCHED_MESSAGE
+from services.llm_providers import get_provider
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +42,12 @@ class AccountUsage:
     usage_5h_resets_at: datetime | None
     usage_week_resets_at: datetime | None
     usage_checked_at: datetime | None
+    reports_usage: bool
+    usage_5h_supported: bool | None
+    usage_week_supported: bool | None
+    usage_plan: str | None
+    usage_attempted_at: datetime | None
+    usage_error: str | None
     switches_to_24h: int
 
 
@@ -85,6 +92,12 @@ async def llm_usage_summary(db_session: AsyncSession, *, now: datetime) -> LlmUs
             usage_5h_resets_at=account.usage_5h_resets_at,
             usage_week_resets_at=account.usage_week_resets_at,
             usage_checked_at=account.usage_checked_at,
+            reports_usage=get_provider(account.provider).usage_source is not None,
+            usage_5h_supported=account.usage_5h_supported,
+            usage_week_supported=account.usage_week_supported,
+            usage_plan=account.usage_plan,
+            usage_attempted_at=account.usage_attempted_at,
+            usage_error=account.usage_error,
             switches_to_24h=switches.get(str(account.id), 0),
         )
         for account, email in rows

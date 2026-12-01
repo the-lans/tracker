@@ -116,12 +116,6 @@ services:
       SESSION_SECRET_KEY: ${SESSION_SECRET_KEY}
       TRACKER_PUBLIC_ORIGIN: ${TRACKER_PUBLIC_ORIGIN:-https://${DOMAIN}}
       TRACKER_DEV_COOKIE: ${TRACKER_DEV_COOKIE:-false}
-      SLACK_USER_TOKEN: ${SLACK_USER_TOKEN:-}
-      SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET:-}
-      MY_SLACK_USER_ID: ${MY_SLACK_USER_ID:-}
-      CHAT_SNAPSHOT_RETENTION_DAYS: ${CHAT_SNAPSHOT_RETENTION_DAYS:-2}
-      CHAT_ARTIFACT_RETENTION_DAYS: ${CHAT_ARTIFACT_RETENTION_DAYS:-30}
-      CHAT_HISTORY_RETENTION_DAYS: ${CHAT_HISTORY_RETENTION_DAYS:-180}
       GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID}
       GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET}
       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY}
@@ -212,10 +206,7 @@ services:
         max-size: "50m"
         max-file: "3"
     command: ["celery", "-A", "tasks.celery_app", "worker", "-Q", "celery", "-l", "info"]
-    environment:
-      <<: *backend_env
-      SLACK_SIGNING_SECRET: ""
-      MY_SLACK_USER_ID: ""
+    environment: *backend_env
     volumes:
       - task_repos:/data/repos
       - claude_sessions:/data/claude-sessions
@@ -241,16 +232,10 @@ services:
   # верхняя граница одновременно работающих задач.
   test-worker:
     <<: *worker
-    environment: &no_slack_env
-      <<: *backend_env
-      SLACK_USER_TOKEN: ""
-      SLACK_SIGNING_SECRET: ""
-      MY_SLACK_USER_ID: ""
     command: ["celery", "-A", "tasks.celery_app", "worker", "-Q", "tests", "-O", "fair", "--concurrency", "4", "-l", "info"]
 
   session-worker:
     <<: *worker
-    environment: *no_slack_env
     command:
       [
         "celery", "-A", "tasks.celery_app", "worker", "-Q", "sessions", "-O", "fair",
@@ -268,7 +253,7 @@ services:
         "sh", "-c", "python -m tasks.backup_worker_startup && exec celery -A tasks.celery_app worker -Q backups --concurrency 1 -l info",
       ]
     environment:
-      <<: *no_slack_env
+      <<: *backend_env
       BACKUP_SOURCE_ROOT: /data/backup-src
       BACKUP_STAGING_DIR: /data/backup-staging
     volumes:
@@ -295,7 +280,7 @@ services:
         GIT_SHA: ${GIT_SHA:-unknown}
     restart: unless-stopped
     command: ["celery", "-A", "tasks.celery_app", "beat", "-l", "info"]
-    environment: *no_slack_env
+    environment: *backend_env
     volumes:
       - task_repos:/data/repos
     depends_on:

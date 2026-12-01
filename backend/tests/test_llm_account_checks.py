@@ -1,4 +1,6 @@
-"""Периодическая сверка LLM-аккаунтов с прокси (разделы 16.2, 19.5, 19.7 ТЗ)."""
+"""
+Периодическая сверка LLM-аккаунтов с прокси (разделы 16.2, 19.5, 19.7 ТЗ).
+"""
 
 from __future__ import annotations
 
@@ -225,6 +227,31 @@ class TestSignIn:
         await db_session.refresh(account)
         assert (account.status, result.login_required, pushes) == (LlmAccountStatus.ACTIVE, [], [])
 
+    async def test_expired_token(
+        self,
+        *,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        pushes: list[tuple[NotificationEvent, uuid.UUID]],
+    ) -> None:
+        fake_cliproxy.api_responses[_ANTHROPIC_USAGE] = (401, "{}")
+        account = await _account(db_session, fake_cliproxy)
+        account.usage_5h_pct = Decimal("42")
+        await db_session.flush()
+        first = await _check(db_session, redis_client, fake_cliproxy)
+        second = await _check(db_session, redis_client, fake_cliproxy)
+        await db_session.refresh(account)
+        assert account.status is LlmAccountStatus.LOGIN_REQUIRED
+        assert account.usage_5h_pct == Decimal("42")
+        assert account.usage_checked_at is None
+        assert account.usage_attempted_at == _NOW
+        assert account.usage_error == "Требуется повторный вход в аккаунт"
+        assert first.login_required == [account.id]
+        assert second.login_required == []
+        assert fake_cliproxy.refreshed == [account.cliproxy_credential]
+        assert pushes == [(NotificationEvent.LLM_LOGIN_REQUIRED, account.created_by)]
+
 
 @pytest.mark.usefixtures("pushes")
 class TestProxy:
@@ -242,6 +269,9 @@ class TestProxy:
         result = await _check(db_session, redis_client, fake_cliproxy)
 
         assert (result.restored, result.polled, result.login_required) == ([account.id], [], [])
+        await db_session.refresh(account)
+        assert account.usage_attempted_at == _NOW
+        assert account.usage_error == "Прокси недоступен; лимиты не обновлены"
 
     async def test_expired_logins_cancelled(
         self,

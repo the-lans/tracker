@@ -50,7 +50,6 @@ describe("RepositoryForm", () => {
         body: {
           name: "repo",
           git_url: "https://gitlab.example.com/repo.git",
-          available_for_chats: true,
           default_branch: "master",
           git_credential_id: "cred1",
           default_template_id: null,

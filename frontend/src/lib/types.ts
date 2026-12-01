@@ -746,7 +746,6 @@ export type NodeUpdateRequest = Partial<NodeCreateRequest> & { is_archived?: boo
 // --- Репозитории / шаблоны -----------------------------------------------
 
 export interface Repository {
-  available_for_chats?: boolean;
   test_profile?: TestProfile | null;
   git_credential_id?: string | null;
   id: string;
@@ -758,7 +757,6 @@ export interface Repository {
 }
 
 export interface RepositoryCreateRequest {
-  available_for_chats?: boolean;
   test_profile?: TestProfile | null;
   name: string;
   git_url: string;
@@ -849,6 +847,12 @@ export interface LlmAccount {
   usage_5h_resets_at: string | null;
   usage_week_resets_at: string | null;
   usage_checked_at: string | null;
+  reports_usage?: boolean | null;
+  usage_5h_supported?: boolean | null;
+  usage_week_supported?: boolean | null;
+  usage_plan?: string | null;
+  usage_attempted_at?: string | null;
+  usage_error?: string | null;
   /** Раздел 19.2: владелец аккаунта — тот, кто его завёл. */
   created_by: string;
   /** Раздел 15.1: состояние лимита, его конец (сброс окна или недели) и задачи на аккаунте. */
@@ -897,6 +901,13 @@ export interface ProxyCredential {
   owner_email: string | null;
   usage_5h_pct: string | null;
   usage_week_pct: string | null;
+  reports_usage?: boolean | null;
+  usage_5h_supported?: boolean | null;
+  usage_week_supported?: boolean | null;
+  usage_plan?: string | null;
+  usage_checked_at?: string | null;
+  usage_attempted_at?: string | null;
+  usage_error?: string | null;
 }
 
 export interface ProxyState {

@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
@@ -31,7 +31,7 @@ from clients.cliproxy import CliproxyRequestError, OAuthState, OAuthStatus
 from db.models.enums import LlmAccountStatus
 from db.models.llm import LlmAccount
 from services.distributed_lock import LockNotAcquiredError, acquire_lock
-from services.errors import ConflictError, ValidationError
+from services.errors import ConflictError, ExternalServiceError, ValidationError
 from services.integrity import commit_or_conflict
 from services.llm_providers import get_provider
 
@@ -224,7 +224,9 @@ async def submit_login_callback(
     redirect_url: str,
     now: datetime,
 ) -> LoginResult:
-    """Передаёт прокси адрес возврата из браузера и сразу проверяет итог входа."""
+    """
+    Передаёт прокси адрес возврата из браузера и сразу проверяет итог входа.
+    """
     record = await _active_record(redis_client, cliproxy, account, now=now)
     if record is None:
         return LoginResult(OAuthState.ERROR, _EXPIRED)
@@ -252,7 +254,9 @@ async def poll_login(
     *,
     now: datetime,
 ) -> LoginResult:
-    """Итог входа: `wait`, пока прокси не обменял код; при `ok` учётка уже привязана."""
+    """
+    Итог входа: `wait`, пока прокси не обменял код; при `ok` учётка уже привязана.
+    """
     record = await _active_record(redis_client, cliproxy, account, now=now)
     if record is None:
         return LoginResult(OAuthState.ERROR, _EXPIRED)
@@ -291,6 +295,14 @@ async def _finish(
         logger.info("llm_login_rejected", account_id=str(account.id), error=str(exc))
         return LoginResult(OAuthState.ERROR, str(exc))
     await _drop(redis_client, account.id)
+    # Привязка уже сохранена: сбой опроса не отменяет успешный OAuth.
+    # Проверки аккаунтов импортируют функции отмены OAuth из этого модуля.
+    from services.llm_account_checks import poll_account_usage
+
+    try:
+        await poll_account_usage(db_session, cliproxy, account, now=datetime.now(UTC))
+    except ExternalServiceError:
+        logger.warning("llm_login_usage_unavailable", account_id=str(account.id))
     return LoginResult(OAuthState.OK)
 
 
@@ -333,7 +345,9 @@ async def _bind(
     record: _Record,
     status: OAuthStatus,
 ) -> None:
-    """Привязывает учётку к аккаунту и выставляет ей префикс; аккаунт снова в работе."""
+    """
+    Привязывает учётку к аккаунту и выставляет ей префикс; аккаунт снова в работе.
+    """
     if record.known is None and account.cliproxy_credential is not None:
         credential = account.cliproxy_credential
     else:
@@ -352,6 +366,8 @@ async def _bind(
             raise ConflictError(_TAKEN)
     await cliproxy.set_credential_prefix(credential, account.cliproxy_prefix)
     account.cliproxy_credential = credential
+    # Ответы запросов со старым токеном не должны отменять уже завершённый OAuth.
+    account.usage_attempted_at = datetime.now(UTC)
     if account.status is not LlmAccountStatus.DISABLED:
         account.status = LlmAccountStatus.ACTIVE
     await commit_or_conflict(db_session, message=_TAKEN)

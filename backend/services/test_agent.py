@@ -66,6 +66,14 @@ from services.llm_routing import TurnRoute, llm_session_token, publish_route
 from services.llm_usage import refresh_account_usage
 from services.redis_connection import redis_connection
 from services.session_container import build_session_cli_env
+from services.session_test_environment import (
+    EnvironmentError as TestEnvironmentError,
+)
+from services.session_test_environment_worker import (
+    ENVIRONMENT_LOCK_TTL_SECONDS,
+    environment_lock_key,
+    run_environment_operation,
+)
 from services.system_settings import get_llm_week_threshold
 from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import task_repos_path
@@ -107,6 +115,24 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                 current = await db.get(Task, task_id)
                 if current is None:
                     raise NotFoundError("Задача не найдена")
+                if name in ("prepare_environment", "cleanup_environment"):
+                    async with (
+                        redis_connection() as redis,
+                        wait_for_lock(
+                            redis,
+                            environment_lock_key(task_id),
+                            ttl_seconds=ENVIRONMENT_LOCK_TTL_SECONDS,
+                            wait_seconds=0,
+                        ) as locked,
+                    ):
+                        if not locked:
+                            raise ConflictError(
+                                "Подготовка или очистка тестового окружения уже идёт"
+                            )
+                        if name == "prepare_environment":
+                            payload = await run_environment_operation(task_id, args["services"])
+                            return response(payload)
+                        return response(await run_environment_operation(task_id))
                 if name == "profiles":
                     repositories = list(
                         (
@@ -163,11 +189,25 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                         run.cancel_requested = True
                         await db.commit()
                 return response(TestRunResponse.model_validate(run).model_dump(mode="json"))
-        except (AppError, ValueError, KeyError) as exc:
+        except (AppError, ValueError, KeyError, TestEnvironmentError) as exc:
             return response(str(exc), error=True)
 
     definitions: list[tuple[str, str, dict[str, type[str]]]] = [
         ("profiles", "Список репозиториев задачи и доступных проверок.", {}),
+        (
+            "prepare_environment",
+            "Prepare disposable task-local test services for direct commands. "
+            "services is a comma-separated subset of mysql,postgres,redis. "
+            "Returns test-only connection variables. Call again in each new session container. "
+            "No production access, host ports, or Docker socket is provided.",
+            {"services": str},
+        ),
+        (
+            "cleanup_environment",
+            "Remove this task's disposable test databases and network after direct checks. "
+            "This deletes only ephemeral test data; do not call while checks are running.",
+            {},
+        ),
         (
             "run_check",
             "Запустить проверку. Передай новый UUID idempotency_key; повтори его при retry.",
@@ -231,8 +271,9 @@ async def ci_agent_route(owner_id: uuid.UUID, *, run_id: uuid.UUID | None = None
             )
             if credential is not None:
                 await refresh_account_usage(
-                    proxy,
-                    account,
+                    cliproxy=proxy,
+                    account=account,
+                    db_session=db,
                     auth_index=credential.auth_index,
                     now=datetime.now(UTC),
                 )
@@ -538,7 +579,9 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
             options = build_claude_agent_options(
                 resume_session_id=None,
                 cwd=task_repos_path(task),
-                permission_mode="bypassPermissions",
+                # Единственный MCP-инструмент разрешён явно ниже; bypass не нужен
+                # и запрещает запуск CLI под root в стандартном образе воркера.
+                permission_mode="default",
                 mcp_servers={
                     "tracker-tests": create_sdk_mcp_server(
                         name="tracker-tests",

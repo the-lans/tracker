@@ -258,6 +258,17 @@ export function useReconnectRemoteControl(taskId: string) {
   });
 }
 
+export function useContinueAfterFailure(taskId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.post<void>(`/tasks/${taskId}/continue-after-failure`),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: taskKeys.detail(taskId) });
+      void queryClient.invalidateQueries({ queryKey: taskKeys.all });
+    },
+  });
+}
+
 export function useRestartTask(taskId: string) {
   const queryClient = useQueryClient();
   return useMutation({

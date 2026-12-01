@@ -64,6 +64,7 @@ from services import task_status as task_status_module
 from services.account_router import TaskAccountRouter
 from services.claude_config import DEFAULT_HISTORY_RETENTION_DAYS
 from services.crypto import encrypt
+from services.failure_continuation import pause_after_failure
 from services.go_cache import GO_CACHE_LIMIT_BYTES
 from services.llm_routing import resolve_session_token
 from services.maintenance import MAINTENANCE_KEY, RECOVERY_KEY
@@ -2978,6 +2979,207 @@ class TestInjection:
 
         with pytest.raises(asyncio.CancelledError):
             await outer
+
+
+class TestContinueAfterFailure:
+    @pytest.fixture
+    async def failed_rebase_task(
+        self,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        tmp_path: Path,
+    ) -> tuple[Task, Path, Path]:
+        origin = init_bare_origin(tmp_path)
+        task = await _make_task(db_session, status=TaskStatus.QUEUED, origin=origin)
+        await _add_node(db_session, task, order_index=0)
+        await _add_node(db_session, task, order_index=1)
+        repo_dir = worker_env.repos_root / task.code / _REPOSITORY_NAME
+
+        async def conflict_appears() -> None:
+            if len(worker_env.client.queries) != 1:
+                return
+            (repo_dir / "README.md").write_text("изменение дочерней задачи\n")
+            run_command("git", "add", "README.md", cwd=repo_dir)
+            run_command("git", *GIT_AUTHOR_ARGS, "commit", "-m", "работа агента", cwd=repo_dir)
+            _push_conflicting_base_update(tmp_path, origin)
+            await db_session.execute(
+                sa.update(TaskRepository)
+                .where(TaskRepository.task_id == task.id)
+                .values(merge_status=MergeStatus.CONFLICT),
+            )
+            await transition_task_status(
+                db_session=db_session,
+                task_id=task.id,
+                from_status=TaskStatus.IN_PROGRESS,
+                to_status=TaskStatus.REBASE_CONFLICT,
+            )
+
+        worker_env.client = FakeClaudeAgentClient(
+            messages_per_query=_results(2),
+            on_query=conflict_appears,
+        )
+        await _run_worker(task)
+        assert await _refreshed_status(db_session, task) is TaskStatus.FAILED
+        return task, repo_dir, origin
+
+    @pytest.mark.parametrize("restore_session", [False, True])
+    @pytest.mark.parametrize(
+        ("command", "fix_conflict"),
+        [
+            (TaskControlCommand.RESUME, True),
+            (TaskControlCommand.RESUME, False),
+            (TaskControlCommand.STOP, False),
+        ],
+    )
+    async def test_rebase_on_resume(
+        self,
+        *,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        redis_client: Redis,
+        failed_rebase_task: tuple[Task, Path, Path],
+        monkeypatch: pytest.MonkeyPatch,
+        command: TaskControlCommand,
+        fix_conflict: bool,
+        restore_session: bool,
+    ) -> None:
+        task, repo_dir, origin = failed_rebase_task
+        assert task.finished_at is not None
+        failure_at = task.finished_at.isoformat()
+
+        async def user_fixes_conflict() -> None:
+            if not fix_conflict or len(worker_env.client.queries) != 1:
+                return
+            run_command("git", "fetch", "origin", "main", cwd=repo_dir)
+            subprocess.run(
+                ["git", *GIT_AUTHOR_ARGS, "rebase", "origin/main"],
+                cwd=repo_dir,
+                capture_output=True,
+                check=False,
+            )
+            (repo_dir / "README.md").write_text("обе правки объединены\n")
+            run_command("git", "add", "README.md", cwd=repo_dir)
+            run_command(
+                "git",
+                *GIT_AUTHOR_ARGS,
+                "-c",
+                "core.editor=true",
+                "rebase",
+                "--continue",
+                cwd=repo_dir,
+            )
+
+        prompt = "Исправь конфликт с учётом обеих правок"
+
+        async def while_paused(observed: list[TaskStatus]) -> None:
+            await db_session.refresh(task)
+            observed.append(task.status)
+            assert task.status is TaskStatus.PAUSED
+            if len(observed) == 1:
+                assert worker_env.client.queries == []
+                await _enqueue_freeform(db_session, task, prompt)
+            else:
+                # Промпт уже выполнен, но автоматический ребейз ещё не запускался.
+                assert worker_env.client.queries == [prompt]
+                await request_task_control(redis_client, task.id, command)
+
+        async def stop_container(_task_id: uuid.UUID, *, task_code: str | None = None) -> None:
+            pass
+
+        monkeypatch.setattr(session_worker, "stop_task_session_containers", stop_container)
+        observed = _patch_pause_wait(monkeypatch, while_paused)
+        worker_env.client = FakeClaudeAgentClient(
+            messages_per_query=_results(2),
+            on_query=user_fixes_conflict,
+        )
+        if restore_session:
+            # Смена статуса уже зафиксирована, но воркер перезапустился до открытия чата.
+            await pause_after_failure(
+                db_session,
+                task_id=task.id,
+                expected_failure_at=failure_at,
+            )
+            await session_worker._restore_paused_task(task.id)
+        else:
+            await session_worker._continue_failed_task(task.id, failure_at)
+        assert observed == [TaskStatus.PAUSED, TaskStatus.PAUSED]
+        await db_session.refresh(task)
+        repository = await db_session.scalar(
+            sa.select(TaskRepository).where(TaskRepository.task_id == task.id),
+        )
+        assert repository is not None
+        if fix_conflict:
+            assert task.status is TaskStatus.DONE
+            assert worker_env.client.queries == [prompt, "шаг 1"]
+            branch = build_branch_name(task.code)
+            assert run_command("git", "show", f"{branch}:README.md", cwd=origin) == (
+                "обе правки объединены\n"
+            )
+        elif command is TaskControlCommand.STOP:
+            assert task.status is TaskStatus.DONE
+            assert worker_env.client.queries == [prompt]
+            assert repository.pushed_at is None
+        else:
+            assert task.status is TaskStatus.FAILED
+            assert len(worker_env.client.queries) == 2
+            assert worker_env.client.queries[0] == prompt
+            assert "rebase" in worker_env.client.queries[1]
+            assert repository.merge_status is MergeStatus.CONFLICT
+            assert repository.pushed_at is None
+
+    async def test_prompt_then_next_node(
+        self,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task = await _make_task(db_session, status=TaskStatus.FAILED)
+        failed_node = await _add_node(db_session, task, order_index=0)
+        await _add_node(db_session, task, order_index=1)
+        task.last_failed_order_index = 0
+        task.finished_at = datetime.now(UTC)
+        task.session_id = "session-before-failure"
+        task.manual_requests_closed = True
+        failure_at = task.finished_at.isoformat()
+        failed_log = NodeLog(
+            task_id=task.id,
+            node_id=failed_node.id,
+            trigger_type=NodeLogTriggerType.PIPELINE,
+            status=NodeLogStatus.FAILED,
+            started_at=datetime.now(UTC),
+            finished_at=datetime.now(UTC),
+        )
+        db_session.add(failed_log)
+        await db_session.commit()
+
+        async def stop_container(_task_id: uuid.UUID, *, task_code: str | None = None) -> None:
+            pass
+
+        async def while_paused(observed: list[TaskStatus]) -> None:
+            await db_session.refresh(task)
+            observed.append(task.status)
+            assert task.status is TaskStatus.PAUSED
+            assert worker_env.client.queries == []
+            assert task.manual_requests_closed is False
+            await _enqueue_freeform(db_session, task, "исправь причину ошибки")
+            await request_task_control(redis_client, task.id, TaskControlCommand.RESUME)
+
+        monkeypatch.setattr(session_worker, "stop_task_session_containers", stop_container)
+        observed = _patch_pause_wait(monkeypatch, while_paused)
+        worker_env.client = FakeClaudeAgentClient(messages_per_query=_results(2))
+        await session_worker._continue_failed_task(task.id, failure_at)
+
+        assert observed == [TaskStatus.PAUSED]
+        assert worker_env.client.queries == ["исправь причину ошибки", "шаг 1"]
+        assert worker_env.options[0].resume == "session-before-failure"
+        assert task.status is TaskStatus.DONE
+        assert failed_log.status is NodeLogStatus.FAILED
+        binding = await db_session.scalar(
+            sa.select(TaskNode).where(TaskNode.task_id == task.id, TaskNode.order_index == 0)
+        )
+        assert binding is not None and binding.is_enabled is False
+        assert failed_node.is_skipped is False
 
 
 class TestDeployPause:

@@ -296,6 +296,30 @@ class TestBinding:
 
         assert account.cliproxy_credential is None
 
+    @pytest.mark.parametrize("usage_available", [True, False])
+    async def test_usage_after_login(
+        self,
+        *,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        usage_available: bool,
+    ) -> None:
+        fake_cliproxy.add_credential(_CLAUDE)
+        account = await _account(db_session, credential=_CLAUDE)
+        fake_cliproxy.api_responses["https://api.anthropic.com/api/oauth/usage"] = (
+            (200, '{"five_hour": {"utilization": 12}, "seven_day": null}')
+            if usage_available
+            else (503, "{}")
+        )
+        result = await _sign_in(db_session, redis_client, fake_cliproxy, account)
+        await db_session.refresh(account)
+        assert result.state is OAuthState.OK
+        assert account.status is LlmAccountStatus.ACTIVE
+        assert account.usage_attempted_at is not None
+        assert (account.usage_checked_at is not None) is usage_available
+        assert bool(account.usage_error) is not usage_available
+
 
 class TestLoginProgress:
     async def test_wait_until_callback(

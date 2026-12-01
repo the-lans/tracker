@@ -43,6 +43,7 @@ from services.container_monitor import (
     run_docker,
 )
 from services.notifications import NotificationEvent, notify_task_event, notify_user_event
+from services.session_test_environment_worker import purge_orphaned_environments
 from services.task_status import SESSION_ACTIVE_STATUSES
 
 if TYPE_CHECKING:
@@ -214,6 +215,7 @@ async def purge_orphaned_session_containers(redis_client: Redis) -> list[str]:
             container_name=container.name,
             task_id=str(container.task_id),
         )
+    await purge_orphaned_environments(redis_client)
     return stopped
 
 

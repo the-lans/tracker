@@ -126,34 +126,3 @@ def subpath_mount_args(path: Path, root: Path, root_mount: RootMount | None) -> 
 async def mount_args(path: Path, root: Path) -> list[str]:
     """Каталог задачи `path` из корня `root` — с учётом того, где работает воркер."""
     return subpath_mount_args(path, root, await resolve_root_mount(root))
-
-
-async def mapped_mount_args(
-    path: Path, root: Path, destination: Path, *, readonly: bool
-) -> list[str]:
-    """Подкаталог тома в отдельную точку контейнера, с явным режимом доступа."""
-    mount = await resolve_root_mount(root)
-    real_root = root.resolve()
-    try:
-        subpath = path.resolve().relative_to(real_root)
-    except ValueError as exc:
-        raise ValueError(f"Директория {path} вне корня {real_root}") from exc
-    if subpath == Path() or not destination.is_absolute():
-        raise ValueError("Для монтирования нужен подкаталог и абсолютный путь назначения")
-    if mount is not None and mount.type == _VOLUME_MOUNT:
-        value = (
-            f"type=volume,src={mount.name},dst={destination},volume-subpath={subpath.as_posix()}"
-        )
-    else:
-        source = path.resolve() if mount is None else Path(mount.source) / subpath
-        value = f"type=bind,src={source},dst={destination}"
-    if (
-        "," in str(subpath)
-        or "," in str(destination)
-        or ","
-        in value.split(",dst=", 1)[0]
-        .removeprefix("type=bind,src=")
-        .removeprefix("type=volume,src=")
-    ):
-        raise ValueError("Путь монтирования не должен содержать запятую")
-    return ["--mount", value + (",readonly" if readonly else "")]
