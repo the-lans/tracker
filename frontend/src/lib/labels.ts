@@ -1,3 +1,4 @@
+import type { BadgeProps } from "@/components/ui/badge";
 import {
   AppLogLevel,
   BackupRunStatus,
@@ -24,7 +25,7 @@ import { ContainerKind, ServerDependency, StatsPeriod, VolumeName } from "@/lib/
 /** Человекочитаемые подписи значений enum — в интерфейсе не показываем внутренние коды. */
 
 /** Цвет бейджа статуса (варианты `Badge`). */
-export type BadgeTone = "success" | "warning" | "danger" | "info" | "neutral";
+export type BadgeTone = NonNullable<BadgeProps["tone"]>;
 
 export const USER_ROLE_LABEL: Record<UserRole, string> = {
   [UserRole.ADMIN]: "Администратор",
@@ -304,4 +305,20 @@ export const GOOGLE_CALENDAR_STATUS_LABEL: Record<GoogleCalendarStatus, string> 
 export const GOOGLE_CALENDAR_STATUS_TONE: Record<GoogleCalendarStatus, BadgeTone> = {
   connected: "success",
   needs_reauth: "warning",
+};
+
+export const TEST_RUN_STATUS_LABEL: Record<string, string> = {
+  awaiting_limit: "Ждёт лимита", queued: "В очереди", agent: "CI-агент", preparing: "Подготовка", running: "Выполняется",
+  passed: "Успешно", failed: "Тесты не прошли", ci_error: "Ошибка CI", check_error: "Результат не определён", cancelled: "Остановлено", timed_out: "Таймаут",
+};
+export const TEST_CLEANUP_STATUS_LABEL: Record<string, string> = {
+  pending: "Ожидает очистки", running: "Очистка", done: "Окружение удалено", failed: "Ошибка очистки",
+};
+export const TEST_RUN_STATUS_TONE: Record<string, BadgeTone> = {
+  passed: "success", failed: "danger", ci_error: "danger", check_error: "warning", timed_out: "warning",
+  cancelled: "neutral", queued: "neutral", awaiting_limit: "warning",
+  agent: "info", preparing: "info", running: "info",
+};
+export const TEST_CLEANUP_STATUS_TONE: Record<string, BadgeTone> = {
+  pending: "neutral", running: "info", done: "success", failed: "danger",
 };

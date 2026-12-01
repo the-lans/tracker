@@ -1,3 +1,4 @@
+import { StatusBadge } from "@/components/ui/status-badge";
 import { RefreshCw, TimerReset } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
@@ -37,9 +38,7 @@ export function ProxyCredentialRow({ credential }: { credential: ProxyCredential
             {credential.account_label ?? "без владельца"}
           </span>
           {credential.account_status && (
-            <Badge tone={LLM_ACCOUNT_STATUS_TONE[credential.account_status]}>
-              {LLM_ACCOUNT_STATUS_LABEL[credential.account_status]}
-            </Badge>
+            <StatusBadge status={credential.account_status} labels={LLM_ACCOUNT_STATUS_LABEL} tones={LLM_ACCOUNT_STATUS_TONE} />
           )}
           {orphan && <Badge tone="warning">без владельца</Badge>}
           {credential.disabled && <Badge tone="neutral">выключена в прокси</Badge>}

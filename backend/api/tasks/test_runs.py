@@ -16,6 +16,7 @@ from db.models.test_runs import TestRun
 from db.models.users import User
 from db.session import get_session
 from services.errors import ConflictError, NotFoundError
+from services.maintenance import work_admission
 from services.test_runs import ACTIVE_STATUSES, create_run
 from tasks.test_runs import cleanup_test_run, execute_test_run
 
@@ -39,16 +40,17 @@ async def start_test_run(
     current_user: CurrentUser,
 ) -> TestRun:
     task = await get_task_or_404(db_session, task_id, current_user)
-    run = await create_run(
-        db_session,
-        task=task,
-        repository_id=body.repository_id,
-        check=body.check,
-        source="manual",
-        idempotency_key=body.idempotency_key,
-    )
-    execute_test_run.delay(str(run.id))
-    return run
+    async with work_admission():
+        run = await create_run(
+            db_session,
+            task=task,
+            repository_id=body.repository_id,
+            check=body.check,
+            source="manual",
+            idempotency_key=body.idempotency_key,
+        )
+        execute_test_run.delay(str(run.id))
+        return run
 
 
 @router.get("/{task_id}/test-runs", response_model=list[TestRunResponse])

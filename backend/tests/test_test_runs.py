@@ -41,7 +41,9 @@ async def configured_task(
     repository = Repository(
         name=f"checks-{uuid.uuid4().hex[:8]}",
         git_url="https://example.com/checks.git",
-        test_profile=Profile(commands={"unit": "sh scripts/unit.sh"}).model_dump(),
+        test_profile=Profile(
+            commands={"unit": "sh scripts/unit.sh"}, failure_exit_codes={"unit": [1]}
+        ).model_dump(),
     )
     db_session.add(repository)
     await db_session.flush()

@@ -258,7 +258,7 @@ class TestCiAgentModelRoute:
         await test_agent.execute_ci_agent(run.id)
         await db_session.refresh(run)
         await db_session.refresh(accounts[0])
-        assert run.status == "failed"
+        assert run.status == "ci_error"
         assert run.cleanup_status == "done"
         assert accounts[0].status is LlmAccountStatus.RATE_LIMITED
         next_route = await test_agent.ci_agent_route(current_user.id)

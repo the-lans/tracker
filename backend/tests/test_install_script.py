@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-import sqlalchemy as sa
 
 from db.models.enums import TaskStatus
 from services.backup.bundle import AFTER_RESTORE_SQL_NAME
@@ -39,7 +38,7 @@ from tasks.periodic import (
 )
 
 if TYPE_CHECKING:
-    from sqlalchemy.ext.asyncio import AsyncSession
+    pass
 
 
 _INSTALL_SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "install.sh"
@@ -90,6 +89,8 @@ if [ "$1 $2 $3 $4" = "compose exec -T postgres" ]; then
   cat > "$STUB_DIR/psql-input"
 fi
 case "$*" in
+  *admission_lock*) [ -f "$STUB_DIR/legacy-admission" ] && exit 1 ;;
+  *backup.sh*) [ -f "$STUB_DIR/fail-dump" ] && exit 1 ;;
   *seed_periodic_tasks*) [ -f "$STUB_DIR/fail-seed" ] && exit 1 ;;
   *migrate_claude_sessions*) [ -f "$STUB_DIR/fail-migrate" ] && exit 1 ;;
   *"UPDATE tasks SET status"*) [ -f "$STUB_DIR/fail-reset" ] && exit 1 ;;
@@ -111,7 +112,7 @@ case "$*" in
   "image prune"*|"builder prune"*) [ -f "$STUB_DIR/fail-prune" ] && exit 1 ;;
   *"redis-cli SET"*) echo "OK" ;;
   *"SELECT version_num FROM alembic_version"*) echo "e4ac0721df52" ;;
-  *psql*)
+  *"backend python - count"*|*psql*)
     # Число живых сессий: по строке файла на опрос, последняя повторяется.
     if [ -s "$STUB_DIR/live-sessions" ]; then
       head -n 1 "$STUB_DIR/live-sessions"
@@ -131,6 +132,7 @@ _GIT_STUB = f"""#!/bin/sh
 echo "git $*" >> "$STUB_LOG"
 case "$*" in
   *"rev-parse --verify"*) echo "{_TARGET_SHA}" ;;
+  *"grep -q failure_exit_codes"*) [ -f "$STUB_DIR/pre-exit-code-contract" ] && exit 1 ;;
   *"rev-parse HEAD"*) cat "$STUB_DIR/git-head" 2>/dev/null || echo "{_PREVIOUS_SHA}" ;;
   *"merge-base --is-ancestor"*) [ -f "$STUB_DIR/not-ancestor" ] && exit 1 ;;
   *"cat-file -e"*llm_limit_control*)
@@ -217,6 +219,8 @@ def stubs(tmp_path: Path) -> Path:
 def install_dir(tmp_path: Path) -> Path:
     directory = tmp_path / "opt-tracker"
     (directory / ".git").mkdir(parents=True)
+    (directory / "scripts").mkdir()
+    shutil.copy(_INSTALL_SCRIPT.parents[1] / "scripts/deploy_sessions.py", directory / "scripts")
     (directory / ".env.example").write_text("CLIPROXY_VERSION=v8.0.48\nCLIPROXY_API_KEY=\n")
     return directory
 
@@ -933,9 +937,9 @@ class TestUpdate:
 
         assert result.returncode == 0, result.stdout + result.stderr
         calls = _calls(stubs)
-        assert sum("psql" in call and "count(*) FROM tasks" in call for call in calls) == 3
+        assert sum("backend python - count" in call for call in calls) == 4
         assert "redis-cli SET maintenance:deploy 1 EX 3900" in "\n".join(calls)
-        _assert_in_order(calls, ["redis-cli SET", "psql", "fetch origin"])
+        _assert_in_order(calls, ["redis-cli SET", "backend python - count", "fetch origin"])
 
     def test_wait_idle_timeout(self, stubs: Path, install_dir: Path) -> None:
         (stubs / "live-sessions").write_text("1\n")
@@ -982,6 +986,76 @@ class TestUpdate:
 
         assert result.returncode == 2
         assert _calls(stubs) == []
+
+    def test_rollback_removes_unknown_profile_field(self, stubs: Path, install_dir: Path) -> None:
+        (stubs / "pre-exit-code-contract").touch()
+        result = _update(stubs, install_dir)
+        assert result.returncode == 0, result.stdout + result.stderr
+        calls = "\n".join(_calls(stubs))
+        assert "UPDATE repositories SET test_profile = test_profile - 'failure_exit_codes'" in calls
+        assert "UPDATE test_runs SET profile = profile - 'failure_exit_codes'" in calls
+
+    def test_first_update_bypasses_migrating_entrypoint(
+        self, stubs: Path, install_dir: Path
+    ) -> None:
+        (stubs / "legacy-admission").touch()
+        result = _update(stubs, install_dir)
+        assert result.returncode == 0, result.stdout + result.stderr
+        _assert_in_order(
+            _calls(stubs),
+            [
+                "--no-deps -T --entrypoint python worker - stop test-container",
+                "backup /usr/local/bin/backup.sh",
+            ],
+        )
+
+    def test_update_recreates_sessions_in_order(self, stubs: Path, install_dir: Path) -> None:
+        result = _update(stubs, install_dir, "--wait-idle", "5")
+        assert result.returncode == 0, result.stdout + result.stderr
+        _assert_in_order(
+            _calls(stubs),
+            [
+                "backend python - count",
+                "compose build",
+                "backend python - count",
+                "ps -q session-worker",
+                "worker python - stop test-container",
+                "backup /usr/local/bin/backup.sh",
+                "compose up -d cliproxy",
+                "redis-cli DEL",
+                "backend python - recover",
+            ],
+        )
+
+    def test_update_without_wait_never_interrupts_work(
+        self, stubs: Path, install_dir: Path
+    ) -> None:
+        (stubs / "live-sessions").write_text("1\n")
+        result = _update(stubs, install_dir)
+        assert result.returncode == 3
+        assert not any("worker - stop" in call or "fetch origin" in call for call in _calls(stubs))
+
+    @pytest.mark.parametrize("failure", ["fail-dump", "fail-seed"])
+    def test_failed_update_returns_session_worker(
+        self, stubs: Path, install_dir: Path, failure: str
+    ) -> None:
+        (stubs / failure).touch()
+        result = _update(stubs, install_dir)
+        assert result.returncode != 0
+        _assert_in_order(
+            _calls(stubs),
+            [
+                "worker python - stop test-container",
+                "backup /usr/local/bin/backup.sh",
+                "compose start session-worker",
+                "redis-cli DEL",
+            ],
+        )
+        assert not any("python - recover" in call for call in _calls(stubs))
+
+        assert not any(
+            "compose up -d" in call and "session-worker" in call for call in _calls(stubs)
+        )
 
 
 # Чистка диска `deploy/cleanup.sh` после обновления и по таймеру (разделы 20.6, 17).
@@ -1288,38 +1362,6 @@ class TestInvalidEnv:
         assert "SECRET_ENCRYPTION_KEY" in result.stdout
         assert not any("docker run" in call for call in _calls(stubs))
         assert (install_dir / ".env").stat().st_mode & 0o777 == 0o600
-
-
-@pytest.mark.parametrize("legacy", [False, True], ids=["с чатом", "прежняя схема"])
-async def test_deploy_live_count_supports_chat_and_legacy_schema(
-    db_session: AsyncSession,
-    legacy: bool,
-) -> None:
-    source = _INSTALL_SCRIPT.read_text()
-    statuses = re.search(r'^LIVE_SESSION_STATUSES="(.*)"', source, re.MULTILINE)
-    function = source.split("_live_session_count() {", 1)[1].split("\n}", 1)[0]
-    query = re.search(r'local query="(.*)"', function)
-    assert statuses is not None and query is not None
-    sql = query[1].replace("${LIVE_SESSION_STATUSES}", statuses[1])
-    sql = sql.replace("tasks", "deploy_live_count_test")
-    chat_column = "" if legacy else ", chat_active boolean NOT NULL DEFAULT false"
-    await db_session.execute(
-        sa.text(
-            f"CREATE TEMP TABLE deploy_live_count_test (status text{chat_column}) ON COMMIT DROP",
-        )
-    )
-    if legacy:
-        values = "('new'), ('in_progress')"
-        columns = "status"
-    else:
-        values = "('refining', true), ('refining', false), ('new', false)"
-        columns = "status, chat_active"
-    await db_session.execute(
-        sa.text(
-            f"INSERT INTO deploy_live_count_test ({columns}) VALUES {values}",
-        )
-    )
-    assert await db_session.scalar(sa.text(sql)) == 1
 
 
 class TestCleanupScript:

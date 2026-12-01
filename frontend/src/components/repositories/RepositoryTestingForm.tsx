@@ -20,6 +20,9 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
   const [profile, setProfile] = useState(repository.test_profile ?? DEFAULT_PROFILE);
   const [files, setFiles] = useState(profile.compose_files.join("\n"));
   const [reports, setReports] = useState(profile.report_paths.join("\n"));
+  const [failureCodes, setFailureCodes] = useState<Record<string, string>>(
+    Object.fromEntries(Object.entries(profile.failure_exit_codes ?? {}).map(([key, codes]) => [key, codes.join(", ")])),
+  );
   const [environment, setEnvironment] = useState(Object.entries(profile.environment).map(([k, v]) => `${k}=${v}`).join("\n"));
   const save = useUpdateRepository(repository.id);
   const detect = useMutation({
@@ -29,6 +32,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     }),
     onSuccess: (value) => {
       setProfile(value);
+      setFailureCodes(Object.fromEntries(Object.entries(value.failure_exit_codes ?? {}).map(([key, codes]) => [key, codes.join(", ")])));
       setFiles(value.compose_files.join("\n"));
       setReports(value.report_paths.join("\n"));
       setEnvironment(Object.entries(value.environment).map(([k, v]) => `${k}=${v}`).join("\n"));
@@ -37,6 +41,14 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     onError: toastError("Не удалось заполнить профиль"),
   });
   function handleSave() {
+    const failureExitCodes: Record<string, number[]> = {};
+    for (const [key, value] of Object.entries(failureCodes)) {
+      const codes = value.trim() ? value.split(",").map((part) => Number(part.trim())) : [];
+      if (value.trim() && (!/^\s*\d+(\s*,\s*\d+)*\s*$/.test(value) || codes.some((code) => code < 1 || code > 124))) {
+        toast.error("Коды провала проверки задаются числами от 1 до 124 через запятую"); return;
+      }
+      failureExitCodes[key] = codes;
+    }
     const variables: Record<string, string> = {};
     for (const line of environment.split("\n").filter((value) => value.trim())) {
       const separator = line.indexOf("=");
@@ -44,7 +56,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
       variables[line.slice(0, separator).trim()] = line.slice(separator + 1);
     }
     save.mutate({ test_profile: {
-      ...profile, environment: variables,
+      ...profile, environment: variables, failure_exit_codes: failureExitCodes,
       commands: Object.fromEntries(Object.entries(profile.commands).filter(([, value]) => value.trim())),
       compose_files: files.split("\n").map((value) => value.trim()).filter(Boolean),
       report_paths: reports.split("\n").map((value) => value.trim()).filter(Boolean),
@@ -63,7 +75,13 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
         onChange={(e) => setProfile({ ...profile, working_directory: e.target.value || null })} /></div>
     {CHECKS.map(({ key, label }) => <div key={key}><Label htmlFor={`check-${key}`}>{label}</Label>
       <Input id={`check-${key}`} placeholder={`sh /app/scripts/${key}.sh`} value={profile.commands[key] ?? ""}
-        onChange={(e) => setProfile({ ...profile, commands: { ...profile.commands, [key]: e.target.value } })} /></div>)}
+        onChange={(e) => setProfile({ ...profile, commands: { ...profile.commands, [key]: e.target.value } })} />
+      <Label htmlFor={`failure-${key}`}>{label}: коды провала проверки</Label>
+      <Input id={`failure-${key}`} placeholder="Например: 1"
+        value={failureCodes[key] ?? ""}
+        onChange={(e) => setFailureCodes({ ...failureCodes, [key]: e.target.value })} />
+      <p className="text-small text-text-3">Коды от 1 до 124, которыми команда сообщает именно о провале проверки. Без настройки результат ненулевого завершения будет неопределённым.</p>
+    </div>)}
     <div><Label htmlFor="check-environment">Переменные окружения</Label>
       <Textarea id="check-environment" value={environment} placeholder="POSTGRES_HOST=db"
         onChange={(e) => setEnvironment(e.target.value)} /></div>

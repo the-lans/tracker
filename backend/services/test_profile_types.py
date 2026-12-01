@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 DEFAULT_TEST_TIMEOUT_SECONDS = 900
 MIN_TEST_TIMEOUT_SECONDS = 10
 MAX_TEST_TIMEOUT_SECONDS = 7200
+MIN_FAILURE_EXIT_CODE = 1
+MAX_FAILURE_EXIT_CODE = 124
+_CHECK_NAME_PATTERN = r"[a-z][a-z0-9_-]{0,63}"
 
 
 class TestProfile(BaseModel):
@@ -19,6 +22,7 @@ class TestProfile(BaseModel):
     service: str = Field(default="app", min_length=1)
     working_directory: str | None = None
     commands: dict[str, str] = Field(default_factory=dict)
+    failure_exit_codes: dict[str, list[int]] = Field(default_factory=dict)
     environment: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: int = Field(
         default=DEFAULT_TEST_TIMEOUT_SECONDS,
@@ -40,9 +44,19 @@ class TestProfile(BaseModel):
     @classmethod
     def command_names(cls, commands: dict[str, str]) -> dict[str, str]:
         for name, command in commands.items():
-            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) or not command.strip():
+            if not re.fullmatch(_CHECK_NAME_PATTERN, name) or not command.strip():
                 raise ValueError("Укажите имя проверки латиницей и непустую команду")
         return commands
+
+    @field_validator("failure_exit_codes")
+    @classmethod
+    def valid_failure_codes(cls, codes: dict[str, list[int]]) -> dict[str, list[int]]:
+        for name, values in codes.items():
+            if not re.fullmatch(_CHECK_NAME_PATTERN, name):
+                raise ValueError("Укажите допустимое имя проверки")
+            if any(code < MIN_FAILURE_EXIT_CODE or code > MAX_FAILURE_EXIT_CODE for code in values):
+                raise ValueError("Коды провала проверки должны быть от 1 до 124")
+        return codes
 
     @field_validator("environment")
     @classmethod

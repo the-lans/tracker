@@ -17,6 +17,7 @@ from db.models.users import User
 from db.session import get_session
 from services.command_arguments import MAX_COMMAND_INPUT_NAME_LENGTH, MAX_COMMAND_LENGTH
 from services.library_commands import enqueue_command, list_commands, preview_command
+from services.maintenance import work_admission
 
 router = APIRouter(prefix=TASKS_PREFIX, tags=TASKS_TAGS)
 DEFAULT_COMMAND_PAGE_SIZE = 50
@@ -75,15 +76,16 @@ async def run_command(
     user: CurrentUser,
 ) -> ManualRequestResponse:
     task = await get_task_or_404(session, task_id, user)
-    request = await enqueue_command(
-        session,
-        task=task,
-        requested_by=user.id,
-        invocation=body.invocation,
-        client_request_id=body.client_request_id,
-    )
-    await wake_session_for_request(task)
-    return ManualRequestResponse.model_validate(request)
+    async with work_admission():
+        request = await enqueue_command(
+            session,
+            task=task,
+            requested_by=user.id,
+            invocation=body.invocation,
+            client_request_id=body.client_request_id,
+        )
+        await wake_session_for_request(task)
+        return ManualRequestResponse.model_validate(request)
 
 
 @router.post("/{task_id}/commands/preview", response_model=CommandPreviewResponse)

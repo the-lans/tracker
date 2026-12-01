@@ -68,6 +68,7 @@ from prompts.agent import (
 )
 from services.access import get_task_record_or_404
 from services.errors import ConflictError, ValidationError
+from services.maintenance import wait_for_maintenance_end
 from services.plan_execution import accept_plan_execution
 from services.session_heartbeat import require_session_owner
 from services.task_signal import (
@@ -386,6 +387,10 @@ async def _wait_for_resolution(
     loop = asyncio.get_running_loop()
     deadline = None if timeout is None else loop.time() + timeout
     while True:
+        before_maintenance = loop.time()
+        await wait_for_maintenance_end()
+        if deadline is not None:
+            deadline += loop.time() - before_maintenance
         async with session_factory() as db_session:
             resolution = await _read_resolution(db_session, node_log_id=node_log_id)
         if resolution is not None:
@@ -394,6 +399,7 @@ async def _wait_for_resolution(
         if remaining is not None and remaining <= 0:
             return None
         if not await signals.wait(timeout=remaining):
+            await wait_for_maintenance_end()
             return None
         logger.info("decision_wait_woken", node_log_id=str(node_log_id))
 

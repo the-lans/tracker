@@ -1,18 +1,13 @@
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { StatusBadge } from "@/components/ui/status-badge";
+import { TEST_RUN_STATUS_LABEL, TEST_RUN_STATUS_TONE, TEST_CLEANUP_STATUS_LABEL, TEST_CLEANUP_STATUS_TONE } from "@/lib/labels";
 import { Label } from "@/components/ui/label";
 import { useRepositories } from "@/hooks/useRepositories";
 import { useTaskRepositories } from "@/hooks/useTasks";
 import { useStartTestRun, useTestRunAction, useTestRuns, useTestRun } from "@/hooks/useTestRuns";
 import { toastError } from "@/lib/errors";
 
-const STATUSES: Record<string, string> = {
-  awaiting_limit: "Ждёт лимита", queued: "В очереди", agent: "CI-агент", preparing: "Подготовка", running: "Выполняется",
-  passed: "Успешно", failed: "Ошибка", cancelled: "Остановлено", timed_out: "Таймаут",
-};
-const CLEANUP: Record<string, string> = {
-  pending: "Ожидает очистки", running: "Очистка", done: "Окружение удалено", failed: "Ошибка очистки",
-};
 export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: ReactNode }) {
   const { data: runs, isLoading, error } = useTestRuns(taskId);
   const { data: taskRepositories } = useTaskRepositories(taskId);
@@ -26,7 +21,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
   const selected = available.find((item) => item.id === repositoryId) ?? available[0];
   const checks = Object.keys(selected?.test_profile?.commands ?? {});
   const selectedCheck = checks.includes(check) ? check : (checks[0] ?? "");
-  return <section className="flex min-h-0 w-full flex-col">
+  return <section className="flex min-h-0 min-w-0 w-full flex-col">
     <div className="border-b border-border p-3">{header}</div>
     <div className="flex flex-col gap-4 overflow-auto p-4">
       <div className="flex flex-wrap items-end gap-3">
@@ -48,8 +43,11 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
       {error && <p role="alert">Не удалось загрузить прогоны</p>}
       {runs?.map((run) => <article key={run.id} className="rounded border border-border p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <strong>{repositories?.find((r) => r.id === run.repository_id)?.name} · {run.source === "ci-agent" && run.check === "unit" ? "unit + lint" : run.check}</strong>
-          <span>{STATUSES[run.status] ?? run.status} · {CLEANUP[run.cleanup_status] ?? run.cleanup_status}</span>
+          <strong className="min-w-0 break-words">{repositories?.find((r) => r.id === run.repository_id)?.name} · {run.source === "ci-agent" && run.check === "unit" ? "unit + lint" : run.check}</strong>
+          <div className="flex min-w-0 flex-wrap gap-1.5">
+            <StatusBadge status={run.status} labels={TEST_RUN_STATUS_LABEL} tones={TEST_RUN_STATUS_TONE} />
+            <StatusBadge status={run.cleanup_status} labels={TEST_CLEANUP_STATUS_LABEL} tones={TEST_CLEANUP_STATUS_TONE} />
+          </div>
           {["queued", "awaiting_limit", "agent", "preparing", "running"].includes(run.status) && <Button variant="secondary" disabled={action.isPending}
             onClick={() => action.mutate({ runId: run.id, action: "stop" }, { onError: toastError("Не удалось остановить прогон") })}>Остановить</Button>}
           {run.cleanup_status === "failed" && <Button variant="secondary" disabled={action.isPending}
@@ -57,7 +55,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
         </div>
         <p className="text-small text-text-3">{new Date(run.created_at).toLocaleString()} · {run.source === "ci-agent" ? "CI-агент" : run.source === "node" ? "Скрипт-нода" : run.source === "manual" ? "Ручной запуск" : "Агент"}
           {run.exit_code !== null && ` · Код завершения ${run.exit_code}`}</p>
-        {run.error && <p role="alert">{run.error}</p>}
+        {run.error && <p className="break-words" role="alert">{run.error}</p>}
         {run.cleanup_error && <p role="alert">{run.cleanup_error}</p>}
         <TestRunLogs taskId={taskId} runId={run.id} />
         {run.report_files.length > 0 && <div className="flex flex-wrap gap-3 text-small">

@@ -16,9 +16,9 @@ name: Deploy
         required: false
         default: ""
       force:
-        description: "Не ждать завершения живых сессий"
+        description: "Проверить сразу; при выполняющейся работе отменить деплой"
         type: boolean
-        default: true
+        default: false
 
 concurrency:
   group: deploy-production
@@ -124,9 +124,8 @@ jobs:
         env:
           SHA: ${{ steps.target.outputs.sha }}
           FORCE: ${{ inputs.force }}
-          RECOVERY_ENABLED: ${{ vars.DEPLOY_SESSION_RECOVERY_ENABLED }}
         run: |
-          if [ "${RECOVERY_ENABLED}" = "true" ] && [ "${FORCE}" != "false" ]; then
+          if [ "${FORCE}" = "true" ]; then
             flags="--force"
           else
             flags="--wait-idle ${DEPLOY_WAIT_IDLE_MINUTES}"

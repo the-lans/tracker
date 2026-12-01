@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -61,7 +62,7 @@ from services.knowledge_views import knowledge_mounts
 from services.limit_wait import LimitGate, check_limit_gate, enter_limit_wait, leave_limit_wait
 from services.llm_account_choice import LlmLimitWaitError
 from services.llm_routing import llm_session_token
-from services.maintenance import maintenance_active
+from services.maintenance import maintenance_active, mark_session_recovered, work_admission
 from services.manual_admission import close_manual_requests, ensure_manual_requests_drained
 from services.manual_queue import process_manual_queue_once
 from services.mcp_config import build_mcp_server_config
@@ -302,6 +303,7 @@ async def _restore_question(
         logger.warning("question_recovery_deferred", task_id=str(task.id))
         return
 
+    await mark_session_recovered(redis_client, task.id)
     while True:
         await require_session_owner()
         await db_session.refresh(log)
@@ -351,6 +353,7 @@ async def _restore_plan_review(
         logger.warning("plan_review_recovery_deferred", task_id=str(task.id))
         return
 
+    await mark_session_recovered(redis_client, task.id)
     while True:
         await db_session.refresh(plan)
         if plan.user_input_text is not None:
@@ -435,6 +438,7 @@ async def _restore_paused_session(
         nonlocal ready
         ready = True
         await record("ready")
+        await mark_session_recovered(redis_client, task.id)
 
     outcome: RecoveryOutcome = "not_ready"
     try:
@@ -644,10 +648,11 @@ class _SessionControl:
         Неразобранный конфликт ребейза означает сбой.
         """
         await require_session_owner()
-        await self.reconnect_bridge_if_requested()
-        await self.clone_added_repositories()
-        if not await self.resolve_rebase_conflict_if_any(resume_status=status):
-            return CheckpointDecision.FAIL
+        async with work_admission(wait=True) if status is TaskStatus.PAUSED else nullcontext():
+            await self.reconnect_bridge_if_requested()
+            await self.clone_added_repositories()
+            if not await self.resolve_rebase_conflict_if_any(resume_status=status):
+                return CheckpointDecision.FAIL
         await self.process_manual_queue()
         return await read_task_control(self.redis_client, self.task.id)
 
@@ -702,6 +707,13 @@ class _SessionControl:
                 return CheckpointDecision.FAIL
         logger.info("task_paused", task_id=str(self.task.id))
         while True:
+            if await maintenance_active(self.redis_client):
+                await wait_for_task_signal(
+                    self.redis_client,
+                    self.task.id,
+                    timeout=_PAUSE_POLL_SECONDS,
+                )
+                continue
             command = await self._serve_between_nodes(status=TaskStatus.PAUSED)
             if command is CheckpointDecision.FAIL:
                 return CheckpointDecision.FAIL

@@ -18,6 +18,7 @@ API (этап 12) только СОЗДАЁТ запись здесь и пуб�
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -44,6 +45,7 @@ from services.integrity import ensure_library_prompt_attachable
 from services.library_commands import load_snapshot, render_command
 from services.library_links import COMMAND_ARGUMENTS_ENV
 from services.limit_wait import LimitGate, check_limit_gate, manual_request_node_type
+from services.maintenance import maintenance_active, work_admission
 from services.manual_admission import ensure_manual_requests_open, lock_manual_task
 from services.node_runs import apply_node_outcome, mark_node_log_stopped, start_node_log
 from services.nodes.dispatch import (
@@ -533,8 +535,8 @@ async def _run_freeform_prompt(
 
 
 async def _process_single_request(
-    db_session: AsyncSession,
     *,
+    db_session: AsyncSession,
     task: Task,
     request: TaskManualRequestQueue,
     claude_session: ClaudeCodeSession,
@@ -542,18 +544,21 @@ async def _process_single_request(
     redis_client: Redis,
     active_node_context: ActiveNodeContext | None,
 ) -> bool:
-    claimed = await db_session.scalar(
-        sa.update(TaskManualRequestQueue)
-        .where(
-            TaskManualRequestQueue.id == request.id,
-            TaskManualRequestQueue.status == ManualRequestStatus.QUEUED,
+    async with (
+        work_admission(wait=True) if task.status is not TaskStatus.IN_PROGRESS else nullcontext()
+    ):
+        claimed = await db_session.scalar(
+            sa.update(TaskManualRequestQueue)
+            .where(
+                TaskManualRequestQueue.id == request.id,
+                TaskManualRequestQueue.status == ManualRequestStatus.QUEUED,
+            )
+            .values(status=ManualRequestStatus.PROCESSING)
+            .returning(TaskManualRequestQueue.id)
+            .execution_options(synchronize_session=False)
         )
-        .values(status=ManualRequestStatus.PROCESSING)
-        .returning(TaskManualRequestQueue.id)
-        .execution_options(synchronize_session=False)
-    )
-    await db_session.commit()
-    await db_session.refresh(request)
+        await db_session.commit()
+        await db_session.refresh(request)
     if claimed is None:
         return False
 
@@ -628,6 +633,8 @@ async def process_manual_queue_once(
     processed = 0
     stop_guard = StopGuard(redis_client=redis_client, task_id=task.id)
     while True:
+        if task.status is not TaskStatus.IN_PROGRESS and await maintenance_active(redis_client):
+            return processed
         # «Остановить» задачу (раздел 14.2) — оставшиеся запросы ждут
         # перезапуска в `queued`, а не начинаются, чтобы тут же прерваться.
         if await stop_guard.is_stop_requested():
@@ -658,7 +665,7 @@ async def process_manual_queue_once(
             ):
                 await require_session_owner()
                 executed = await _process_single_request(
-                    db_session,
+                    db_session=db_session,
                     task=task,
                     request=request,
                     claude_session=claude_session,

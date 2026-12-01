@@ -1,6 +1,6 @@
+import { StatusBadge } from "@/components/ui/status-badge";
 import { useState } from "react";
 import { Card } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
 import { useNodeRuns } from "@/hooks/useAdmin";
 import { formatDateTime } from "@/lib/utils";
 import { NodeLogStatus } from "@/lib/types";
@@ -33,7 +33,7 @@ export function NodeRunsSection() {
       <QueryState isLoading={isLoading} isError={isError}>
         {(runs ?? []).map((run) => (
           <Card key={run.node_log_id} className="flex items-center gap-3 py-2.5">
-            <Badge tone={NODE_LOG_STATUS_TONE[run.status]} className="shrink-0">{NODE_LOG_STATUS_LABEL[run.status]}</Badge>
+            <StatusBadge status={run.status} labels={NODE_LOG_STATUS_LABEL} tones={NODE_LOG_STATUS_TONE} className="shrink-0" />
             <div className="min-w-0 flex-1">
               <div className="truncate text-body font-bold" title={run.node_name ?? NODE_LOG_TRIGGER_LABEL[run.trigger_type]}>
                 {run.node_name ?? NODE_LOG_TRIGGER_LABEL[run.trigger_type]}
