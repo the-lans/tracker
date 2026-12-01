@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -12,7 +11,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,26 +51,6 @@ async def test_worker_leaves_queued_generation_during_deployment(
         assert not called
     finally:
         await redis_client.delete(MAINTENANCE_KEY)
-
-
-async def test_deployment_counts_running_chat_generations(
-    db_session: AsyncSession, current_user: User
-) -> None:
-    install = (Path(__file__).resolve().parents[2] / "deploy" / "install.sh").read_text()
-    match = re.search(r'local query="(SELECT \(SELECT count\(\*\) FROM tasks.*?)"', install)
-    assert match is not None
-    query = match.group(1).replace(
-        "${LIVE_SESSION_STATUSES}",
-        "'in_progress','paused','plan_review','awaiting_input','rebase_conflict'",
-    )
-    before = await db_session.scalar(sa.text(query))
-    chat = Chat(id=uuid.uuid4(), user_id=current_user.id, title="Тест", generation_status="running")
-    db_session.add(chat)
-    await db_session.flush()
-    assert await db_session.scalar(sa.text(query)) == before + 1
-    chat.generation_status = "queued"
-    await db_session.flush()
-    assert await db_session.scalar(sa.text(query)) == before
 
 
 async def test_write_permissions_are_limited_to_output(tmp_path: Path) -> None:

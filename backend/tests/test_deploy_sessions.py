@@ -15,6 +15,7 @@ import pytest
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from db.models.chats import Chat
 from db.models.enums import (
     ManualRequestStatus,
     ManualRequestType,
@@ -40,6 +41,19 @@ _spec.loader.exec_module(_deploy)
 
 
 class TestDeploymentState:
+    @pytest.mark.parametrize("status, blockers", [("running", 1), ("queued", 0)])
+    async def test_chat_generation(
+        self, db_session: AsyncSession, status: str, blockers: int
+    ) -> None:
+        owner = await make_user(db_session)
+        before = await _deploy.deployment_state(db_session)
+        chat = Chat(id=uuid.uuid4(), user_id=owner.id, title="Тест", generation_status=status)
+        db_session.add(chat)
+        await db_session.flush()
+        state = await _deploy.deployment_state(db_session)
+        assert state.blockers == before.blockers + blockers
+        assert state.waiting == before.waiting
+
     @pytest.mark.parametrize(
         ("status", "blockers", "waiting"),
         [
