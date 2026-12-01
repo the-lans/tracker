@@ -754,7 +754,9 @@ class TestCiSessionAccount:
 
         class Client:
             def __init__(self, *, options: Any) -> None:
-                pass
+                assert options.permission_mode == "default"
+                assert options.tools == []
+                assert options.allowed_tools == ["mcp__tracker-tests__execute"]
 
             async def connect(self) -> None:
                 pass
@@ -801,7 +803,7 @@ class TestCiSessionAccount:
         monkeypatch.setattr(test_agent, "session_config_dir", lambda _: tmp_path)
         monkeypatch.setattr(test_agent, "build_session_cli_env", cli_env)
         monkeypatch.setattr(
-            test_agent, "build_claude_agent_options", lambda **kw: SimpleNamespace()
+            test_agent, "build_claude_agent_options", lambda **kw: SimpleNamespace(**kw)
         )
         monkeypatch.setattr(test_agent, "create_sdk_mcp_server", server)
         monkeypatch.setattr(test_agent, "TrackerSdkClient", Client)
