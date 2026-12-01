@@ -1,3 +1,4 @@
+import { Badge } from "@/components/ui/badge";
 import { useState } from "react";
 import { Play, Plus, Square, Trash2 } from "lucide-react";
 import { toast } from "sonner";
@@ -162,9 +163,9 @@ export function TaskLibraryPromptsCard({
                   <div className="text-caption text-text-3">{formatDateTime(prompt.last_run_at)}</div>
                 )}
               </div>
-              <span className="shrink-0 rounded-full bg-surface-2 px-2 py-0.5 text-caption font-bold text-text-3">
+              <Badge tone="neutral" className="shrink-0">
                 {RUN_STATUS_LABEL[prompt.last_run_status]}
-              </span>
+              </Badge>
               <Button
                 size="icon"
                 variant="secondary"

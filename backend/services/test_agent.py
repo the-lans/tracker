@@ -651,7 +651,7 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
         if current is not None and current.status in (*ACTIVE_STATUSES, "passed"):
             await update_run(
                 run_id,
-                status="cancelled" if current.cancel_requested else "failed",
+                status="cancelled" if current.cancel_requested else "ci_error",
                 error=str(exc),
                 finished_at=datetime.now(UTC),
             )

@@ -37,6 +37,7 @@ from db.models.users import User
 from db.session import get_session
 from services.access import get_node_for_user, get_or_404, get_task_record_or_404
 from services.errors import ConflictError
+from services.maintenance import work_admission
 from services.manual_queue import (
     attach_library_prompt,
     cancel_manual_request,
@@ -70,16 +71,17 @@ async def submit_decision(
     ожидающий Celery-таск через Redis pub/sub (раздел 9.6, "asyncio.Event/
     эквивалент")."""
     task = await get_task_or_404(db_session, task_id, current_user)
-    async with redis_connection() as redis_client:
-        await record_user_decision(
-            db_session,
-            task=task,
-            node_log_id=body.node_log_id,
-            decision_id=body.decision_id,
-            option_id=body.option_id,
-            feedback_text=body.feedback_text,
-            redis_client=redis_client,
-        )
+    async with work_admission():
+        async with redis_connection() as redis_client:
+            await record_user_decision(
+                db_session,
+                task=task,
+                node_log_id=body.node_log_id,
+                decision_id=body.decision_id,
+                option_id=body.option_id,
+                feedback_text=body.feedback_text,
+                redis_client=redis_client,
+            )
 
 
 @router.post("/{task_id}/freeform", response_model=ManualRequestResponse, status_code=201)
@@ -90,15 +92,16 @@ async def submit_freeform_prompt(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> ManualRequestResponse:
     task = await get_task_or_404(db_session, task_id, current_user)
-    require_status(task, MANUAL_REQUEST_STATUSES, "Сессия задачи не активна (раздел 8.2)")
-    request = await enqueue_freeform_prompt_run(
-        db_session,
-        task_id=task_id,
-        raw_prompt_text=body.raw_prompt_text,
-        requested_by=current_user.id,
-    )
-    await wake_session_for_request(task)
-    return ManualRequestResponse.model_validate(request)
+    async with work_admission():
+        require_status(task, MANUAL_REQUEST_STATUSES, "Сессия задачи не активна (раздел 8.2)")
+        request = await enqueue_freeform_prompt_run(
+            db_session,
+            task_id=task_id,
+            raw_prompt_text=body.raw_prompt_text,
+            requested_by=current_user.id,
+        )
+        await wake_session_for_request(task)
+        return ManualRequestResponse.model_validate(request)
 
 
 @router.post(
@@ -134,29 +137,30 @@ async def run_library_prompt(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> ManualRequestResponse:
     task = await get_task_or_404(db_session, task_id, current_user)
-    require_status(task, MANUAL_REQUEST_STATUSES, "Сессия задачи не активна (раздел 8.2)")
-    task_library_prompt = await get_task_record_or_404(
-        db_session,
-        TaskLibraryPrompt,
-        task_library_prompt_id,
-        task_id=task_id,
-        not_found=f"Промт {task_library_prompt_id} не найден у этой задачи",
-    )
-    node = await get_or_404(
-        db_session,
-        Node,
-        task_library_prompt.node_id,
-        not_found=f"Нода {task_library_prompt.node_id} не найдена",
-    )
+    async with work_admission():
+        require_status(task, MANUAL_REQUEST_STATUSES, "Сессия задачи не активна (раздел 8.2)")
+        task_library_prompt = await get_task_record_or_404(
+            db_session,
+            TaskLibraryPrompt,
+            task_library_prompt_id,
+            task_id=task_id,
+            not_found=f"Промт {task_library_prompt_id} не найден у этой задачи",
+        )
+        node = await get_or_404(
+            db_session,
+            Node,
+            task_library_prompt.node_id,
+            not_found=f"Нода {task_library_prompt.node_id} не найдена",
+        )
 
-    request = await enqueue_library_prompt_run(
-        db_session,
-        task_library_prompt=task_library_prompt,
-        node=node,
-        requested_by=current_user.id,
-    )
-    await wake_session_for_request(task)
-    return ManualRequestResponse.model_validate(request)
+        request = await enqueue_library_prompt_run(
+            db_session,
+            task_library_prompt=task_library_prompt,
+            node=node,
+            requested_by=current_user.id,
+        )
+        await wake_session_for_request(task)
+        return ManualRequestResponse.model_validate(request)
 
 
 @router.delete("/{task_id}/library-prompts/{task_library_prompt_id}", status_code=204)
@@ -299,7 +303,9 @@ async def inject_manual_request(
     «Влить в текущий ход» (раздел 7.3): ближайший обычный текстовый промт очереди
     уходит в идущий ход агента сейчас. Команды и промты библиотеки пропускаются.
     """
-    return await _injection_result(db_session, current_user, task_id, InjectionAction.INJECT)
+    await get_task_or_404(db_session, task_id, current_user)
+    async with work_admission():
+        return await _injection_result(db_session, current_user, task_id, InjectionAction.INJECT)
 
 
 @router.post("/{task_id}/manual-queue/inject/cancel", response_model=InjectionResultResponse)

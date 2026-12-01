@@ -1127,6 +1127,7 @@ export interface ApiErrorBody {
 
 
 export interface TestProfile {
+  failure_exit_codes?: Record<string, number[]>;
   working_directory?: string | null;
   compose_files: string[];
   service: string;

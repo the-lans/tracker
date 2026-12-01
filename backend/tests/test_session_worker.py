@@ -67,6 +67,7 @@ from services.crypto import encrypt
 from services.failure_continuation import pause_after_failure
 from services.go_cache import GO_CACHE_LIMIT_BYTES
 from services.llm_routing import resolve_session_token
+from services.maintenance import MAINTENANCE_KEY, RECOVERY_KEY
 from services.manual_admission import close_manual_requests
 from services.manual_queue import enqueue_freeform_prompt_run
 from services.notifications import NotificationEvent
@@ -721,6 +722,7 @@ class TestPausedSessionRecovery:
         )
         await db_session.commit()
 
+        await redis_client.hset(RECOVERY_KEY, mapping={"_manifest": "1", str(task.id): "pending"})
         stopped: list[uuid.UUID] = []
 
         async def stop_previous_container(task_id: uuid.UUID) -> None:
@@ -729,6 +731,7 @@ class TestPausedSessionRecovery:
         async def resume(observed: list[TaskStatus]) -> None:
             await db_session.refresh(task)
             observed.append(task.status)
+            assert await redis_client.hget(RECOVERY_KEY, str(task.id)) == b"ready"
             assert worker_env.client.queries == []
             await request_task_control(redis_client, task.id, TaskControlCommand.RESUME)
 
@@ -3177,3 +3180,42 @@ class TestContinueAfterFailure:
         )
         assert binding is not None and binding.is_enabled is False
         assert failed_node.is_skipped is False
+
+
+class TestDeployPause:
+    async def test_waits_to_resume(
+        self,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task = await _make_task(db_session, status=TaskStatus.QUEUED)
+        await _add_node(db_session, task, order_index=0)
+        await _add_node(db_session, task, order_index=1)
+
+        async def pause_before_deploy() -> None:
+            if len(worker_env.client.queries) == 1:
+                await request_task_control(redis_client, task.id, TaskControlCommand.PAUSE)
+                await redis_client.set(MAINTENANCE_KEY, "1", ex=60)
+
+        async def during_deploy(observed: list[TaskStatus]) -> None:
+            await db_session.refresh(task)
+            observed.append(task.status)
+            assert task.status == TaskStatus.PAUSED
+            assert worker_env.client.queries == ["шаг 0"]
+            if len(observed) == 1:
+                await request_task_control(redis_client, task.id, TaskControlCommand.RESUME)
+            else:
+                await redis_client.delete(MAINTENANCE_KEY)
+
+        observed = _patch_pause_wait(monkeypatch, during_deploy)
+        worker_env.client = FakeClaudeAgentClient(
+            messages_per_query=_results(2),
+            on_query=pause_before_deploy,
+        )
+        await _run_worker(task)
+        assert observed == [TaskStatus.PAUSED, TaskStatus.PAUSED]
+        assert worker_env.client.queries == ["шаг 0", "шаг 1"]
+        await db_session.refresh(task)
+        assert task.status == TaskStatus.DONE

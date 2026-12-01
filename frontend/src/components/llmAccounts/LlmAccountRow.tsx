@@ -1,6 +1,6 @@
+import { StatusBadge } from "@/components/ui/status-badge";
 import { LogIn, Power, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ConfirmDeleteButton } from "@/components/common/actions/ConfirmDeleteButton";
@@ -70,9 +70,7 @@ export function LlmAccountRow({
             <span className="truncate font-bold" title={account.label}>
               {account.label}
             </span>
-            <Badge tone={LLM_ACCOUNT_STATUS_TONE[account.status]}>
-              {LLM_ACCOUNT_STATUS_LABEL[account.status]}
-            </Badge>
+            <StatusBadge status={account.status} labels={LLM_ACCOUNT_STATUS_LABEL} tones={LLM_ACCOUNT_STATUS_TONE} />
             <LlmLimitStateBadge account={account} />
           </div>
           <div className="text-meta text-text-2">

@@ -165,6 +165,13 @@ COMPOSE_RENDER_MEMORY = "512m"
 COMPOSE_RENDER_CPUS = "1"
 
 
+_CI_COMMAND_EXIT_CODES = frozenset({125, 126, 127})
+_SIGNAL_EXIT_CODE_BASE = 128
+_WRITABLE_DIRECTORY_MODE = 0o777
+_WRITABLE_FILE_MODE = 0o666
+_PERMISSION_BITS = 0o777
+
+
 def run_directory(task: Task, run_id: uuid.UUID) -> Path:
     return Path(task_repos_path(task)) / RUN_DIRECTORY / str(run_id)
 
@@ -422,6 +429,41 @@ def snapshot_repository(source: Path, target: Path) -> None:
     )
 
 
+def make_snapshot_mount_writable(source: Path, snapshot: Path) -> None:
+    """
+    Разрешить запись любому UID контейнера только внутри одноразового снимка.
+    """
+    paths = [source]
+    if source.is_dir():
+        paths.extend(source.rglob("*"))
+    for path in paths:
+        if path.is_symlink() or not path.resolve().is_relative_to(snapshot.resolve()):
+            continue
+        mode = path.stat().st_mode & _PERMISSION_BITS
+        path.chmod(mode | (_WRITABLE_DIRECTORY_MODE if path.is_dir() else _WRITABLE_FILE_MODE))
+
+
+def failed_run_status(
+    *,
+    executing: bool,
+    exit_code: int,
+    failure_exit_codes: list[int] | None = None,
+) -> str:
+    """
+    Достоверный результат определяется контрактом команды, а не её текстом.
+    """
+    if (
+        not executing
+        or exit_code in _CI_COMMAND_EXIT_CODES
+        or exit_code < 0
+        or exit_code >= _SIGNAL_EXIT_CODE_BASE
+    ):
+        return "ci_error"
+    if exit_code in (failure_exit_codes or []):
+        return "failed"
+    return "check_error"
+
+
 async def isolated_config(
     config: dict[str, Any],
     *,
@@ -525,6 +567,8 @@ async def isolated_config(
                 raise ValidationError("Монтировать можно только файлы снимка репозитория")
             if not source.exists():
                 source.mkdir(parents=True, exist_ok=True)
+            if not entry.get("read_only", False):
+                make_snapshot_mount_writable(source, snapshot)
             if mount is not None and mount.type == "volume" and source.is_dir():
                 key = f"source-{service_name}-{index}"
                 volumes[key] = {"external": True, "name": mount.name}
@@ -841,7 +885,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
 
     pulse = asyncio.create_task(heartbeat())
     executing = False
-    status, exit_code, error = "failed", None, None
+    status, exit_code, error = "ci_error", None, None
     try:
         async with asyncio.timeout(run.profile["timeout_seconds"]):
             if await cancelled(run_id):
@@ -869,8 +913,23 @@ async def execute_run(run_id: uuid.UUID) -> None:
     except TimeoutError:
         status, error = "timed_out", "Проверка превысила таймаут"
     except ComposeFailed as exc:
+        status = failed_run_status(
+            executing=executing,
+            exit_code=exc.exit_code,
+            failure_exit_codes=run.profile.get("failure_exit_codes", {}).get(run.check),
+        )
         exit_code = exc.exit_code
-        error = f"Проверка завершилась с кодом {exc.exit_code}" if executing else str(exc)
+        if not executing:
+            error = str(exc)
+        elif status == "failed":
+            error = f"Проверки не прошли (код {exc.exit_code})"
+        elif status == "ci_error":
+            error = f"Сбой запуска или выполнения проверки (код {exc.exit_code})"
+        else:
+            error = (
+                f"Команда завершилась с кодом {exc.exit_code}; результат не определён. "
+                "Укажите коды провала проверки в профиле репозитория."
+            )
     except Exception as exc:
         error = str(exc)
     finally:
@@ -882,7 +941,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
         except (OSError, ValidationError, TimeoutError) as exc:
             await update_run(
                 run_id,
-                status="failed",
+                status="ci_error",
                 exit_code=exit_code,
                 error=str(exc),
                 finished_at=datetime.now(UTC),
@@ -1007,7 +1066,7 @@ async def recover_runs() -> None:
                         sa.or_(TestRun.heartbeat_at < threshold, TestRun.heartbeat_at.is_(None)),
                     )
                     .values(
-                        status="failed",
+                        status="ci_error",
                         error="Воркер прогона потерял связь",
                         finished_at=datetime.now(UTC),
                     )

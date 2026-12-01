@@ -1,7 +1,7 @@
+import { StatusBadge } from "@/components/ui/status-badge";
 import { Copy, Download } from "lucide-react";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { NODE_LOG_STATUS_LABEL, NODE_LOG_STATUS_TONE, NODE_LOG_TRIGGER_LABEL } from "@/lib/labels";
 import { copyText, downloadText } from "@/lib/textExport";
 import { cn, formatDateTime } from "@/lib/utils";
@@ -56,7 +56,7 @@ export function NodeOutputSheet({
       <SheetContent className="md:[&>[data-sheet-handle]]:hidden md:inset-y-0 md:left-auto md:right-0 md:top-0 md:h-dvh md:max-h-none md:w-[560px] md:rounded-none md:border-l md:border-t-0">
         <SheetTitle className="pr-10 text-subtitle font-extrabold">{title}</SheetTitle>
         <div className="mt-1 flex flex-wrap items-center gap-2 text-meta text-text-3">
-          <Badge tone={NODE_LOG_STATUS_TONE[log.status]}>{NODE_LOG_STATUS_LABEL[log.status]}</Badge>
+          <StatusBadge status={log.status} labels={NODE_LOG_STATUS_LABEL} tones={NODE_LOG_STATUS_TONE} />
           <span>{NODE_LOG_TRIGGER_LABEL[log.trigger_type]}</span>
           <span>попытка {log.attempt_number}</span>
           <span>{formatDateTime(log.started_at)}</span>

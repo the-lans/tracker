@@ -34,3 +34,20 @@ test("некорректные переменные не отправляютс�
   expect(api.mutations()).toEqual([]);
   expect(toasts.error).toHaveBeenCalledWith("Переменные задаются в формате ИМЯ=значение");
 });
+
+test("коды провала проверки сохраняются явно", async ({ api }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  await user.type(screen.getByLabelText("Unit-тесты: коды провала проверки"), "1, 2");
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  expect(api.mutations()[0]).toMatchObject({
+    method: "PATCH", body: { test_profile: { failure_exit_codes: { unit: [1, 2] } } },
+  });
+});
+
+test("системные коды нельзя объявить провалом теста", async ({ api, toasts }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  await user.type(screen.getByLabelText("Unit-тесты: коды провала проверки"), "127");
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  expect(api.mutations()).toEqual([]);
+  expect(toasts.error).toHaveBeenCalledWith("Коды провала проверки задаются числами от 1 до 124 через запятую");
+});

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -44,6 +45,7 @@ from db.queries.manual_requests import (
     mark_queued_prompt_stopped,
 )
 from services.errors import ConflictError, ValidationError
+from services.maintenance import work_admission
 from services.node_history import accepted_plan_text
 from services.node_runs import SESSION_ERROR_MESSAGE
 from services.notifications import NotificationEvent, notify_task_event
@@ -326,69 +328,76 @@ async def transition_task_status(
     перехода. ``extra_values`` — поля, меняемые в том же UPDATE, что и
     статус (отмена постановки заодно выключает автозапуск).
     """
-    if stopped_by_user and (
-        to_status is not TaskStatus.DONE
-        or from_status
-        not in {
-            TaskStatus.IN_PROGRESS,
-            TaskStatus.PAUSED,
-            TaskStatus.AWAITING_LIMIT,
-        }
-    ):
-        raise ValidationError("Ручная остановка недоступна для этого перехода")
-    if completed_manually and (
-        to_status is not TaskStatus.DONE or from_status not in PRE_LAUNCH_STATUSES
-    ):
-        raise ValidationError("Ручное завершение недоступно для этого перехода")
-    bypass_pipeline = stopped_by_user or completed_manually
-    allowed = ALLOWED_TRANSITIONS.get(from_status, frozenset())
-    if to_status not in allowed and not bypass_pipeline:
-        raise ValidationError(f"Переход {from_status} -> {to_status} запрещён (раздел 14.1)")
-    if to_status is TaskStatus.DONE and not bypass_pipeline:
-        await _ensure_done_invariant(db_session, task_id)
-
-    values: dict[str, object] = {
-        **_queue_values(from_status, to_status),
-        **_finish_values(from_status, to_status),
-        **(extra_values or {}),
-        "status": to_status,
-    }
-    if to_status is TaskStatus.FAILED:
-        if failed_order_index is None:
-            raise ValidationError("Переход в failed требует failed_order_index (раздел 17.5)")
-        values["last_failed_order_index"] = failed_order_index
-
-    stmt = (
-        sa.update(Task)
-        .where(Task.id == task_id, Task.status == from_status)
-        .values(**values)
-        .returning(Task)
+    resumes_work = (
+        to_status is TaskStatus.IN_PROGRESS and from_status is not TaskStatus.REBASE_CONFLICT
+    ) or (
+        from_status in (TaskStatus.PLAN_REVIEW, TaskStatus.AWAITING_INPUT)
+        and to_status in (TaskStatus.PAUSED, TaskStatus.REFINING)
     )
-    # Начало чата меняет флаг, но оставляет статус refining. Проверка флага
-    # в том же UPDATE исключает гонку с start_chat после чтения задачи.
-    if from_status is TaskStatus.REFINING and to_status in PRE_LAUNCH_STATUSES | {
-        TaskStatus.QUEUED,
-        TaskStatus.DONE,
-    }:
-        stmt = stmt.where(Task.chat_active == sa.false())
-    result = await db_session.execute(stmt)
-    task = result.scalar_one_or_none()
-    if task is None:
-        raise ConflictError(
-            f"Задача {task_id} уже не в статусе {from_status} — переход отменён "
-            "(compare-and-swap, раздел 17.4)",
+    async with work_admission(wait=True) if resumes_work else nullcontext():
+        if stopped_by_user and (
+            to_status is not TaskStatus.DONE
+            or from_status
+            not in {
+                TaskStatus.IN_PROGRESS,
+                TaskStatus.PAUSED,
+                TaskStatus.AWAITING_LIMIT,
+            }
+        ):
+            raise ValidationError("Ручная остановка недоступна для этого перехода")
+        if completed_manually and (
+            to_status is not TaskStatus.DONE or from_status not in PRE_LAUNCH_STATUSES
+        ):
+            raise ValidationError("Ручное завершение недоступно для этого перехода")
+        bypass_pipeline = stopped_by_user or completed_manually
+        allowed = ALLOWED_TRANSITIONS.get(from_status, frozenset())
+        if to_status not in allowed and not bypass_pipeline:
+            raise ValidationError(f"Переход {from_status} -> {to_status} запрещён (раздел 14.1)")
+        if to_status is TaskStatus.DONE and not bypass_pipeline:
+            await _ensure_done_invariant(db_session, task_id)
+
+        values: dict[str, object] = {
+            **_queue_values(from_status, to_status),
+            **_finish_values(from_status, to_status),
+            **(extra_values or {}),
+            "status": to_status,
+        }
+        if to_status is TaskStatus.FAILED:
+            if failed_order_index is None:
+                raise ValidationError("Переход в failed требует failed_order_index (раздел 17.5)")
+            values["last_failed_order_index"] = failed_order_index
+
+        stmt = (
+            sa.update(Task)
+            .where(Task.id == task_id, Task.status == from_status)
+            .values(**values)
+            .returning(Task)
         )
-    if stopped_by_user:
-        await _cancel_queued_on_stop(db_session, task_id)
-        await db_session.execute(
-            sa.update(TestRun)
-            .where(
-                TestRun.task_id == task_id,
-                TestRun.status.in_(("queued", "agent", "preparing", "running")),
+        # Начало чата меняет флаг, но оставляет статус refining. Проверка флага
+        # в том же UPDATE исключает гонку с start_chat после чтения задачи.
+        if from_status is TaskStatus.REFINING and to_status in PRE_LAUNCH_STATUSES | {
+            TaskStatus.QUEUED,
+            TaskStatus.DONE,
+        }:
+            stmt = stmt.where(Task.chat_active == sa.false())
+        result = await db_session.execute(stmt)
+        task = result.scalar_one_or_none()
+        if task is None:
+            raise ConflictError(
+                f"Задача {task_id} уже не в статусе {from_status} — переход отменён "
+                "(compare-and-swap, раздел 17.4)",
             )
-            .values(cancel_requested=True)
-        )
-    await db_session.commit()
+        if stopped_by_user:
+            await _cancel_queued_on_stop(db_session, task_id)
+            await db_session.execute(
+                sa.update(TestRun)
+                .where(
+                    TestRun.task_id == task_id,
+                    TestRun.status.in_(("queued", "agent", "preparing", "running")),
+                )
+                .values(cancel_requested=True)
+            )
+        await db_session.commit()
     logger.info(
         "task_status_transitioned",
         task_id=str(task_id),

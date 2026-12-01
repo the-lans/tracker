@@ -96,7 +96,7 @@ class TestQueueClaim:
             assert stale and fresh and task
             await queue.cancel_manual_request(cancelling, fresh)
             await queue._process_single_request(
-                processing,
+                db_session=processing,
                 task=task,
                 request=stale,
                 claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),
@@ -130,7 +130,7 @@ class TestQueueClaim:
             assert stale and current and task
             running = asyncio.create_task(
                 queue._process_single_request(
-                    processing,
+                    db_session=processing,
                     task=task,
                     request=current,
                     claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),

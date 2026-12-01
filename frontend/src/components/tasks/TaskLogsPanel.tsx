@@ -1,7 +1,7 @@
+import { StatusBadge } from "@/components/ui/status-badge";
 import { useState, type ReactNode } from "react";
 import { ScrollText } from "lucide-react";
 import { EmptyState } from "@/components/common/feedback/EmptyState";
-import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { NodeOutputSheet } from "@/components/tasks/NodeOutputSheet";
 import { NODE_LOG_STATUS_LABEL, NODE_LOG_STATUS_TONE, NODE_LOG_TRIGGER_LABEL } from "@/lib/labels";
@@ -111,7 +111,7 @@ export function TaskLogsPanel({ taskId, header }: { taskId: string; header: Reac
               onClick={() => setSelected(log)}
               className="flex touch-target items-center gap-3 border-t border-border py-2 text-left first:border-t-0 hover:bg-surface-2"
             >
-              <Badge tone={NODE_LOG_STATUS_TONE[log.status]}>{NODE_LOG_STATUS_LABEL[log.status]}</Badge>
+              <StatusBadge status={log.status} labels={NODE_LOG_STATUS_LABEL} tones={NODE_LOG_STATUS_TONE} />
               <div className="min-w-0 flex-1">
                 <div className="truncate text-note font-bold" title={titleOf(log)}>{titleOf(log)}</div>
                 <div className="text-caption text-text-3">

@@ -1,5 +1,5 @@
 import { LlmUsageStatus } from "@/components/llmAccounts/LlmUsageStatus";
-import { Badge } from "@/components/ui/badge";
+import { StatusBadge } from "@/components/ui/status-badge";
 import { LlmUsageMeter } from "@/components/llmAccounts/LlmUsageMeter";
 import { MonitoringCard } from "@/components/monitoring/MonitoringCard";
 import { useLlmUsage } from "@/hooks/useMonitoring";
@@ -13,9 +13,7 @@ function AccountUsageRow({ account }: { account: AccountUsage }) {
         <span className="min-w-0 truncate font-bold text-text" title={account.label}>
           {account.label}
         </span>
-        <Badge tone={LLM_ACCOUNT_STATUS_TONE[account.status]}>
-          {LLM_ACCOUNT_STATUS_LABEL[account.status]}
-        </Badge>
+        <StatusBadge status={account.status} labels={LLM_ACCOUNT_STATUS_LABEL} tones={LLM_ACCOUNT_STATUS_TONE} />
         <span className="min-w-0 truncate text-small text-text-3" title={account.owner_email}>
           {account.owner_email}
         </span>

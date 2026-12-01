@@ -23,6 +23,7 @@ from services.access import get_pipeline_for_user
 from services.errors import ConflictError, ValidationError
 from services.integrity import ensure_pipeline_attachable
 from services.limit_wait import pause_limit_wait, stop_limit_wait
+from services.maintenance import work_admission
 from services.manual_admission import lock_manual_task
 from services.redis_connection import redis_connection
 from services.refining_chat import CHAT_BUSY_MESSAGE
@@ -243,8 +244,9 @@ async def resume_task(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> None:
     task = await get_task_or_404(db_session, task_id, current_user)
-    require_status(task, frozenset({TaskStatus.PAUSED}), "Задача не на паузе")
-    await _send_task_control(task_id, TaskControlCommand.RESUME)
+    async with work_admission():
+        require_status(task, frozenset({TaskStatus.PAUSED}), "Задача не на паузе")
+        await _send_task_control(task_id, TaskControlCommand.RESUME)
 
 
 @router.post("/{task_id}/stop", status_code=202)
@@ -291,8 +293,9 @@ async def reconnect_remote_control(
     `remote_control_status`; восстановление моста не гарантируется.
     """
     task = await get_task_or_404(db_session, task_id, current_user)
-    async with redis_connection() as redis_client:
-        await start_bridge_reconnect(db_session, task=task, redis_client=redis_client)
+    async with work_admission():
+        async with redis_connection() as redis_client:
+            await start_bridge_reconnect(db_session, task=task, redis_client=redis_client)
 
 
 @router.post("/{task_id}/cancel", response_model=TaskResponse)

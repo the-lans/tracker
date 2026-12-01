@@ -87,6 +87,7 @@ GUIDE_URL_RESET="UPDATE nodes SET prompt_template = regexp_replace(prompt_templa
 MAINTENANCE_KEY="maintenance:deploy"
 MAINTENANCE_TTL_MARGIN_SECONDS=3600
 MAINTENANCE_SET=""
+SESSIONS_SUSPENDED=""
 # .deploy/previous_ref — коммит до обновления, цель отката (раздел 20.7).
 DEPLOY_STATE_DIR="${INSTALL_DIR}/.deploy"
 # Роль SFTP-шлюза: права на неё есть в дампе прежнего сервера, а создаёт её
@@ -854,29 +855,66 @@ _clear_maintenance_flag() {
     || log "Флаг обслуживания не снят — он истечёт сам по TTL"
 }
 
-_live_session_count() {
-  # to_jsonb сохраняет совместимость с версией БД до добавления chat_active.
-  local query="SELECT count(*) FROM tasks WHERE status IN (${LIVE_SESSION_STATUSES}) OR to_jsonb(tasks)->>'chat_active' = 'true'"
-  ( cd "${INSTALL_DIR}" \
-    && docker compose exec -T postgres \
-      sh -c 'psql -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "${query}" )
+_deploy_sessions() {
+  local action="$1"
+  shift
+  if [ "${action}" = "stop" ]; then
+    # Старая ORM соответствует схеме до миграций: используем работающий worker.
+    if ( cd "${INSTALL_DIR}" && docker compose exec -T worker python -c \
+      'from services.maintenance import admission_lock' ) >/dev/null 2>&1; then
+      ( cd "${INSTALL_DIR}" \
+        && docker compose exec -T worker python - "${action}" "$@" \
+          < "${INSTALL_DIR}/scripts/deploy_sessions.py" )
+    else
+      # Первое обновление без живых сессий; EntryPoint с миграциями не запускаем.
+      ( cd "${INSTALL_DIR}" \
+        && docker compose run --rm --no-deps -T --entrypoint python worker - "${action}" "$@" \
+          < "${INSTALL_DIR}/scripts/deploy_sessions.py" )
+    fi
+  else
+    ( cd "${INSTALL_DIR}" \
+      && docker compose exec -T backend python - "${action}" "$@" \
+        < "${INSTALL_DIR}/scripts/deploy_sessions.py" )
+  fi
 }
 
-# Сессии, шедшие во время перезапуска, упадут в failed (раздел 6.6) — до
-# перезапуска ждём, пока их не останется; новые не стартуют из-за флага.
+_live_session_count() {
+  _deploy_sessions count
+}
+
+step_suspend_waiting_sessions() {
+  # Повторная проверка после сборки: за это время состояние могло измениться.
+  _deploy_sessions count | grep -qx 0 || { log "Обновление: появилась выполняемая работа"; return 1; }
+  # Прекращаем владение сессиями. Тома истории и рабочих копий сохраняются.
+  SESSIONS_SUSPENDED="1"
+  local workers
+  workers="$(cd "${INSTALL_DIR}" && docker compose ps -q session-worker)"
+  [ -n "${workers}" ] || { log "Не найден воркер сессий"; return 1; }
+  # Идентификаторы Docker не содержат пробелов, каждый передаётся отдельным аргументом.
+  local -a worker_ids
+  read -r -a worker_ids <<< "${workers//$'\n'/ }"
+  _deploy_sessions stop "${worker_ids[@]}"
+}
+
+step_restore_waiting_sessions() {
+  _deploy_sessions recover
+}
+
+# Работающие задачи завершаются; восстановимые ожидания не блокируют деплой.
+# Без --wait-idle проверяем немедленно, работа не прерывается.
 step_wait_idle() {
-  [ -n "${WAIT_IDLE_MINUTES}" ] || return 0
-  log "Обновление: ожидание завершения живых сессий (до ${WAIT_IDLE_MINUTES} мин)"
+  WAIT_IDLE_MINUTES="${WAIT_IDLE_MINUTES:-0}"
+  log "Обновление: ожидание завершения выполняемой работы (до ${WAIT_IDLE_MINUTES} мин)"
   local deadline count
   deadline=$(( $(date +%s) + WAIT_IDLE_MINUTES * 60 ))
   while true; do
-    count="$(_live_session_count)"
-    [[ "${count}" =~ ^[0-9]+$ ]] || die_unchanged "не удалось узнать число живых сессий: ${count}"
+    count="$(_live_session_count)" || die_unchanged "не удалось проверить выполняемую работу"
+    [[ "${count}" =~ ^[0-9]+$ ]] || die_unchanged "не удалось узнать число выполняемых работ: ${count}"
     [ "${count}" -eq 0 ] && return 0
     if [ "$(date +%s)" -ge "${deadline}" ]; then
-      die_unchanged "живые сессии (${count}) не завершились за ${WAIT_IDLE_MINUTES} мин"
+      die_unchanged "выполняемые работы (${count}) не завершились за ${WAIT_IDLE_MINUTES} мин"
     fi
-    log "Живых сессий: ${count}, ожидание"
+    log "Выполняемых работ: ${count}, ожидание"
     sleep "${WAIT_IDLE_POLL_SECONDS}"
   done
 }
@@ -893,6 +931,11 @@ step_wait_idle() {
 # здесь возвращает код на прежний коммит — сервер не изменён.
 _reset_unknown_task_statuses() {
   local commit="$1" previous="$2" query=""
+  # Прежний TestProfile запрещает незнакомые поля JSON.
+  if ! git -C "${INSTALL_DIR}" grep -q 'failure_exit_codes' "${commit}" -- backend/services/test_profile_types.py; then
+    query+="UPDATE repositories SET test_profile = test_profile - 'failure_exit_codes' WHERE test_profile ? 'failure_exit_codes'; "
+    query+="UPDATE test_runs SET profile = profile - 'failure_exit_codes' WHERE profile ? 'failure_exit_codes'; "
+  fi
   if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:backend/services/container_snapshot.py" 2>/dev/null; then
     query+="DELETE FROM periodic_tasks WHERE name = 'refresh_task_containers'; "
   fi
@@ -986,8 +1029,16 @@ _resume_with_fetched_script() {
   exec bash "${fetched}" "${SCRIPT_ARGS[@]}"
 }
 
+_finish_update() {
+  if [ -n "${SESSIONS_SUSPENDED}" ]; then
+    ( cd "${INSTALL_DIR}" && docker compose start session-worker ) \
+      || log "Не удалось вернуть воркер сессий; требуется проверка сервера"
+  fi
+  _clear_maintenance_flag
+}
+
 run_update() {
-  trap _clear_maintenance_flag EXIT
+  trap _finish_update EXIT
   if [ -z "${!UPDATE_RESUME_FLAG:-}" ]; then
     step_start_infra
     _set_maintenance_flag
@@ -1000,6 +1051,7 @@ run_update() {
   step_start_infra
   # Redis мог быть пересоздан новой конфигурацией — флаг ставится заново.
   _set_maintenance_flag
+  step_suspend_waiting_sessions
   step_dump_database
   step_run_migrations
   _seed_periodic_tasks
@@ -1010,6 +1062,8 @@ run_update() {
   step_cleanup_host
   step_install_cleanup_timer
   _clear_maintenance_flag
+  step_restore_waiting_sessions
+  SESSIONS_SUSPENDED=""
   log "Обновление завершено: $(git -C "${INSTALL_DIR}" rev-parse HEAD)"
 }
 
