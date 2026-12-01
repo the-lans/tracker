@@ -1,0 +1,54 @@
+{
+  "sdk": "0.2.189",
+  "results": [
+    {
+      "case": "root-control",
+      "permission_mode": "bypassPermissions",
+      "user": "0:0",
+      "duration_s": 1.272,
+      "tool_calls": 0,
+      "tests": 0,
+      "test_exit_code": null,
+      "sdk_success": false,
+      "root_rejection": true,
+      "error_type": "ProcessError"
+    },
+    {
+      "case": "root-fixed",
+      "permission_mode": "default",
+      "user": "0:0",
+      "duration_s": 6.759,
+      "tool_calls": 1,
+      "tests": 2,
+      "test_exit_code": 0,
+      "sdk_success": true,
+      "root_rejection": false,
+      "error_type": null
+    },
+    {
+      "case": "nonroot-fixed",
+      "permission_mode": "default",
+      "user": "10001:10001",
+      "duration_s": 9.625,
+      "tool_calls": 1,
+      "tests": 2,
+      "test_exit_code": 0,
+      "sdk_success": true,
+      "root_rejection": false,
+      "error_type": null
+    },
+    {
+      "cleanup": {
+        "containers_remaining": [],
+        "workspace_exists": false,
+        "config_exists": false
+      }
+    },
+    {
+      "passed": true,
+      "model": "gpt-6.1-sol"
+    }
+  ],
+  "local_regression_tests_passed": 5,
+  "production_deployed": false
+}

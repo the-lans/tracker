@@ -1,0 +1,547 @@
+{
+  "model": "gpt-6.1-sol",
+  "effort": "low",
+  "claude_variant": "Claude Code with GPT through Anthropic-compatible endpoint",
+  "codex_variant": "Codex CLI with GPT through Responses endpoint",
+  "runtime": {
+    "platform": "Darwin arm64",
+    "python": "3.14.5",
+    "cli_versions": {
+      "claude": "2.1.332 (Claude Code)",
+      "codex": "codex-cli 0.172.0"
+    }
+  },
+  "fixture": {
+    "files": [
+      "app/domain/ab/context.py",
+      "app/domain/ab/play.py",
+      "app/domain/ab/characters.py"
+    ],
+    "strings": [
+      "DROPPED",
+      "ERROR",
+      "SKIPPED",
+      "SUCCESS",
+      "X-Client",
+      "X-Client-Device-Id",
+      "X-Client-Install-Id",
+      "X-Client-Pure-Device-Id",
+      "X-Client-Version",
+      "ab.auth_context_unavailable",
+      "ab.auth_context_write_failed",
+      "ab.character_lookup_incomplete",
+      "ab.character_lookup_unavailable",
+      "ab.parameters_unavailable_after_barrier",
+      "ab.play_assignment_unavailable",
+      "ab.play_config_unavailable",
+      "ab.recommendation_context_unavailable",
+      "ab.registration_geo_unavailable"
+    ],
+    "semantic_sha256": "530e20179c055b5998c4a495dae243ef062de01529d5c763ec0b148823e7f2e0",
+    "source_sha256": {
+      "app/domain/ab/context.py": "e52c55ccc7494dea3a480959841798c329520325804929ccc7c1607f9b6a60f4",
+      "app/domain/ab/play.py": "d8350093d654f8d602a8e47e2344211c629bfd1ef7d790953a1d1e05964a9956",
+      "app/domain/ab/characters.py": "b00d897c0d932e2c8362a8e0826ecc00034f4980ceed0c8a6db19d52a8345781"
+    },
+    "seed_sha256": {
+      "app/domain/ab/context.py": "7c2fc40c9241fcbf3201f58b40db838055d7476c8a180919a1b9e7955b517921",
+      "app/domain/ab/play.py": "8506e2d18acbde58ee3547e6cedace23d699130623cf800c5202b6e05f10c114",
+      "app/domain/ab/characters.py": "4360cb6463f0144b4fa830e9e7edacf3a7b9a569337ba339393860331819c0fc"
+    }
+  },
+  "pairs": [
+    {
+      "model": "gpt-6.1-sol",
+      "effort": "low",
+      "order": [
+        "claude",
+        "codex"
+      ],
+      "results": [
+        {
+          "variant": "claude",
+          "wall_s": 31.107741709041875,
+          "exit_code": 0,
+          "timed_out": false,
+          "verification": {
+            "passed": true,
+            "files": 3,
+            "target_strings": 18
+          },
+          "changed_files": [
+            "app/domain/ab/characters.py",
+            "app/domain/ab/context.py",
+            "app/domain/ab/play.py"
+          ],
+          "unexpected_files": [],
+          "transport_valid": true,
+          "tools": {
+            "Read": 4,
+            "Bash": 1
+          },
+          "reported_usage": {
+            "input_tokens": 15642,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 15488,
+            "output_tokens": 1045,
+            "output_tokens_details": {
+              "thinking_tokens": 27
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 0,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "",
+            "iterations": [],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "request_count": 4,
+          "request_wall_sum_s": 28.5861485839705,
+          "headers_median_ms": 964.1975210106466,
+          "input_snapshot_sha256": "1ff57e6ee39ce1e4de39313c34bd6ed463a67ec1656a569f43c03213a45c2279",
+          "diff_numstat": [
+            {
+              "added": 4,
+              "removed": 2,
+              "file": "app/domain/ab/characters.py"
+            },
+            {
+              "added": 21,
+              "removed": 11,
+              "file": "app/domain/ab/context.py"
+            },
+            {
+              "added": 12,
+              "removed": 4,
+              "file": "app/domain/ab/play.py"
+            }
+          ]
+        },
+        {
+          "variant": "codex",
+          "wall_s": 37.83610004198272,
+          "exit_code": 0,
+          "timed_out": false,
+          "verification": {
+            "passed": true,
+            "files": 3,
+            "target_strings": 18
+          },
+          "changed_files": [
+            "app/domain/ab/characters.py",
+            "app/domain/ab/context.py",
+            "app/domain/ab/play.py"
+          ],
+          "unexpected_files": [],
+          "transport_valid": true,
+          "tools": {
+            "agent_message": 2,
+            "command_execution": 3
+          },
+          "reported_usage": {
+            "input_tokens": 70226,
+            "cached_input_tokens": 49664,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 1087,
+            "reasoning_output_tokens": 50
+          },
+          "request_count": 4,
+          "request_wall_sum_s": 31.51177937409375,
+          "headers_median_ms": 968.8319374981802,
+          "input_snapshot_sha256": "1ff57e6ee39ce1e4de39313c34bd6ed463a67ec1656a569f43c03213a45c2279",
+          "diff_numstat": [
+            {
+              "added": 4,
+              "removed": 2,
+              "file": "app/domain/ab/characters.py"
+            },
+            {
+              "added": 21,
+              "removed": 11,
+              "file": "app/domain/ab/context.py"
+            },
+            {
+              "added": 12,
+              "removed": 4,
+              "file": "app/domain/ab/play.py"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "variant": "claude",
+          "path": "/v1/messages?beta=true",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 21939,
+          "status": 200,
+          "headers_ms": 863.7414170079865,
+          "first_chunk_ms": 864.4166250014678,
+          "response_bytes": 4229,
+          "completed": true,
+          "duration_ms": 2390.466667013243
+        },
+        {
+          "variant": "claude",
+          "path": "/v1/messages?beta=true",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 23906,
+          "status": 200,
+          "headers_ms": 1235.953041992616,
+          "first_chunk_ms": 1236.3762920140289,
+          "response_bytes": 2367,
+          "completed": true,
+          "duration_ms": 4896.77745901281
+        },
+        {
+          "variant": "claude",
+          "path": "/v1/messages?beta=true",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 48686,
+          "status": 200,
+          "headers_ms": 827.2047499776818,
+          "first_chunk_ms": 827.3742499877699,
+          "response_bytes": 103089,
+          "completed": true,
+          "duration_ms": 17454.100040951744
+        },
+        {
+          "variant": "claude",
+          "path": "/v1/messages?beta=true",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 55880,
+          "status": 200,
+          "headers_ms": 1064.6536250133067,
+          "first_chunk_ms": 1064.7903329809196,
+          "response_bytes": 12132,
+          "completed": true,
+          "duration_ms": 3844.8044169927016
+        },
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 77597,
+          "status": 200,
+          "headers_ms": 1001.9064589869231,
+          "first_chunk_ms": 1001.9961249781772,
+          "response_bytes": 109617,
+          "completed": true,
+          "duration_ms": 3604.5622500241734
+        },
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 79126,
+          "status": 200,
+          "headers_ms": 935.7574160094373,
+          "first_chunk_ms": 935.8366249944083,
+          "response_bytes": 98401,
+          "completed": true,
+          "duration_ms": 3222.9350000270642
+        },
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 104163,
+          "status": 200,
+          "headers_ms": 932.628125010524,
+          "first_chunk_ms": 932.7054580207914,
+          "response_bytes": 315568,
+          "completed": true,
+          "duration_ms": 19747.091458004434
+        },
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 112282,
+          "status": 200,
+          "headers_ms": 1009.3862080248073,
+          "first_chunk_ms": 1010.0630830274895,
+          "response_bytes": 107136,
+          "completed": true,
+          "duration_ms": 4937.190666038077
+        }
+      ],
+      "run": "run-02",
+      "label": "pilot"
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "effort": "low",
+      "order": [
+        "codex",
+        "claude"
+      ],
+      "results": [
+        {
+          "variant": "codex",
+          "wall_s": 44.44873283302877,
+          "exit_code": 0,
+          "timed_out": false,
+          "verification": {
+            "passed": true,
+            "files": 3,
+            "target_strings": 18
+          },
+          "changed_files": [
+            "app/domain/ab/characters.py",
+            "app/domain/ab/context.py",
+            "app/domain/ab/play.py"
+          ],
+          "unexpected_files": [],
+          "transport_valid": true,
+          "tools": {
+            "agent_message": 2,
+            "command_execution": 4
+          },
+          "reported_usage": {
+            "input_tokens": 75667,
+            "cached_input_tokens": 56704,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 1104,
+            "reasoning_output_tokens": 37
+          },
+          "request_count": 5,
+          "request_wall_sum_s": 43.45346199994674,
+          "headers_median_ms": 1301.2467080261558,
+          "input_snapshot_sha256": "1ff57e6ee39ce1e4de39313c34bd6ed463a67ec1656a569f43c03213a45c2279",
+          "diff_numstat": [
+            {
+              "added": 4,
+              "removed": 2,
+              "file": "app/domain/ab/characters.py"
+            },
+            {
+              "added": 24,
+              "removed": 11,
+              "file": "app/domain/ab/context.py"
+            },
+            {
+              "added": 12,
+              "removed": 4,
+              "file": "app/domain/ab/play.py"
+            }
+          ]
+        },
+        {
+          "variant": "claude",
+          "wall_s": 33.8734357089852,
+          "exit_code": 0,
+          "timed_out": false,
+          "verification": {
+            "passed": true,
+            "files": 3,
+            "target_strings": 18
+          },
+          "changed_files": [
+            "app/domain/ab/characters.py",
+            "app/domain/ab/context.py",
+            "app/domain/ab/play.py"
+          ],
+          "unexpected_files": [],
+          "transport_valid": true,
+          "tools": {
+            "Read": 4,
+            "Bash": 1
+          },
+          "reported_usage": {
+            "input_tokens": 10609,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 20480,
+            "output_tokens": 985,
+            "output_tokens_details": {
+              "thinking_tokens": 21
+            },
+            "server_tool_use": {
+              "web_search_requests": 0,
+              "web_fetch_requests": 0
+            },
+            "service_tier": "standard",
+            "cache_creation": {
+              "ephemeral_1h_input_tokens": 0,
+              "ephemeral_5m_input_tokens": 0
+            },
+            "inference_geo": "",
+            "iterations": [],
+            "speed": "standard",
+            "fallback_credit": null
+          },
+          "request_count": 4,
+          "request_wall_sum_s": 31.853662082983647,
+          "headers_median_ms": 1088.9765000029001,
+          "input_snapshot_sha256": "1ff57e6ee39ce1e4de39313c34bd6ed463a67ec1656a569f43c03213a45c2279",
+          "diff_numstat": [
+            {
+              "added": 4,
+              "removed": 2,
+              "file": "app/domain/ab/characters.py"
+            },
+            {
+              "added": 21,
+              "removed": 11,
+              "file": "app/domain/ab/context.py"
+            },
+            {
+              "added": 12,
+              "removed": 4,
+              "file": "app/domain/ab/play.py"
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 62095,
+          "status": 200,
+          "headers_ms": 1506.0848749708384,
+          "first_chunk_ms": 1506.4896669937298,
+          "response_bytes": 106716,
+          "completed": true,
+          "duration_ms": 6160.556999966502
+        },
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 63548,
+          "status": 200,
+          "headers_ms": 1811.438790988177,
+          "first_chunk_ms": 1811.5389999584295,
+          "response_bytes": 90251,
+          "completed": true,
+          "duration_ms": 4754.545499978121
+        },
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 65931,
+          "status": 200,
+          "headers_ms": 1173.7446669721976,
+          "first_chunk_ms": 1173.8074169843458,
+          "response_bytes": 94860,
+          "completed": true,
+          "duration_ms": 3356.4866249798797
+        },
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 89235,
+          "status": 200,
+          "headers_ms": 1003.7551670102403,
+          "first_chunk_ms": 1003.9894580258988,
+          "response_bytes": 312569,
+          "completed": true,
+          "duration_ms": 19999.171125004068
+        },
+        {
+          "variant": "codex",
+          "path": "/v1/responses",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 97317,
+          "status": 200,
+          "headers_ms": 1301.2467080261558,
+          "first_chunk_ms": 1301.3896250049584,
+          "response_bytes": 105191,
+          "completed": true,
+          "duration_ms": 9182.701750018168
+        },
+        {
+          "variant": "claude",
+          "path": "/v1/messages?beta=true",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 21939,
+          "status": 200,
+          "headers_ms": 765.1822500047274,
+          "first_chunk_ms": 765.4805830097757,
+          "response_bytes": 4229,
+          "completed": true,
+          "duration_ms": 3408.179874997586
+        },
+        {
+          "variant": "claude",
+          "path": "/v1/messages?beta=true",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 23906,
+          "status": 200,
+          "headers_ms": 1158.395542006474,
+          "first_chunk_ms": 1158.4652919555083,
+          "response_bytes": 2367,
+          "completed": true,
+          "duration_ms": 5021.439666976221
+        },
+        {
+          "variant": "claude",
+          "path": "/v1/messages?beta=true",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 48686,
+          "status": 200,
+          "headers_ms": 1553.8482919801027,
+          "first_chunk_ms": 1553.9761669933796,
+          "response_bytes": 97341,
+          "completed": true,
+          "duration_ms": 19114.645458001178
+        },
+        {
+          "variant": "claude",
+          "path": "/v1/messages?beta=true",
+          "model": "gpt-6.1-sol",
+          "effort": "low",
+          "request_bytes": 55650,
+          "status": 200,
+          "headers_ms": 1019.5574579993263,
+          "first_chunk_ms": 1019.8471670155413,
+          "response_bytes": 10771,
+          "completed": true,
+          "duration_ms": 4309.397083008662
+        }
+      ],
+      "run": "run-04",
+      "label": "isolated-home reverse order"
+    }
+  ],
+  "excluded_attempt": {
+    "run": "run-03",
+    "reason": "SSH tunnel reset / proxy connection refused; excluded from performance comparison",
+    "codex_changed_files": []
+  },
+  "limitations": [
+    "Bounded extraction scenario on three Python modules; not full historical style stage",
+    "AST-unparsed equal input; comments/layout differ from original snapshot",
+    "Fresh sessions, not historical 495k-662k token context",
+    "Single valid controlled pair plus pilot; no statistical significance",
+    "AST and syntax validation, not full runtime or integration testing",
+    "First pilot used existing Codex home with ignore-user-config; controlled pair used fresh Codex home",
+    "Provider-side prompt cache and service load not controlled"
+  ]
+}

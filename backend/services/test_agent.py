@@ -579,7 +579,9 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
             options = build_claude_agent_options(
                 resume_session_id=None,
                 cwd=task_repos_path(task),
-                permission_mode="bypassPermissions",
+                # Единственный MCP-инструмент разрешён явно ниже; bypass не нужен
+                # и запрещает запуск CLI под root в стандартном образе воркера.
+                permission_mode="default",
                 mcp_servers={
                     "tracker-tests": create_sdk_mcp_server(
                         name="tracker-tests",
