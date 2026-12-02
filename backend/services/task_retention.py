@@ -19,9 +19,12 @@ from abc import abstractmethod
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, ClassVar
 
+import sqlalchemy as sa
+
 from app_logging.config import get_logger
 from db.models.enums import TaskStatus
 from db.models.tasks import Task
+from db.models.test_runs import TestRun
 from db.models.users import User
 from db.queries.finished_tasks import (
     FinishedTask,
@@ -34,6 +37,7 @@ from services.session_context import forget_task_session
 from services.task_codes import validate_task_code
 from services.task_passes import TaskPass, remove_directory
 from services.task_status import lock_task
+from services.test_runs import ACTIVE_STATUSES
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -117,6 +121,17 @@ class ArtifactsPass(ArchivedTaskDataPass):
     busy_message = "Удаление артефактов уже выполняется"
     skipped_event = "task_artifacts_cleanup_skipped"
     removed_event = "task_artifacts_removed"
+
+    async def _lock_archived(self, task: FinishedTask) -> Task:
+        locked = await super()._lock_archived(task)
+        running = await self.db_session.scalar(
+            sa.select(TestRun.id)
+            .where(TestRun.task_id == locked.id, TestRun.status.in_(ACTIVE_STATUSES))
+            .limit(1)
+        )
+        if running is not None:
+            raise ConflictError("Проверка задачи ещё пишет артефакты")
+        return locked
 
     async def candidates(self) -> list[FinishedTask]:
         return await select_tasks_past_author_term(

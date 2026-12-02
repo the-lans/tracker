@@ -64,6 +64,10 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
         </p>}
         {run.error && <p className="break-words" role="alert">{run.error}</p>}
         {run.cleanup_error && <p role="alert">{run.cleanup_error}</p>}
+        {run.log_artifact && <a className="text-accent underline" download
+          href={`/api/tasks/${taskId}/artifacts/${run.log_artifact.split("/").map(encodeURIComponent).join("/")}`}>
+          Скачать полный журнал
+        </a>}
         <TestRunLogs taskId={taskId} runId={run.id} />
         {run.report_files.length > 0 && <div className="flex flex-wrap gap-3 text-small">
           {run.report_files.map((path) => <a key={path} className="text-accent underline" download

@@ -39,6 +39,7 @@ from services.account_router import (
     ROUTE_LOCK_TTL_SECONDS,
     ROUTE_LOCK_WAIT_SECONDS,
 )
+from services.ci_log_files import redact
 from services.ci_settings import ci_account_models
 from services.ci_turn_gate import (
     CI_GATE_POLL_SECONDS,
@@ -91,12 +92,12 @@ from services.test_runs import (
     cleanup_run,
     create_run,
     execute_run,
-    redact,
     update_run,
 )
 
 logger = get_logger("test_agent")
 
+CI_AGENT_ERROR_BYTES = 1024
 CI_AGENT_MAX_TURNS = 4
 CI_AGENT_HEARTBEAT_SECONDS = 5
 CI_AGENT_SHUTDOWN_TIMEOUT_SECONDS = 120
@@ -108,8 +109,9 @@ def response(payload: Any, *, error: bool = False) -> dict[str, Any]:
     text = json.dumps(payload, ensure_ascii=False, default=str)
     if len(text.encode("utf-8")) > MCP_RESPONSE_BYTES:
         error = True
-        text = json.dumps({"error": "Ответ превышает лимит; запросите меньшую порцию данных"},
-                          ensure_ascii=False)
+        text = json.dumps(
+            {"error": "Ответ превышает лимит; запросите меньшую порцию данных"}, ensure_ascii=False
+        )
     return {
         "is_error": error,
         "content": [{"type": "text", "text": text}],
@@ -198,8 +200,16 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                     if run.task_id != task_id:
                         raise NotFoundError("Прогон не найден")
                     if name == "read_check_log":
-                        return response(log_page(run, offset=args["offset"],
-                                                 limit=args["limit"], version=args["version"]))
+                        return response(
+                            await asyncio.to_thread(
+                                log_page,
+                                run,
+                                offset=args["offset"],
+                                limit=args["limit"],
+                                version=args["version"],
+                                task_code=current.code,
+                            )
+                        )
                     if name == "stop_check" and run.status in ACTIVE_STATUSES:
                         run.cancel_requested = True
                         await db.commit()
@@ -234,11 +244,17 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
             "Возвращает ID прогонов. Дождись их результатов и cleanup_status=done.",
             {"repository_id": str, "idempotency_key": str},
         ),
-        ("get_check_result", "Результат, сводка, фрагменты лога и состояние очистки.",
-         {"run_id": str}),
-        ("read_check_log", "Чтение сохранённого лога порциями UTF-8. offset=0, limit=8192, "
-         "version=пустая строка для первой порции; далее передавай next_offset и version.",
-         {"run_id": str, "offset": str, "limit": str, "version": str}),
+        (
+            "get_check_result",
+            "Результат, сводка, фрагменты лога и состояние очистки.",
+            {"run_id": str},
+        ),
+        (
+            "read_check_log",
+            "Чтение сохранённого лога порциями UTF-8. offset=0, limit=8192, "
+            "version=пустая строка для первой порции; далее передавай next_offset и version.",
+            {"run_id": str, "offset": str, "limit": str, "version": str},
+        ),
         ("stop_check", "Остановить проверку и очистить окружение.", {"run_id": str}),
     ]
     tools = []
@@ -485,6 +501,30 @@ async def create_ci_runs(
     return results
 
 
+async def record_agent_failure(run_id: uuid.UUID, message: str, reason: str) -> None:
+    """
+    Сводка независима от результата; завершённый прогон не перезаписывается.
+    """
+    async with async_session_factory() as db:
+        await db.execute(
+            sa.update(TestRun).where(TestRun.id == run_id).values(summary_error=message)
+        )
+        await db.execute(
+            sa.update(TestRun)
+            .where(TestRun.id == run_id, TestRun.status.in_(ACTIVE_STATUSES))
+            .values(
+                status=sa.case((TestRun.cancel_requested, "cancelled"), else_="ci_error"),
+                termination_reason=sa.case(
+                    (TestRun.cancel_requested, "user_cancelled"),
+                    else_=reason,
+                ),
+                error=message,
+                finished_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+
 async def execute_ci_agent(run_id: uuid.UUID) -> bool:
     async with async_session_factory() as db:
         run = (
@@ -680,46 +720,33 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
                 summary_error=None,
             )
     except asyncio.CancelledError:
-        async with async_session_factory() as db:
-            current = await db.get(TestRun, run_id)
-        if current is not None:
-            values: dict[str, Any] = {"summary_error": "Сессия CI-агента была прервана"}
-            if current.status in ACTIVE_STATUSES:
-                values.update(
-                    status="cancelled" if current.cancel_requested else "ci_error",
-                    error="Сессия CI-агента была прервана; результат не подтверждён",
-                    termination_reason="user_cancelled" if current.cancel_requested
-                    else "agent_cancelled", finished_at=datetime.now(UTC),
-                )
-            await update_run(run_id, **values)
+        await record_agent_failure(run_id, "Сессия CI-агента была прервана", "agent_cancelled")
         logger.warning("ci_agent_cancelled", run_id=str(run_id))
         raise
     except Exception as exc:
-        async with async_session_factory() as db:
-            current = await db.get(TestRun, run_id)
-        if current is not None and current.status in ACTIVE_STATUSES:
-            reason = "agent_error"
-            agent_exit = getattr(exc, "exit_code", None)
-            if isinstance(agent_exit, int) and (agent_exit < 0 or 128 <= agent_exit <= 255):
-                reason = "agent_signal"
-            elif isinstance(exc, TimeoutError):
-                reason = "agent_timeout"
-            if current.cancel_requested:
-                reason = "user_cancelled"
-            await update_run(
-                run_id,
-                status="cancelled" if current.cancel_requested else "ci_error",
-                error=clip(redact(str(exc), run.profile.get("environment", {})), 1024),
-                termination_reason=reason,
-                finished_at=datetime.now(UTC),
-            )
-        if current is not None:
-            await update_run(run_id, summary_error=clip(
+        reason = "agent_error"
+        agent_exit = getattr(exc, "exit_code", None)
+        # Только отрицательный returncode процесса прямо подтверждает сигнал.
+        if isinstance(agent_exit, int) and agent_exit < 0:
+            reason = "agent_signal"
+        elif isinstance(agent_exit, int) and agent_exit > 0:
+            reason = "unknown_exit"
+        elif isinstance(exc, TimeoutError):
+            reason = "agent_timeout"
+        await record_agent_failure(
+            run_id,
+            clip(
                 redact(str(exc) or type(exc).__name__, run.profile.get("environment", {})),
-                1024,
-            ))
-        logger.warning("ci_agent_failed", run_id=str(run_id),
-                       error_type=type(exc).__name__, exit_code=getattr(exc, "exit_code", None))
+                CI_AGENT_ERROR_BYTES,
+            ),
+            reason,
+        )
+        logger.warning(
+            "ci_agent_failed",
+            run_id=str(run_id),
+            error_type=type(exc).__name__,
+            exit_code=agent_exit,
+        )
     finally:
         if monitor is not None:
             monitor.cancel()

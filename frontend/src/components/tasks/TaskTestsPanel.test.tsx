@@ -25,6 +25,7 @@ test("сбой сводки не скрывает результат прове�
     status: "failed", cleanup_status: "done", cleanup_error: null,
     exit_code: 1, logs: "", error: "Проверки не прошли",
     summary: "3 теста не прошли", summary_error: "Model unavailable",
+    log_artifact: "test-logs/run.log",
     termination_reason: "signal", report_files: [],
     created_at: "2026-11-28T12:00:00Z", started_at: null, finished_at: null,
   }]);
@@ -34,4 +35,6 @@ test("сбой сводки не скрывает результат прове�
   expect(screen.getByText("Проверки не прошли")).toBeInTheDocument();
   expect(screen.getByText(/Процесс получил сигнал/)).toBeInTheDocument();
   expect(screen.getByText("Логи")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Скачать полный журнал" }))
+    .toHaveAttribute("href", "/api/tasks/task/artifacts/test-logs/run.log");
 });

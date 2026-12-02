@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from db.models.enums import ParentSummaryStatus, TaskStatus
+from db.models.repositories import Repository
 from db.models.tasks import Task, TaskParentSummary
+from db.models.test_runs import TestRun
 from db.models.users import RETENTION_FOREVER, User
 from db.queries.finished_tasks import FinishedTask
 from services.distributed_lock import acquire_lock
@@ -339,3 +341,36 @@ class TestArtifactsPass:
             result = await ArtifactsPass(db_session, now=NOW, root=tmp_path).run(redis_client)
 
         assert result.lock_busy
+
+
+class TestRunningChecks:
+    @pytest.mark.parametrize("status", ["queued", "running", "passed"])
+    async def test_retention_defers_active_checks(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        tmp_path: Path,
+        status: str,
+    ) -> None:
+        task = await _archived(db_session)
+        folder = _task_dir(tmp_path, task)
+        repo = Repository(name="retention-ci", git_url="https://example.com/repo.git")
+        db_session.add(repo)
+        await db_session.flush()
+        db_session.add(
+            TestRun(
+                task_id=task.id,
+                repository_id=repo.id,
+                idempotency_key=uuid.uuid4(),
+                check="unit",
+                source="manual",
+                profile={},
+                repository_name=repo.name,
+                status=status,
+            )
+        )
+        await db_session.commit()
+        task_id = task.id
+        result = await ArtifactsPass(db_session, now=NOW, root=tmp_path).run(redis_client)
+        assert (task_id in result.skipped) == (status != "passed")
+        assert folder.exists() == (status != "passed")

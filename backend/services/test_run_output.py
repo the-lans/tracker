@@ -1,19 +1,33 @@
-"""Ограниченные представления журналов для моделей; исходный журнал не меняется."""
+"""
+Ограниченные представления журналов для моделей; исходный журнал не меняется.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from typing import Any
 
 from db.models.test_runs import TestRun
+from services.ci_log_files import open_log, redact
 from services.errors import ValidationError
-from services.test_runs import redact
 
 MCP_RESPONSE_BYTES = 64 * 1024
 LOG_PAGE_BYTES = 8192
 SUMMARY_BYTES = 4096
+RESULT_JSON_BYTES = 24 * 1024
+LOG_HEAD_BYTES = 512
+LOG_TAIL_BYTES = 4096
+ERROR_EXCERPT_BYTES = 3072
+ERROR_LINE_BYTES = 400
+MAX_ERROR_LINES = 20
+NAME_BYTES = 256
+CHECK_BYTES = 128
+ERROR_BYTES = 1024
+SHORT_TEXT_BYTES = 512
+MAX_REPORTS = 10
 _ERROR_LINE = re.compile(r"error|failed|exception|assert|passed|skipped|timed out", re.I)
 
 
@@ -22,13 +36,15 @@ def clip(text: str, size: int) -> str:
 
 
 def log_excerpt(logs: str) -> str:
-    """Начало, диагностические строки и конец, а не только хвост traceback."""
-    if len(logs.encode("utf-8")) <= 8192:
+    """
+    Начало, диагностические строки и конец, а не только хвост traceback.
+    """
+    if len(logs.encode("utf-8")) <= LOG_PAGE_BYTES:
         return logs
-    lines = [clip(line, 400) for line in logs.splitlines() if _ERROR_LINE.search(line)]
-    errors = clip("\n".join(lines[-20:]), 3072)
-    tail = logs.encode("utf-8")[-4096:].decode("utf-8", errors="ignore")
-    return clip(logs, 512) + "\n[…]\n" + errors + "\n[…]\n" + tail
+    lines = [clip(line, ERROR_LINE_BYTES) for line in logs.splitlines() if _ERROR_LINE.search(line)]
+    errors = clip("\n".join(lines[-MAX_ERROR_LINES:]), ERROR_EXCERPT_BYTES)
+    tail = logs.encode("utf-8")[-LOG_TAIL_BYTES:].decode("utf-8", errors="ignore")
+    return clip(logs, LOG_HEAD_BYTES) + "\n[…]\n" + errors + "\n[…]\n" + tail
 
 
 def compact_result(run: TestRun) -> dict[str, Any]:
@@ -37,19 +53,19 @@ def compact_result(run: TestRun) -> dict[str, Any]:
     payload = {
         "id": str(run.id),
         "repository_id": str(run.repository_id),
-        "repository_name": clip(run.repository_name, 256),
-        "check": clip(run.check, 128),
+        "repository_name": clip(run.repository_name, NAME_BYTES),
+        "check": clip(run.check, CHECK_BYTES),
         "source": run.source,
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
         "status": run.status,
         "cleanup_status": run.cleanup_status,
         "exit_code": run.exit_code,
-        "error": clip(redact(run.error or "", environment), 1024),
-        "cleanup_error": clip(redact(run.cleanup_error or "", environment), 512),
+        "error": clip(redact(run.error or "", environment), ERROR_BYTES),
+        "cleanup_error": clip(redact(run.cleanup_error or "", environment), SHORT_TEXT_BYTES),
         "termination_reason": run.termination_reason,
         "command": clip(
-            redact(run.profile.get("commands", {}).get(run.check, ""), environment), 1024
+            redact(run.profile.get("commands", {}).get(run.check, ""), environment), ERROR_BYTES
         ),
         "summary": clip(
             redact(
@@ -63,18 +79,21 @@ def compact_result(run: TestRun) -> dict[str, Any]:
             SUMMARY_BYTES,
         ),
         "summary_source": "model" if run.summary else "technical",
-        "summary_error": clip(redact(run.summary_error or "", environment), 512),
+        "summary_error": clip(redact(run.summary_error or "", environment), SHORT_TEXT_BYTES),
         "logs": log_excerpt(logs),
         "log_bytes": len(logs.encode("utf-8")),
-        "logs_truncated": len(logs.encode("utf-8")) > 8192,
+        "log_bytes_scope": "database_tail",
+        "logs_truncated": len(logs.encode("utf-8")) > LOG_PAGE_BYTES,
         "log_access": "read_check_log: run_id, offset=0, limit=8192, version=''",
-        "report_files": [clip(path, 256) for path in (run.report_files or [])[:10]],
-        "reports_truncated": len(run.report_files or []) > 10,
+        "log_artifact": run.log_artifact,
+        "log_complete": bool(run.log_artifact),
+        "report_files": [clip(path, NAME_BYTES) for path in (run.report_files or [])[:MAX_REPORTS]],
+        "reports_truncated": len(run.report_files or []) > MAX_REPORTS,
         "reports_url": f"/api/tasks/{run.task_id}/test-runs/{run.id}",
     }
     # Учитываем экранирование JSON, а не только размер исходного текста.
     for key in ("logs", "summary", "command", "error", "cleanup_error"):
-        while len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 24 * 1024:
+        while len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > RESULT_JSON_BYTES:
             value = payload[key]
             if not isinstance(value, str) or not value:
                 break
@@ -84,13 +103,48 @@ def compact_result(run: TestRun) -> dict[str, Any]:
     return payload
 
 
-def log_page(run: TestRun, *, offset: str, limit: str, version: str) -> dict[str, Any]:
+def log_page(
+    run: TestRun, *, offset: str, limit: str, version: str, task_code: str | None = None
+) -> dict[str, Any]:
     try:
         start, size = int(offset), int(limit)
     except (TypeError, ValueError) as exc:
         raise ValidationError("offset и limit должны быть целыми числами") from exc
     if start < 0 or not 1 <= size <= LOG_PAGE_BYTES:
         raise ValidationError("offset >= 0; limit от 1 до 8192 байт")
+    if run.log_artifact and task_code:
+        try:
+            with open_log(task_code, run.id) as file:
+                state = os.fstat(file.fileno())
+                current = f"{state.st_ino}:{state.st_size}:{state.st_mtime_ns}"
+                if version and version != current:
+                    raise ValidationError("Журнал изменился; начните чтение с offset=0")
+                if start > state.st_size:
+                    raise ValidationError("offset выходит за пределы журнала")
+                file.seek(start)
+                data = file.read(size)
+                if data and data[0] & 0xC0 == 0x80:
+                    raise ValidationError("offset должен указывать на границу UTF-8")
+                text = data.decode("utf-8", errors="ignore")
+                if not text and start < state.st_size:
+                    raise ValidationError("limit слишком мал для следующего символа UTF-8")
+                after = os.fstat(file.fileno())
+                if (state.st_size, state.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise ValidationError("Журнал изменился; начните чтение с offset=0")
+                end = start + len(text.encode("utf-8"))
+                return {
+                    "id": str(run.id),
+                    "logs": text,
+                    "offset": start,
+                    "next_offset": end,
+                    "total_bytes": state.st_size,
+                    "eof": end == state.st_size,
+                    "version": current,
+                    "log_complete": True,
+                    "source": "artifact",
+                }
+        except OSError as exc:
+            raise ValidationError("Полный журнал недоступен: удалён или ошибка хранения") from exc
     data = redact(run.logs or "", run.profile.get("environment", {})).encode("utf-8")
     current = hashlib.sha256(data).hexdigest()
     if version and version != current:
@@ -109,4 +163,6 @@ def log_page(run: TestRun, *, offset: str, limit: str, version: str) -> dict[str
         "total_bytes": len(data),
         "eof": end == len(data),
         "version": current,
+        "log_complete": False,
+        "source": "database_tail",
     }

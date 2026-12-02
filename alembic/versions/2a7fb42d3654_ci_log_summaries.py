@@ -1,4 +1,6 @@
-"""Сводки CI и причины прерываний отдельно от результата проверки."""
+"""
+Сводки CI и причины прерываний отдельно от результата проверки.
+"""
 
 import sqlalchemy as sa
 from alembic import op
@@ -10,11 +12,12 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.add_column("test_runs", sa.Column("log_artifact", sa.Text(), nullable=True))
     op.add_column("test_runs", sa.Column("summary", sa.Text(), nullable=True))
     op.add_column("test_runs", sa.Column("summary_error", sa.Text(), nullable=True))
     op.add_column("test_runs", sa.Column("termination_reason", sa.String(), nullable=True))
 
 
 def downgrade() -> None:
-    for name in ("termination_reason", "summary_error", "summary"):
+    for name in ("termination_reason", "summary_error", "summary", "log_artifact"):
         op.drop_column("test_runs", name)

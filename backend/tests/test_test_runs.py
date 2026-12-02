@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import sqlalchemy as sa
 from claude_agent_sdk import create_sdk_mcp_server
 
 from api.schemas.test_runs import TestProfile as Profile
@@ -706,6 +707,7 @@ class TestCiSessionAccount:
     @pytest.mark.parametrize("wait_for_limit", [False, True])
     async def test_route_is_pinned_until_session_disconnect(
         self,
+        *,
         configured_task: tuple[Task, Repository],
         db_session: AsyncSession,
         redis_client: Redis,
@@ -1042,24 +1044,39 @@ class TestCiSessionAccount:
 class TestExecutionDiagnostics:
     @pytest.mark.parametrize(
         ("failure", "expected_status", "reason"),
-        [(test_runs.RunCancelled(), "cancelled", "user_cancelled"),
-         (TimeoutError(), "timed_out", "timeout"),
-         (test_runs.ComposeFailed(143, "terminated"), "ci_error", "signal"),
-         (test_runs.ComposeFailed(1, "assertion"), "failed", None),
-         (asyncio.CancelledError(), "ci_error", "executor_cancelled")],
+        [
+            (test_runs.RunCancelled(), "cancelled", "user_cancelled"),
+            (TimeoutError(), "timed_out", "timeout"),
+            (test_runs.ComposeFailed(143, "terminated"), "ci_error", "unknown_exit"),
+            (test_runs.ComposeFailed(255, "ssh failed"), "ci_error", "unknown_exit"),
+            (test_runs.ComposeFailed(-15, "terminated"), "ci_error", "signal"),
+            (test_runs.ComposeFailed(1, "assertion"), "failed", None),
+            (asyncio.CancelledError(), "ci_error", "executor_cancelled"),
+        ],
     )
     async def test_result_records_actual_interruption(
-        self, configured_task: tuple[Task, Repository], db_session: AsyncSession,
-        monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-        failure: BaseException, expected_status: str, reason: str | None,
+        self,
+        *,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        failure: BaseException,
+        expected_status: str,
+        reason: str | None,
     ) -> None:
         task, repository = configured_task
         run = await test_runs.create_run(
-            db_session, task=task, repository_id=repository.id, check="unit",
-            source="manual", idempotency_key=uuid.uuid4(),
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
         )
-        monkeypatch.setattr(test_runs, "async_session_factory",
-                            _non_closing_session_factory(db_session))
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
         monkeypatch.setattr(test_runs, "run_directory", lambda *_: tmp_path)
         original_update = test_runs.update_run
 
@@ -1097,15 +1114,87 @@ class TestExecutionDiagnostics:
         assert run.status == expected_status
         assert run.termination_reason == reason
 
-    @pytest.mark.parametrize(("state", "reason"), [
-        ('{"OOMKilled": true}', "oom_killed"),
-        ('{"OOMKilled": false}', "signal"),
-        ('', "signal"),
-    ])
+    @pytest.mark.parametrize(
+        ("state", "reason"),
+        [
+            ('{"OOMKilled": true}', "oom_killed"),
+            ('{"OOMKilled": false}', "unknown_exit"),
+            ("", "unknown_exit"),
+        ],
+    )
     async def test_oom_requires_docker_evidence(
-        self, monkeypatch: pytest.MonkeyPatch, state: str, reason: str,
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        state: str,
+        reason: str,
     ) -> None:
         async def docker(*args: Any) -> str:
             return state
+
         monkeypatch.setattr(test_runs, "docker_command", docker)
-        assert await test_runs.signal_reason(uuid.uuid4()) == reason
+        assert await test_runs.container_exit_reason(uuid.uuid4()) == reason
+
+
+class TestAgentFailureRace:
+    @pytest.mark.parametrize("status", ["passed", "failed", "timed_out"])
+    async def test_result_wins_race(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        status: str,
+    ) -> None:
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        monkeypatch.setattr(
+            test_agent, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        original = db_session.execute
+        raced = False
+
+        async def execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal raced
+            if not raced and "termination_reason=CASE" in str(statement):
+                raced = True
+                await original(
+                    sa.update(TestRun)
+                    .where(TestRun.id == run.id)
+                    .values(status=status, error="actual result")
+                )
+            return await original(statement, *args, **kwargs)
+
+        monkeypatch.setattr(db_session, "execute", execute)
+        await test_agent.record_agent_failure(run.id, "model failed", "agent_error")
+        await db_session.refresh(run)
+        assert raced
+        assert run.status == status
+        assert run.error == "actual result"
+        assert run.summary_error == "model failed"
+
+
+class TestNewRunArtifacts:
+    async def test_resets_cleanup_mark(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+    ) -> None:
+        task, repository = configured_task
+        task.artifacts_cleaned_at = task.created_at
+        await db_session.commit()
+        await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        await db_session.refresh(task)
+        assert task.artifacts_cleaned_at is None

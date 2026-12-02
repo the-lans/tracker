@@ -327,6 +327,7 @@ export const TEST_TERMINATION_REASON_LABEL: Record<string, string> = {
   user_cancelled: "Остановлено пользователем",
   timeout: "Превышен таймаут проверки",
   oom_killed: "Docker: нехватка памяти (OOM)",
+  unknown_exit: "Ненулевой код завершения; причина неизвестна",
   signal: "Процесс получил сигнал; источник неизвестен",
   executor_cancelled: "Исполнитель проверки прерван",
   executor_error: "Сбой исполнителя проверки",
