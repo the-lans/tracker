@@ -20,6 +20,7 @@ from clients.claude_agent import ClaudeCodeSession
 from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, PermissionMode
 from db.models.logs import NodeLog
 from db.models.pipelines import Node
+from services.agent_prompts import load_prompt_texts
 from services.limit_wait import _waiting_node_type
 from services.llm_account_choice import LlmLimitWaitError
 from services.node_history import accepted_plan_text
@@ -41,6 +42,7 @@ from tests.test_plan_mode import _TEST_TOOL_CONTEXT, _non_closing_session_factor
 
 if TYPE_CHECKING:
     from claude_agent_sdk.types import CanUseTool
+    from httpx import AsyncClient
     from redis.asyncio import Redis
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -475,3 +477,88 @@ class TestPlanResultContract:
             node_id=None,
             source="test",
         )
+
+
+class TestRecoveryPrompt:
+    @pytest.mark.parametrize("source", ["decision_checkpoint", "plan_execution"])
+    @pytest.mark.parametrize(
+        ("key", "values"),
+        [
+            ("message.recovered_answers", {"answers": "saved answer"}),
+            (
+                "message.revise_recovered_plan",
+                {"plan": "original draft", "feedback": "saved feedback"},
+            ),
+        ],
+    )
+    async def test_repeated_recovery(
+        self,
+        *,
+        admin_client: AsyncClient,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        tmp_path: Path,
+        source: str,
+        key: str,
+        values: dict[str, str],
+    ) -> None:
+        task, context, _callback = await setup_plan(db_session, redis_client)
+        node_id = await db_session.scalar(
+            sa.select(Node.id).where(Node.pipeline_id == task.pipeline_id, Node.order_index == 0)
+        )
+        recovery = {
+            "recovery_notice": "old materialized instruction",
+            "recovery_prompt": {"key": key, "values": values},
+        }
+        state: dict[str, Any] = {
+            "phase": PLAN_IMPLEMENTING,
+            "plan": "Saved plan",
+            "permission_mode": "default",
+        }
+        if source == "plan_execution":
+            state.update(recovery)
+        db_session.add(
+            NodeLog(
+                task_id=task.id,
+                node_id=node_id,
+                trigger_type=NodeLogTriggerType.PIPELINE,
+                status=NodeLogStatus.RUNNING,
+                decision_checkpoint=recovery if source == "decision_checkpoint" else None,
+                plan_execution=state,
+            )
+        )
+        task.current_permission_mode = PermissionMode.DEFAULT
+        await db_session.commit()
+        revision = 0
+        for index in range(3):
+            template = f"instruction-{index}: " + " / ".join(f"{{{name}}}" for name in values)
+            saved = await admin_client.put(
+                f"/agent-prompts/{key}", json={"text": template, "revision": revision}
+            )
+            assert saved.status_code == 200
+            revision = saved.json()["revision"]
+            finished = index == 2
+            result = replace(
+                make_result_message(),
+                result=json.dumps(
+                    {
+                        "protocol": "tracker-plan-result-v1",
+                        "status": "completed" if finished else "blocked",
+                        "summary": "done" if finished else "temporary blocker",
+                    }
+                ),
+            )
+            fake = FakeClaudeAgentClient(messages_per_query=[[result], [make_result_message()]])
+            fake.prompt_texts = await load_prompt_texts(db_session)
+            outcome = await run_pipeline(
+                db_session,
+                task=task,
+                claude_session=ClaudeCodeSession(fake),
+                repos_path=tmp_path,
+                active_node_context=context,
+            )
+            assert outcome.completed is finished
+            assert template.format(**values) in fake.queries[0]
+            assert "old materialized instruction" not in fake.queries[0]
+            if index:
+                assert f"instruction-{index - 1}:" not in fake.queries[0]

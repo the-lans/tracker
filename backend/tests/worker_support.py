@@ -94,9 +94,15 @@ class WorkerEnv:
     options: list[ClaudeAgentOptions] = field(default_factory=list)
     enqueued: list[tuple[Any, Any]] = field(default_factory=list)
 
-    def create_client(self, options: ClaudeAgentOptions) -> FakeClaudeAgentClient:
+    def create_client(
+        self,
+        options: ClaudeAgentOptions,
+        prompt_texts: dict[str, str] | None = None,
+    ) -> FakeClaudeAgentClient:
         self.options.append(options)
-        return self.queued_clients.pop(0) if self.queued_clients else self.client
+        client = self.queued_clients.pop(0) if self.queued_clients else self.client
+        client.prompt_texts = dict(prompt_texts or {})
+        return client
 
 
 def install_worker_env(
@@ -129,7 +135,7 @@ def install_worker_env(
     monkeypatch.setattr(
         session_worker,
         "TrackerSdkClient",
-        lambda options: env.create_client(options),
+        lambda options, prompt_texts=None: env.create_client(options, prompt_texts),
     )
     monkeypatch.setattr(
         session_worker.run_task_session,

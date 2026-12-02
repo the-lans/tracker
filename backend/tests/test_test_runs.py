@@ -773,7 +773,7 @@ class TestCiSessionAccount:
             await test_runs.update_run(run_id, cleanup_status="done")
 
         class Client:
-            def __init__(self, *, options: Any) -> None:
+            def __init__(self, *, options: Any, prompt_texts: dict[str, str] | None = None) -> None:
                 assert options.permission_mode == "default"
                 assert options.tools == []
                 assert options.allowed_tools == ["mcp__tracker-tests__execute"]

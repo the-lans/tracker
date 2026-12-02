@@ -25,7 +25,8 @@ from app_logging.config import get_logger
 from db.models.enums import MergeStatus, NodeLogTriggerType, RepositoryRole
 from db.models.logs import NodeLog
 from db.models.tasks import TaskRepository
-from prompts.agent import REBASE_RESOLUTION_INTRO, REBASE_RESOLUTION_REPOSITORY
+from prompts.agent import REBASE_RESOLUTION_REPOSITORY
+from prompts.catalog import prompt_text
 from services.git_ops import is_rebased_onto_base
 from services.node_runs import apply_node_outcome, start_node_log
 from services.nodes.dispatch import execute_llm_node_with_timeout
@@ -110,17 +111,22 @@ async def find_outdated_repositories(
     return outdated
 
 
-def build_rebase_resolution_prompt(outdated: list[OutdatedRepository]) -> str:
-    lines = [*REBASE_RESOLUTION_INTRO, ""]
-    lines.extend(
+def build_rebase_resolution_prompt(
+    outdated: list[OutdatedRepository],
+    *,
+    template: str | None = None,
+) -> str:
+    lines = [
         REBASE_RESOLUTION_REPOSITORY.format(
             name=item.repository.name,
             branch=item.task_repository.branch_name,
             base_branch=item.task_repository.base_branch,
         )
         for item in outdated
+    ]
+    return (template if template is not None else prompt_text("message.rebase_resolution")).format(
+        repositories="\n".join(lines),
     )
-    return "\n".join(lines)
 
 
 async def resolve_rebase_conflict(
@@ -144,7 +150,10 @@ async def resolve_rebase_conflict(
         logger.info("rebase_conflict_already_resolved", task_id=str(task.id))
         return True
 
-    prompt = build_rebase_resolution_prompt(outdated)
+    prompt = build_rebase_resolution_prompt(
+        outdated,
+        template=claude_session.prompt_text("message.rebase_resolution"),
+    )
     node_log = await start_node_log(
         db_session,
         NodeLog(task_id=task.id, trigger_type=NodeLogTriggerType.PIPELINE, rendered_prompt=prompt),

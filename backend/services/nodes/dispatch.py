@@ -22,6 +22,7 @@ from db.models.enums import AppLogLevel, NodeLogStatus, NodeType, PermissionMode
 from db.models.logs import NodeLog
 from db.models.tasks import Task
 from services.agent_metrics import TurnProgress
+from services.agent_prompts import recovery_notice
 from services.failure_classification import is_transient_assistant_error
 from services.llm_account_choice import LlmLimitWaitError, NoLlmAccountAvailableError
 from services.llm_routing import TurnRoute
@@ -506,7 +507,11 @@ async def execute_plan_prompt_node(
         active_node_context.activate(node_log_id=node_log.id, task_id=node_log.task_id)
     outcome = await execute_llm_node_with_timeout(
         claude_session,
-        implementation_prompt(plan, recovery_notice=state.get("recovery_notice")),
+        implementation_prompt(
+            plan,
+            recovery_notice=recovery_notice(state, resolve=claude_session.prompt_text),
+            template=claude_session.prompt_text("message.plan_implementation"),
+        ),
         timeout_seconds=timeout_seconds,
         effort=effort,
         node_type=NodeType.PLAIN_PROMPT,
@@ -606,13 +611,8 @@ async def execute_node(
             arguments=script_args,
         )
     if node.test_repository_id is not None and prompt is not None:
-        prompt += (
-            "\nTest environment for this node: repository_id="
-            f"{node.test_repository_id}. Use MCP tracker-tests for configured checks. "
-            "If MCP or the required profile/check is unavailable, use the repository's "
-            "existing commands directly in the available isolated task environment. "
-            "A missing profile alone is not a blocker. Report actual execution results "
-            "and any unavailable dependencies; do not claim unexecuted checks passed."
+        prompt += claude_session.prompt_text("message.test_environment").format(
+            repository_id=node.test_repository_id,
         )
     if prompt is None:
         message = f"Для ноды типа {node.node_type} не передан prompt"
