@@ -20,6 +20,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app_logging.config import get_logger
 from db.models.enums import TaskStatus
 from db.models.logs import NodeLog
 from db.models.pipelines import Node
@@ -143,6 +144,8 @@ BUILD_FIELDS = frozenset(
         "entitlements",
     }
 )
+
+logger = get_logger("test_runs")
 
 ACTIVE_STATUSES = ("queued", "awaiting_limit", "agent", "preparing", "running")
 MAX_LOG_BYTES = 1_000_000
@@ -319,6 +322,10 @@ class ComposeExecutor:
             stderr=asyncio.subprocess.PIPE if capture else asyncio.subprocess.STDOUT,
             start_new_session=True,
         )
+        logger.info(
+            "test_command_started", run_id=str(self.run.id),
+            task_id=str(self.run.task_id), pid=process.pid,
+        )
         output = bytearray()
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
@@ -358,6 +365,9 @@ class ComposeExecutor:
                     await update_run(self.run.id, logs=self.logs)
         finally:
             if process.returncode is None:
+                logger.warning("test_command_terminated", run_id=str(self.run.id),
+                               task_id=str(self.run.task_id),
+                               pid=process.pid, signal="SIGKILL", initiator="tracker")
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGKILL)
                 await process.wait()
@@ -369,6 +379,10 @@ class ComposeExecutor:
                 stderr_reader.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await stderr_reader
+        logger.info(
+            "test_command_finished", run_id=str(self.run.id), task_id=str(self.run.task_id),
+            pid=process.pid, exit_code=process.returncode,
+        )
         text = output.decode(errors="replace")
         if process.returncode:
             text += stderr.decode(errors="replace")
@@ -462,6 +476,20 @@ def failed_run_status(
     if exit_code in (failure_exit_codes or []):
         return "failed"
     return "check_error"
+
+
+async def signal_reason(run_id: uuid.UUID) -> str:
+    """OOM подтверждается состоянием Docker; отправитель других сигналов неизвестен."""
+    try:
+        raw = await docker_command(
+            "inspect", "--format", "{{json .State}}", f"{project_name(run_id)}-run"
+        )
+        state = json.loads(raw)
+        if isinstance(state, dict) and state.get("OOMKilled") is True:
+            return "oom_killed"
+    except (RuntimeError, OSError, TimeoutError, ValueError):
+        pass
+    return "signal"
 
 
 async def isolated_config(
@@ -768,6 +796,8 @@ async def _cleanup_run(run_id: uuid.UUID, *, include_agent: bool) -> None:
                 )
             ).split()
         if containers:
+            logger.info("test_containers_cleanup", run_id=str(run_id), task_id=str(run.task_id),
+                        include_agent=include_agent, status=run.status, containers=containers)
             await docker_command("rm", "-f", "-v", *containers)
         networks = (await docker_command("network", "ls", "-q", "--filter", selector)).split()
         if networks:
@@ -886,6 +916,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
     pulse = asyncio.create_task(heartbeat())
     executing = False
     status, exit_code, error = "ci_error", None, None
+    termination_reason = None
     try:
         async with asyncio.timeout(run.profile["timeout_seconds"]):
             if await cancelled(run_id):
@@ -910,8 +941,10 @@ async def execute_run(run_id: uuid.UUID) -> None:
             status, exit_code = "passed", 0
     except RunCancelled:
         status = "cancelled"
+        termination_reason = "user_cancelled"
     except TimeoutError:
         status, error = "timed_out", "Проверка превысила таймаут"
+        termination_reason = "timeout"
     except ComposeFailed as exc:
         status = failed_run_status(
             executing=executing,
@@ -919,10 +952,19 @@ async def execute_run(run_id: uuid.UUID) -> None:
             failure_exit_codes=run.profile.get("failure_exit_codes", {}).get(run.check),
         )
         exit_code = exc.exit_code
-        if not executing:
+        if exc.exit_code < 0 or exc.exit_code >= 128:
+            termination_reason = await signal_reason(run_id) if executing else "signal"
+        elif status == "ci_error":
+            termination_reason = "executor_error"
+        if termination_reason == "oom_killed":
+            error = "Docker подтвердил остановку проверки из-за нехватки памяти (OOM)"
+        elif not executing:
             error = str(exc)
         elif status == "failed":
             error = f"Проверки не прошли (код {exc.exit_code})"
+        elif termination_reason == "signal":
+            number = abs(exc.exit_code) if exc.exit_code < 0 else exc.exit_code - 128
+            error = f"Процесс проверки прерван сигналом {number}; источник сигнала неизвестен"
         elif status == "ci_error":
             error = f"Сбой запуска или выполнения проверки (код {exc.exit_code})"
         else:
@@ -930,9 +972,17 @@ async def execute_run(run_id: uuid.UUID) -> None:
                 f"Команда завершилась с кодом {exc.exit_code}; результат не определён. "
                 "Укажите коды провала проверки в профиле репозитория."
             )
+    except asyncio.CancelledError:
+        termination_reason = "executor_cancelled"
+        error = "Исполнитель проверки был прерван; результат не подтверждён"
+        raise
     except Exception as exc:
         error = str(exc)
+        termination_reason = "executor_error"
     finally:
+        logger.info("test_execution_finished", run_id=str(run_id), task_id=str(task.id),
+                    status=status,
+                    exit_code=exit_code, termination_reason=termination_reason)
         pulse.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await pulse
@@ -943,7 +993,8 @@ async def execute_run(run_id: uuid.UUID) -> None:
                 run_id,
                 status="ci_error",
                 exit_code=exit_code,
-                error=str(exc),
+                error=redact(str(exc), run.profile.get("environment", {})),
+                termination_reason="report_error",
                 finished_at=datetime.now(UTC),
                 cleanup_status="failed",
                 cleanup_error="Не удалось сохранить отчёты. Повторите очистку.",
@@ -956,6 +1007,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
             error=redact(error, run.profile.get("environment", {})) if error else None,
             finished_at=datetime.now(UTC),
             report_files=reports,
+            termination_reason=termination_reason,
         )
         with contextlib.suppress(RuntimeError, OSError, TimeoutError):
             await cleanup_run(run_id, include_agent=run.source != "ci-agent")
@@ -1068,6 +1120,7 @@ async def recover_runs() -> None:
                     .values(
                         status="ci_error",
                         error="Воркер прогона потерял связь",
+                        termination_reason="worker_lost",
                         finished_at=datetime.now(UTC),
                     )
                     .returning(TestRun.id)

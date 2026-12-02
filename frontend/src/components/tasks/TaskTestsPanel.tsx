@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
-import { TEST_RUN_STATUS_LABEL, TEST_RUN_STATUS_TONE, TEST_CLEANUP_STATUS_LABEL, TEST_CLEANUP_STATUS_TONE } from "@/lib/labels";
+import { TEST_TERMINATION_REASON_LABEL, TEST_RUN_STATUS_LABEL, TEST_RUN_STATUS_TONE, TEST_CLEANUP_STATUS_LABEL, TEST_CLEANUP_STATUS_TONE } from "@/lib/labels";
 import { Label } from "@/components/ui/label";
 import { useRepositories } from "@/hooks/useRepositories";
 import { useTaskRepositories } from "@/hooks/useTasks";
@@ -55,6 +55,13 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
         </div>
         <p className="text-small text-text-3">{new Date(run.created_at).toLocaleString()} · {run.source === "ci-agent" ? "CI-агент" : run.source === "node" ? "Скрипт-нода" : run.source === "manual" ? "Ручной запуск" : "Агент"}
           {run.exit_code !== null && ` · Код завершения ${run.exit_code}`}</p>
+        {run.termination_reason && <p className="break-words text-small text-text-3">
+          {TEST_TERMINATION_REASON_LABEL[run.termination_reason] ?? run.termination_reason}
+        </p>}
+        {run.summary && <p className="whitespace-pre-wrap break-words">{run.summary}</p>}
+        {run.summary_error && <p className="text-small text-text-3">
+          Сводка модели недоступна. Результат проверки и исходный журнал сохранены.
+        </p>}
         {run.error && <p className="break-words" role="alert">{run.error}</p>}
         {run.cleanup_error && <p role="alert">{run.cleanup_error}</p>}
         <TestRunLogs taskId={taskId} runId={run.id} />

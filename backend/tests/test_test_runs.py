@@ -451,9 +451,21 @@ class TestAgentChecks:
         )
         assert not result.get("is_error"), result
         run_id = json.loads(result["content"][0]["text"])["id"]
+        run = await db_session.get(TestRun, uuid.UUID(run_id))
+        assert run is not None
+        run.logs = "Большой лог 🔥\n" * 100_000
+        await db_session.commit()
+        result = await tools["get_check_result"].handler({"run_id": run_id})
+        payload = json.loads(result["content"][0]["text"])
+        assert payload["logs_truncated"] and payload["id"] == run_id
+        page_args = {"run_id": run_id, "offset": "0", "limit": "100", "version": ""}
+        page = await tools["read_check_log"].handler(page_args)
+        assert not page["is_error"]
         other = await make_task(db_session)
         await db_session.commit()
         await test_agent.build_test_tools(other)
+        page = await tools["read_check_log"].handler(page_args)
+        assert page["is_error"]
         result = await tools["get_check_result"].handler({"run_id": run_id})
         assert result["is_error"]
 
@@ -689,6 +701,8 @@ class TestBuildOptionsIsolation:
 
 
 class TestCiSessionAccount:
+    @pytest.mark.parametrize("final_status", ["passed", "failed", "ci_error"])
+    @pytest.mark.parametrize("summary_fails", [False, True, "cancel"])
     @pytest.mark.parametrize("wait_for_limit", [False, True])
     async def test_route_is_pinned_until_session_disconnect(
         self,
@@ -698,6 +712,8 @@ class TestCiSessionAccount:
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
         wait_for_limit: bool,
+        summary_fails: bool | str,
+        final_status: str,
     ) -> None:
         from types import SimpleNamespace
 
@@ -747,7 +763,7 @@ class TestCiSessionAccount:
             return {}
 
         async def execute(run_id: uuid.UUID) -> None:
-            await test_runs.update_run(run_id, status="passed")
+            await test_runs.update_run(run_id, status=final_status)
 
         async def cleanup(run_id: uuid.UUID) -> None:
             await db_session.refresh(run)
@@ -779,6 +795,10 @@ class TestCiSessionAccount:
                 assert await read_route(redis_client, run.id) == route
 
             async def receive_response(self) -> AsyncIterator[Any]:
+                if summary_fails == "cancel":
+                    raise asyncio.CancelledError
+                if summary_fails:
+                    raise RuntimeError("Summary unavailable")
                 yield make_result_message()
 
             async def disconnect(self) -> None:
@@ -817,18 +837,28 @@ class TestCiSessionAccount:
 
         monkeypatch.setattr(test_agent, "cancelled", not_cancelled)
         await redis_client.set(gate_key(run.id), "1")
-        await test_agent.execute_ci_agent(run.id)
+
+        async def invoke(*, expect_cancel: bool) -> None:
+            if expect_cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await test_agent.execute_ci_agent(run.id)
+            else:
+                await test_agent.execute_ci_agent(run.id)
+
+        await invoke(expect_cancel=summary_fails == "cancel" and not wait_for_limit)
         if wait_for_limit:
             await db_session.refresh(run)
             assert run.status == "awaiting_limit"
             assert not disconnected
             assert not (tmp_path / "test-agents" / str(run.id)).exists()
-            await test_agent.execute_ci_agent(run.id)
+            await invoke(expect_cancel=summary_fails == "cancel")
         assert selections == [(task.created_by, run.id)] * (2 if wait_for_limit else 1)
         assert disconnected
         assert not await redis_client.exists(reservation_key(task.created_by, run.id))
         await db_session.refresh(run)
-        assert run.status == "passed"
+        assert run.status == final_status
+        assert bool(run.summary_error) == bool(summary_fails)
+        assert bool(run.summary) != bool(summary_fails)
         assert run.cleanup_status == "done"
 
     async def test_cancel_while_waiting_does_not_start_session(
@@ -1007,3 +1037,75 @@ class TestCiSessionAccount:
         await db_session.commit()
         await test_runs.recover_runs()
         assert dispatched == [str(run.id)]
+
+
+class TestExecutionDiagnostics:
+    @pytest.mark.parametrize(
+        ("failure", "expected_status", "reason"),
+        [(test_runs.RunCancelled(), "cancelled", "user_cancelled"),
+         (TimeoutError(), "timed_out", "timeout"),
+         (test_runs.ComposeFailed(143, "terminated"), "ci_error", "signal"),
+         (test_runs.ComposeFailed(1, "assertion"), "failed", None),
+         (asyncio.CancelledError(), "ci_error", "executor_cancelled")],
+    )
+    async def test_result_records_actual_interruption(
+        self, configured_task: tuple[Task, Repository], db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        failure: BaseException, expected_status: str, reason: str | None,
+    ) -> None:
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db_session, task=task, repository_id=repository.id, check="unit",
+            source="manual", idempotency_key=uuid.uuid4(),
+        )
+        monkeypatch.setattr(test_runs, "async_session_factory",
+                            _non_closing_session_factory(db_session))
+        monkeypatch.setattr(test_runs, "run_directory", lambda *_: tmp_path)
+        original_update = test_runs.update_run
+
+        async def update(run_id: uuid.UUID, **values: Any) -> None:
+            if set(values) != {"heartbeat_at"}:
+                await original_update(run_id, **values)
+
+        async def prepare(*args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def command(*args: Any, **kwargs: Any) -> str:
+            raise failure
+
+        async def reports(*args: Any, **kwargs: Any) -> list[str]:
+            return []
+
+        async def cleanup(*args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def docker(*args: Any, **kwargs: Any) -> str:
+            return '{"OOMKilled": false}'
+
+        monkeypatch.setattr(test_runs, "update_run", update)
+        monkeypatch.setattr(test_runs, "prepare", prepare)
+        monkeypatch.setattr(test_runs.ComposeExecutor, "command", command)
+        monkeypatch.setattr(test_runs, "save_reports", reports)
+        monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
+        monkeypatch.setattr(test_runs, "docker_command", docker)
+        if isinstance(failure, asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await test_runs.execute_run(run.id)
+        else:
+            await test_runs.execute_run(run.id)
+        await db_session.refresh(run)
+        assert run.status == expected_status
+        assert run.termination_reason == reason
+
+    @pytest.mark.parametrize(("state", "reason"), [
+        ('{"OOMKilled": true}', "oom_killed"),
+        ('{"OOMKilled": false}', "signal"),
+        ('', "signal"),
+    ])
+    async def test_oom_requires_docker_evidence(
+        self, monkeypatch: pytest.MonkeyPatch, state: str, reason: str,
+    ) -> None:
+        async def docker(*args: Any) -> str:
+            return state
+        monkeypatch.setattr(test_runs, "docker_command", docker)
+        assert await test_runs.signal_reason(uuid.uuid4()) == reason
