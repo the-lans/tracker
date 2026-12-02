@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from db.models.enums import NodeLogStatus, PermissionMode
 from db.models.logs import NodeLog
+from prompts.catalog import prompt_text
 
 PLAN_RESULT_PROTOCOL = "tracker-plan-result-v1"
 PLAN_RESULT_COMPLETED = "completed"
@@ -47,21 +48,17 @@ def accept_plan_execution(log: NodeLog, *, mode: PermissionMode) -> None:
     log.finished_at = None
 
 
-def implementation_prompt(plan: str, *, recovery_notice: str | None = None) -> str:
+def implementation_prompt(
+    plan: str,
+    *,
+    recovery_notice: str | None = None,
+    template: str | None = None,
+) -> str:
     prompt = (
-        "План уже принят. Перейди к его реализации сейчас, в рамках текущей задачи. "
-        "Не запрашивай принятие этого плана повторно и не переходи к следующему шагу "
-        "пайплайна. Сначала проверь текущее состояние файлов: предыдущая попытка могла "
-        "выполнить часть работы. Продолжи незавершённое, не повторяя уже выполненные "
-        "неидемпотентные действия. Выполни необходимые проверки доступными средствами. "
-        "При блокере укажи его явно; не утверждай, что работа выполнена. "
-        "Последний ответ должен быть только JSON-объектом без Markdown и пояснений: "
-        f'{{"protocol":"{PLAN_RESULT_PROTOCOL}","status":"{PLAN_RESULT_COMPLETED}",'
-        '"summary":"Итог на русском"}. '
-        "Выбери один status: completed — план реализован и необходимые проверки выполнены; "
-        "blocked — продолжение невозможно из-за блокера; needs_input — требуется решение "
-        "пользователя. Нельзя сообщать completed при незавершённой работе или блокере. "
-        "Промежуточные сообщения и вопросы разрешены; summary итогового JSON — на русском."
-        "\n\nПринятый план:\n" + plan
+        template if template is not None else prompt_text("message.plan_implementation")
+    ).format(
+        plan=plan,
+        protocol=PLAN_RESULT_PROTOCOL,
+        completed_status=PLAN_RESULT_COMPLETED,
     )
     return prompt + ("\n\n" + recovery_notice if recovery_notice else "")

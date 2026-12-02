@@ -37,7 +37,7 @@ from db.models.enums import (
 from db.models.logs import NodeLog
 from db.models.prompts import TaskManualRequestQueue
 from db.models.tasks import Task, TaskParentSummary
-from prompts.agent import SUMMARY_DELIVERY_MESSAGE, SUMMARY_REQUEST_PROMPT
+from prompts.catalog import prompt_text
 from services.llm_account_choice import LlmLimitWaitError
 from services.node_runs import record_turn_route
 from services.nodes.dispatch import execute_llm_node_with_timeout
@@ -65,8 +65,11 @@ REASON_PARENT_MISSING = "родительская задача не найден
 REASON_SUMMARY_FAILED = "сессия родителя не смогла составить пересказ"
 
 
-def build_summary_request_prompt(child: Task) -> str:
-    return SUMMARY_REQUEST_PROMPT.format(child_code=child.code, child_title=child.title)
+def build_summary_request_prompt(child: Task, *, template: str | None = None) -> str:
+    return (template if template is not None else prompt_text("message.summary_request")).format(
+        child_code=child.code,
+        child_title=child.title,
+    )
 
 
 def needs_parent_summary(task: Task) -> bool:
@@ -275,10 +278,18 @@ async def run_parent_summary_request(
     summary = await db_session.scalar(
         sa.select(TaskParentSummary).where(TaskParentSummary.manual_request_id == request.id),
     )
+    prompt = request.raw_prompt_text
+    if summary is not None:
+        child = await db_session.get(Task, summary.child_task_id)
+        if child is not None:
+            prompt = build_summary_request_prompt(
+                child,
+                template=claude_session.prompt_text("message.summary_request"),
+            )
     text = await _run_summary_turn(
         db_session,
         parent=parent,
-        prompt=request.raw_prompt_text,
+        prompt=prompt,
         triggered_by=request.requested_by,
         claude_session=claude_session,
         timeout_seconds=timeout_seconds,
@@ -308,7 +319,10 @@ async def summarize_parent_in_fork(
     text = await _run_summary_turn(
         db_session,
         parent=parent,
-        prompt=build_summary_request_prompt(child),
+        prompt=build_summary_request_prompt(
+            child,
+            template=claude_session.prompt_text("message.summary_request"),
+        ),
         triggered_by=child.created_by,
         claude_session=claude_session,
         timeout_seconds=timeout_seconds,
@@ -356,7 +370,7 @@ async def deliver_parent_summary(
     db_session.add(node_log)
     if summary.status is ParentSummaryStatus.READY and parent is not None:
         assert summary.summary_text is not None
-        message = SUMMARY_DELIVERY_MESSAGE.format(
+        message = claude_session.prompt_text("message.summary_delivery").format(
             parent_code=parent.code,
             parent_title=parent.title,
             summary=summary.summary_text,

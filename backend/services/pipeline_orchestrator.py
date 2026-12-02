@@ -24,6 +24,7 @@ from app_logging.config import get_logger
 from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, TaskSessionEventKind
 from db.models.logs import NodeLog
 from db.models.pipelines import Node
+from services.agent_prompts import RECOVERY_DATA_KEYS, recovery_notice
 from services.failure_classification import is_transient_sdk_exception
 from services.library_links import resolve_linked_execution
 from services.limit_wait import LimitGate, check_limit_gate
@@ -292,7 +293,16 @@ async def _run_pipeline_attempt(
         history=history,
         arguments=linked.arguments,
     )
-    notice = (previous.decision_checkpoint or {}).get("recovery_notice") if previous else None
+    # Переносим только данные восстановления, без id и состояния старого диалога.
+    recovery_data = {
+        key: value
+        for key, value in {
+            **((previous.plan_execution or {}) if previous else {}),
+            **((previous.decision_checkpoint or {}) if previous else {}),
+        }.items()
+        if key in RECOVERY_DATA_KEYS
+    }
+    notice = recovery_notice(recovery_data, resolve=claude_session.prompt_text)
     if previous is not None and previous.status is not NodeLogStatus.SUCCESS:
         if isinstance(notice, str) and prompt is not None:
             prompt = RenderedText(
@@ -305,7 +315,7 @@ async def _run_pipeline_attempt(
         and previous.plan_execution
         and previous.plan_execution.get("phase") != PLAN_COMPLETE
     ):
-        plan_execution = dict(previous.plan_execution)
+        plan_execution = {**previous.plan_execution, **recovery_data}
         if isinstance(notice, str):
             plan_execution["recovery_notice"] = notice
     node_log = await start_node_log(
@@ -318,6 +328,7 @@ async def _run_pipeline_attempt(
             rendered_prompt=logged_prompt(node, prompt),
             command_revision=linked.revision,
             plan_execution=plan_execution,
+            decision_checkpoint=recovery_data or None,
         ),
     )
     if active_node_context is not None:

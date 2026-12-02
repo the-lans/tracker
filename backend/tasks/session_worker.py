@@ -14,7 +14,7 @@ import contextlib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -46,7 +46,9 @@ from db.models.repositories import Repository, TemplateMcpServer
 from db.models.tasks import Task, TaskParentSummary, TaskRepository
 from db.models.users import User
 from db.session import async_session_factory
+from prompts.catalog import PromptTexts, prompt_text
 from services.account_router import TaskAccountRouter
+from services.agent_prompts import load_prompt_texts
 from services.child_rebase import apply_requested_rebases
 from services.claude_config import (
     ensure_history_retention,
@@ -370,11 +372,8 @@ async def _restore_question(
     log.user_input_text = answers
     log.decision_checkpoint = {
         **(log.decision_checkpoint or {}),
-        "recovery_notice": (
-            "Ход был прерван перезапуском. Пользователь ответил на сохранённые вопросы. "
-            "Продолжи с учётом ответов и проверь уже сделанное перед повтором действий.\n\n"
-            f"{answers}"
-        ),
+        "recovery_notice": prompt_text("message.recovered_answers").format(answers=answers),
+        "recovery_prompt": {"key": "message.recovered_answers", "values": {"answers": answers}},
     }
     log.status = NodeLogStatus.STOPPED
     log.finished_at = datetime.now(UTC)
@@ -430,15 +429,19 @@ async def _restore_plan_review(
 
     recovery_notice = None
     if not decision.allow:
-        recovery_notice = (
-            "Пользователь запросил доработку сохранённого плана. "
-            "Обнови план с учётом комментария и предложи его на принятие.\n\n"
-            f"Сохранённый план:\n{plan.pending_plan_text}\n\n"
-            f"Комментарий пользователя:\n{decision.feedback_text or 'Без комментария'}"
-        )
+        recovery_notice = prompt_text(
+            "message.revise_recovered_plan",
+        ).format(plan=plan.pending_plan_text, feedback=decision.feedback_text or "Без комментария")
         plan.decision_checkpoint = {
             **(plan.decision_checkpoint or {}),
             "recovery_notice": recovery_notice,
+            "recovery_prompt": {
+                "key": "message.revise_recovered_plan",
+                "values": {
+                    "plan": str(plan.pending_plan_text),
+                    "feedback": decision.feedback_text or "Без комментария",
+                },
+            },
         }
     plan.status = NodeLogStatus.SUCCESS if decision.allow else NodeLogStatus.STOPPED
     plan.finished_at = datetime.now(UTC)
@@ -582,12 +585,15 @@ class _SessionControl:
     on_paused_ready: Callable[[], Awaitable[None]] | None = None
     # Продолжение после сброса лимита: попытка, с которой продолжает первая нода.
     first_attempt: int = 1
+    refresh_prompts: Callable[[], Awaitable[None]] | None = None
 
     async def recover_session(self) -> None:
         session_id = self.claude_session.session_id or self.task.session_id
         if session_id is None:
             message = "Процесс CLI упал до первого ответа — продолжать нечего"
             raise RuntimeError(message)
+        if self.refresh_prompts is not None:
+            await self.refresh_prompts()
         await self.claude_session.replace_client(self.recovery_client_factory(session_id))
 
     async def process_manual_queue(self) -> None:
@@ -671,6 +677,8 @@ class _SessionControl:
             logger.info("bridge_reconnect_skipped_no_session", task_id=str(self.task.id))
         else:
             try:
+                if self.refresh_prompts is not None:
+                    await self.refresh_prompts()
                 await self.claude_session.replace_client(self.bridge_client_factory(session_id))
                 status = RemoteControlStatus.CONNECTED
             except ClaudeSDKError:
@@ -1299,8 +1307,10 @@ async def _summarize_parent_in_fork(
     parent_root.mkdir(parents=True, exist_ok=True)
     # История — в директории сессии родителя, а модель — по маршруту дочерней задачи.
     parent_config_dir = session_config_dir(parent.code)
+    prompt_texts = await load_prompt_texts(db_session)
     options = build_claude_agent_options(
         resume_session_id=parent.session_id,
+        prompt_texts=prompt_texts,
         cwd=str(parent_root),
         permission_mode=None,
         mcp_servers={},
@@ -1319,7 +1329,10 @@ async def _summarize_parent_in_fork(
         ),
     )
     ensure_history_retention(str(parent_config_dir), days=history_retention_days())
-    fork = ClaudeCodeSession(TrackerSdkClient(options=options), router=lane.router)
+    fork = ClaudeCodeSession(
+        TrackerSdkClient(options=options, prompt_texts=prompt_texts),
+        router=lane.router,
+    )
     try:
         await fork.connect()
     except ClaudeSDKError:
@@ -1405,6 +1418,7 @@ class _SessionClientFactory:
     cli_env: dict[str, str]
     knowledge_dirs: tuple[str, ...] = ()
     publication_guard: GitPublicationGuard | None = None
+    prompt_texts: PromptTexts = field(default_factory=dict)
 
     def __call__(
         self,
@@ -1416,6 +1430,7 @@ class _SessionClientFactory:
             return OfflineAgentClient()
         options = build_claude_agent_options(
             resume_session_id=resume_session_id,
+            prompt_texts=self.prompt_texts,
             cwd=str(self.workspace),
             permission_mode=self.task.current_permission_mode,
             mcp_servers=self.mcp_servers,
@@ -1426,7 +1441,7 @@ class _SessionClientFactory:
             cli_path=str(SESSION_CLI_PATH),
             cli_env=self.cli_env,
         )
-        return TrackerSdkClient(options=options)
+        return TrackerSdkClient(options=options, prompt_texts=self.prompt_texts)
 
 
 async def _build_client_factory(
@@ -1461,6 +1476,7 @@ async def _build_client_factory(
     # Раздел 6.4: история сессии нужна, пока существует задача (resume, пересказ).
     ensure_history_retention(str(config_dir), days=history_retention_days())
     return _SessionClientFactory(
+        prompt_texts=await load_prompt_texts(db_session),
         task=task,
         has_llm=has_llm,
         workspace=workspace,
@@ -1555,7 +1571,14 @@ async def _run_claimed_task(
         session.add_notice(added_repositories_notice(workspace, added))
     active_node_context.output_length = session.turn_text_length
     active_node_context.user_wait_clock = session.user_wait_clock
+
+    async def refresh_prompts() -> None:
+        latest = await load_prompt_texts(db_session)
+        make_client.prompt_texts.clear()
+        make_client.prompt_texts.update(latest)
+
     control = _SessionControl(
+        refresh_prompts=refresh_prompts,
         db_session=db_session,
         task=task,
         claude_session=session,

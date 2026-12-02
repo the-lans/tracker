@@ -106,6 +106,7 @@ class FakeClaudeAgentClient:
         failures_per_query: dict[int, Exception] | None = None,
         failures_mid_turn: dict[int, Exception] | None = None,
     ) -> None:
+        self.prompt_texts: dict[str, str] = {}
         self._messages_per_query = messages_per_query
         self._failures_per_query = failures_per_query or {}
         self._failures_mid_turn = failures_mid_turn or {}

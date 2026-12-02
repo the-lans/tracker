@@ -1,3 +1,4 @@
+import { AgentPromptsPanel } from "@/components/admin/AgentPromptsPanel";
 import { GitCredentialsPanel } from "@/components/admin/GitCredentialsPanel";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { PageTabs, type PageTab } from "@/components/common/navigation/PageTabs";
@@ -16,6 +17,7 @@ const ADMIN_TABS: PageTab[] = [
   { value: "mcp", label: "MCP-серверы", content: <McpServersPanel /> },
   { value: "llm-proxy", label: "LLM-прокси", content: <LlmProxyPanel /> },
   { value: "periodic", label: "Периодические задачи", content: <PeriodicTasksPanel /> },
+  { value: "agent-prompts", label: "Промпты агента", content: <AgentPromptsPanel /> },
   { value: "library", label: "Библиотека промтов", content: <PromptLibraryPanel /> },
 ];
 

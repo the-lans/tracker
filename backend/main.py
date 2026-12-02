@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from api.agent_prompts import router as agent_prompts_router
 from api.auth import router as auth_router
 from api.calendar import router as calendar_router
 from api.daily import router as daily_router
@@ -99,6 +100,7 @@ app.include_router(periodic_tasks_router)
 app.include_router(app_logs_router)
 app.include_router(monitoring_router)
 app.include_router(system_settings_router)
+app.include_router(agent_prompts_router)
 app.include_router(push_router)
 app.include_router(jira_router)
 app.include_router(events_router)
