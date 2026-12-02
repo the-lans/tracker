@@ -30,7 +30,7 @@ from services.llm_account_checks import require_login
 from services.llm_account_choice import LlmLimitWaitError
 from services.llm_accounts import mark_account_rate_limited
 from services.llm_routing import llm_session_token, publish_route
-from services.maintenance import ensure_not_in_maintenance
+from services.maintenance import ensure_not_in_maintenance, work_admission
 from services.redis_connection import redis_connection
 from services.session_container import SESSION_CLI_PATH
 
@@ -144,30 +144,31 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
     """Возвращает время повтора только если этот исполнитель перевёл чат в ожидание."""
     now = datetime.now(UTC)
     async with async_session_factory() as db:
-        claimed = await db.scalar(
-            sa.update(Chat)
-            .where(
-                Chat.id == chat_id,
-                Chat.generation_id == generation_id,
-                sa.or_(
-                    Chat.generation_status == "queued",
-                    sa.and_(
-                        Chat.generation_status == "awaiting_limit",
-                        sa.or_(
-                            Chat.generation_next_attempt_at.is_(None),
-                            Chat.generation_next_attempt_at <= now,
+        async with work_admission():
+            claimed = await db.scalar(
+                sa.update(Chat)
+                .where(
+                    Chat.id == chat_id,
+                    Chat.generation_id == generation_id,
+                    sa.or_(
+                        Chat.generation_status == "queued",
+                        sa.and_(
+                            Chat.generation_status == "awaiting_limit",
+                            sa.or_(
+                                Chat.generation_next_attempt_at.is_(None),
+                                Chat.generation_next_attempt_at <= now,
+                            ),
                         ),
                     ),
-                ),
+                )
+                .values(
+                    generation_status="running",
+                    generation_started_at=now,
+                    generation_next_attempt_at=None,
+                )
+                .returning(Chat)
             )
-            .values(
-                generation_status="running",
-                generation_started_at=now,
-                generation_next_attempt_at=None,
-            )
-            .returning(Chat)
-        )
-        await db.commit()
+            await db.commit()
         if claimed is None:
             return None
         user_id, prompt, previous_session, previous_account = (

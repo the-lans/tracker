@@ -66,7 +66,11 @@ async def choose_chat_route(
             if credential is None or credential.disabled or credential.requires_sign_in:
                 continue
             await refresh_account_usage(
-                proxy, account, auth_index=credential.auth_index, now=datetime.now(UTC)
+                cliproxy=proxy,
+                account=account,
+                db_session=db,
+                auth_index=credential.auth_index,
+                now=datetime.now(UTC),
             )
             available.append(account.id)
         await db.commit()

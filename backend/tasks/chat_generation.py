@@ -10,6 +10,7 @@ import sqlalchemy as sa
 from db.models.chats import Chat
 from db.session import async_session_factory
 from services.chat_generation import execute_generation
+from services.errors import ServiceUnavailableError
 from services.maintenance import maintenance_active
 from services.redis_connection import redis_connection
 from tasks.async_runner import run_with_fresh_pool
@@ -27,7 +28,11 @@ async def _generate(chat_id: uuid.UUID, generation_id: uuid.UUID) -> None:
             # Состояние остаётся queued/awaiting_limit; восстановление поставит
             # задачу снова после окончания обслуживания.
             return
-    retry_at = await execute_generation(chat_id, generation_id)
+    try:
+        retry_at = await execute_generation(chat_id, generation_id)
+    except ServiceUnavailableError:
+        # Обслуживание могло начаться после быстрой проверки выше.
+        return
     if retry_at is not None:
         delay = max(1, (retry_at - datetime.now(UTC)).total_seconds())
         generate_chat_reply.apply_async(args=[str(chat_id), str(generation_id)], countdown=delay)
