@@ -4,6 +4,8 @@
 
 import asyncio
 import json
+import os
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -62,6 +64,71 @@ class TestLogFiles:
         with pytest.raises(OSError):
             open_log("CI-1", identifier, write=True)
         assert list(outside.iterdir()) == []
+
+    @pytest.mark.parametrize("write", [False, True])
+    @pytest.mark.parametrize("kind", ["fifo", "directory"])
+    def test_rejects_special_files(
+        self,
+        user_files_root: Path,
+        write: bool,
+        kind: str,
+    ) -> None:
+        identifier = uuid.uuid4()
+        folder = user_files_root / "CI-1" / "test-logs"
+        folder.mkdir(parents=True)
+        target = folder / f"{identifier}.log"
+        if kind == "fifo":
+            os.mkfifo(target)
+        else:
+            target.mkdir()
+        # Подпроцесс гарантирует, что регрессия не повесит сам pytest.
+        script = (
+            "import uuid\nfrom services.ci_log_files import open_log\n"
+            "try:\n"
+            f"    file = open_log('CI-1', uuid.UUID('{identifier}'), write={write})\n"
+            "except OSError:\n    pass\n"
+            "else:\n    file.close()\n"
+            "    raise SystemExit('Ожидался отказ для специального файла')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            timeout=3,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize("secret", ["aaaa", "abab", "абаб", "a.*a"])
+    @pytest.mark.parametrize("chunk_size", [3, 8192])
+    def test_repeating_secret_stays_bounded(self, secret: str, chunk_size: int) -> None:
+        identifier = uuid.uuid4()
+        text = secret * 4096
+        writer = LogWriter("CI-1", identifier, {"PASSWORD": secret})
+        for start in range(0, len(text), chunk_size):
+            writer.write(text[start : start + chunk_size])
+            assert len(writer.pending) <= writer.hold
+        assert writer.file.tell() > 0
+        writer.close()
+        with open_log("CI-1", identifier) as file:
+            assert file.read().decode() == "***" * 4096
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ["abcdefghijkl"],
+            ["abcd", "efgh", "ijkl"],
+            list("abcdefghijkl"),
+        ],
+    )
+    def test_overlapping_secret_stream(self, chunks: list[str]) -> None:
+        identifier = uuid.uuid4()
+        writer = LogWriter("CI-1", identifier, {"A": "abcdefgh", "B": "fghijkl"})
+        for chunk in chunks:
+            writer.write(chunk)
+            assert len(writer.pending) <= writer.hold
+        writer.close()
+        with open_log("CI-1", identifier) as file:
+            assert file.read().decode() == "***ijkl"
 
     async def test_full_log_survives_db_tail(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
