@@ -36,6 +36,10 @@ class TestRunResponse(BaseModel):
     exit_code: int | None
     logs: str = ""
     error: str | None
+    log_artifact: str | None = None
+    summary: str | None = None
+    summary_error: str | None = None
+    termination_reason: str | None = None
     report_files: list[str]
     created_at: datetime
     started_at: datetime | None

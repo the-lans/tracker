@@ -322,3 +322,19 @@ export const TEST_RUN_STATUS_TONE: Record<string, BadgeTone> = {
 export const TEST_CLEANUP_STATUS_TONE: Record<string, BadgeTone> = {
   pending: "neutral", running: "info", done: "success", failed: "danger",
 };
+
+export const TEST_TERMINATION_REASON_LABEL: Record<string, string> = {
+  user_cancelled: "Остановлено пользователем",
+  timeout: "Превышен таймаут проверки",
+  oom_killed: "Docker: нехватка памяти (OOM)",
+  unknown_exit: "Ненулевой код завершения; причина неизвестна",
+  signal: "Процесс получил сигнал; источник неизвестен",
+  executor_cancelled: "Исполнитель проверки прерван",
+  executor_error: "Сбой исполнителя проверки",
+  worker_lost: "Потеряна связь с воркером",
+  agent_signal: "CI-агент получил сигнал; источник неизвестен",
+  agent_cancelled: "Сессия CI-агента прервана",
+  agent_timeout: "Превышен таймаут CI-агента",
+  agent_error: "Сбой сессии CI-агента",
+  report_error: "Не удалось сохранить отчёты",
+};

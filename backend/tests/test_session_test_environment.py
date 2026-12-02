@@ -59,11 +59,12 @@ class TestDirectEnvironment:
         run = next(call for call in calls if call[0] == "run")
         assert "--internal" in create
         assert "--tmpfs" in run
-        assert "--rm" in run
+        assert "--rm" not in run
         assert "--memory" in run and "--cpus" in run
         assert not {"-p", "--publish", "-v", "--volume", "--privileged"}.intersection(run)
         assert "mysql:8.0" in run
         assert not any("postgres:" in part or "redis:" in part for part in run)
+        assert run[run.index("--memory") + 1] == "1g"
         assert "test-mysql:3306" in result["environment"]["TEST_MYSQL_DSN"]
         assert "TEST_POSTGRES_DSN" not in result["environment"]
 
@@ -88,6 +89,42 @@ class TestDirectEnvironment:
         monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
         with pytest.raises(env.EnvironmentError, match="did not become ready"):
             env.prepare_environment(uuid.uuid4(), "mysql")
+
+    @pytest.mark.parametrize("oom", [False, True])
+    def test_stopped_service_fails_fast(self, monkeypatch: pytest.MonkeyPatch, oom: bool) -> None:
+        task_id = uuid.uuid4()
+        probes = 0
+
+        def inspect(kind: str, *args: Any) -> dict[str, Any]:
+            nonlocal probes
+            if kind == "network":
+                return {}
+            probes += 1
+            return {"State": {"Running": probes == 1, "ExitCode": 137, "OOMKilled": oom}}
+
+        def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if args[1] == "logs":
+                return subprocess.CompletedProcess(args, 0, "", "mysqld stopped " + env.PASSWORD)
+            return subprocess.CompletedProcess(args, 1, "", "connection refused")
+
+        monkeypatch.setattr(env, "inspect_owned", inspect)
+        monkeypatch.setattr(env, "rollback_environment", lambda *a: None)
+        monkeypatch.setattr(subprocess, "run", run)
+        with pytest.raises(env.EnvironmentError) as error:
+            env.prepare_environment(task_id, "mysql")
+        message = str(error.value)
+        assert "container stopped" in message and "exit_code=137" in message
+        assert f"oom_killed={oom}" in message and "mysqld stopped" in message
+        assert env.PASSWORD not in message
+        assert probes == 2
+
+    def test_logs_timeout_preserves_reason(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def run(*args: Any, **kwargs: Any) -> Any:
+            raise subprocess.TimeoutExpired("docker logs", env.READY_PROBE_TIMEOUT)
+
+        monkeypatch.setattr(subprocess, "run", run)
+        message = env.service_failure("mysql", "test", "did not become ready", None)
+        assert "did not become ready" in message and "container disappeared" in message
 
     def test_cleanup_scope(self, monkeypatch: pytest.MonkeyPatch) -> None:
         task_id = uuid.uuid4()

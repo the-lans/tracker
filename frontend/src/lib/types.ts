@@ -1149,6 +1149,10 @@ export interface TestRun {
   exit_code: number | null;
   logs: string;
   error: string | null;
+  log_artifact?: string | null;
+  summary?: string | null;
+  summary_error?: string | null;
+  termination_reason?: string | null;
   report_files: string[];
   created_at: string;
   started_at: string | null;

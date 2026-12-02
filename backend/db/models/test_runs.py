@@ -34,6 +34,10 @@ class TestRun(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     exit_code: Mapped[int | None]
     logs: Mapped[str] = mapped_column(sa.Text, default="")
     error: Mapped[str | None] = mapped_column(sa.Text)
+    log_artifact: Mapped[str | None] = mapped_column(sa.Text)
+    summary: Mapped[str | None] = mapped_column(sa.Text)
+    summary_error: Mapped[str | None] = mapped_column(sa.Text)
+    termination_reason: Mapped[str | None] = mapped_column(sa.String)
     report_files: Mapped[list[str]] = mapped_column(JSONB, default=list)
     cancel_requested: Mapped[bool] = mapped_column(sa.Boolean, default=False)
     started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
