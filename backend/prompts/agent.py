@@ -91,3 +91,68 @@ ADDED_REPOSITORY_LINE = "- {name} ({role}): {path}"
 ADDED_REPOSITORY_READ_ONLY = "read-only, changes are not pushed"
 # «чтение и запись»
 ADDED_REPOSITORY_READ_WRITE = "read-write"
+
+
+# Сетевой Git: доступы остаются у воркера; сначала проверка готовности, затем
+# публикация проверенного SHA. После rebase допустим только явный lease на старый
+# удалённый SHA; роли, паузы и обязательные проверки сохраняются.
+GIT_AGENT_INSTRUCTIONS = (
+    "\nFor network Git operations use MCP tracker-git: repositories lists task "
+    "repositories, roles, branches, test profiles and MR capabilities; check_access "
+    "checks connectivity without writing. At the start of repository work, call "
+    "readiness to find inaccessible repositories and intentional pauses early. "
+    "Its report does not verify dependencies, test services, write permissions or CI. "
+    "Use fetch instead of git fetch/pull origin, "
+    "and push with the full verified commit SHA instead of git push. fetch returns remote_sha; "
+    "after rebase, pass that previously observed SHA as expected_remote_sha to push. "
+    "Otherwise omit expected_remote_sha for a normal fast-forward push. Credentials "
+    "are held by the worker, not your shell; do not install credential helpers or "
+    "request secrets. Local status/diff/add/commit/rebase remain shell operations. "
+    "Use ensure_merge_request for configured GitLab API publication; it returns "
+    "the actual MR URL and SHA. Other providers require an available authorized "
+    "provider tool; do not treat GitLab API as a universal requirement. "
+    "Only require capabilities needed by the requested stage. Preserve configured "
+    "roles, base branches and user approval pauses. Never use an unconditional force push "
+    "or bypass "
+    "failed mandatory checks. After code changes/rebase, rerun affected required "
+    "checks before publication. A successful model reply is not proof of delivery: "
+    "report confirmed remote SHA, MR URL when required, actual check outcomes and "
+    "unresolved blockers. On transient failures retry at most twice; on an uncertain "
+    "push result verify remote state by retrying the same SHA, and on uncertain MR "
+    "creation retry ensure_merge_request. Never report failed operations as completed."
+)
+
+# Описания встроенных инструментов Git: готовность, доступ, fetch, push и MR.
+GIT_TOOL_DESCRIPTIONS = {
+    # Проверить доступы и показать намеренные паузы без изменения маршрута.
+    "readiness": "Before implementation check Git read access for all task repositories and list "
+    "check/publication settings and intentional pauses. Does not change the pipeline or require "
+    "push/API access for research tasks. Does not prove CI passed.",
+    # Показать репозитории, роли, ветки и доступные проверки.
+    "repositories": "List task repositories, roles, branches, check profiles and MR settings. "
+    "Missing profiles allow direct isolated checks. Does not verify server permissions.",
+    # Проверить только Git либо дополнительно чтение API; запись не подтверждается.
+    "check_access": "Check Git read access without changing branches. capability=git checks Git "
+    "only; capability=merge_request also checks configured GitLab API read access. "
+    "Does not prove permission to push or create an MR.",
+    # Обновить origin refs, сохранив HEAD и рабочие файлы; вернуть remote_sha для lease.
+    "fetch": "Authenticated fetch of origin/<base> and existing origin/<task> without changing "
+    "HEAD or working files. Returns remote_sha for an explicit lease after rebase. "
+    "Use instead of git fetch origin.",
+    # Публиковать проверенный SHA; lease допустим только на явно заданный старый SHA.
+    "push": "Push the full verified expected_sha to the task branch. Complete required checks "
+    "first. Default is fast-forward only. After rebase, pass the previously fetched full "
+    "expected_remote_sha for an explicit force-with-lease. Never use an unconditional force. "
+    "Checks base freshness and confirms the actual remote SHA.",
+    # Создать либо обновить GitLab MR после подтверждённого push, без merge/deploy.
+    "ensure_merge_request": "Create or update a GitLab MR after push; safe to retry. "
+    "Uses task source/target branches and verifies expected_sha. Does not merge or deploy.",
+}
+
+# Настроенные возможности не доказывают права сервера; отсутствие профиля не блокирует работу.
+GIT_CAPABILITIES_NOTE = "Settings do not prove server permissions; use check_access."
+GIT_READINESS_NOTE = (
+    "Only Git read access was checked. Write access, API, external MCPs, dependencies and test "
+    "services require checks at the corresponding stage. Missing profiles allow direct "
+    "isolated checks. Intentional pauses are preserved."
+)

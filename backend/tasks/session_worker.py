@@ -56,6 +56,7 @@ from services.claude_config import (
 from services.container_monitor import DockerCommandError, stop_task_session_containers
 from services.errors import ConflictError
 from services.failure_continuation import pause_after_failure
+from services.git_agent import GitPublicationGuard, build_git_tools
 from services.go_cache import remove_go_cache, trim_go_cache
 from services.knowledge_agent import build_knowledge_tools
 from services.knowledge_sections import section_snapshot
@@ -1093,6 +1094,7 @@ async def _run_chat(
         await record_new_session(db_session, task_id=task.id)
     session = ClaudeCodeSession(
         make_client(resume_session_id=start_plan.resume_session_id, enable_remote_control=False),
+        publication_guard=make_client.publication_guard,
         on_text_delta=build_output_publisher(redis_client, active_node_context),
         on_abort=active_node_context.cancel_decision_wait,
         on_rate_limit=lane.router.record_rate_limit,
@@ -1402,6 +1404,7 @@ class _SessionClientFactory:
     can_use_tool: CanUseTool
     cli_env: dict[str, str]
     knowledge_dirs: tuple[str, ...] = ()
+    publication_guard: GitPublicationGuard | None = None
 
     def __call__(
         self,
@@ -1434,6 +1437,7 @@ async def _build_client_factory(
     can_use_tool: CanUseTool,
     session_token: str,
 ) -> _SessionClientFactory:
+    publication_guard = GitPublicationGuard()
     config_dir = session_config_dir(task.code)
     artifacts_dir = task_artifacts_dir(task.code)
     has_llm = await task_uses_llm(db_session, task)
@@ -1465,12 +1469,14 @@ async def _build_client_factory(
         mcp_servers={
             "tracker-tests": await build_test_tools(task),
             **await _resolve_mcp_servers_for_task(db_session, task),
+            "tracker-git": await build_git_tools(task),
             "tracker-knowledge": await build_knowledge_tools(
                 db_session, task=task, sections=knowledge_sections
             ),
         },
         can_use_tool=can_use_tool,
         cli_env=cli_env,
+        publication_guard=publication_guard,
         knowledge_dirs=tuple(
             f"/workspace/knowledge/{section.id}" for section in knowledge_sections
         ),
@@ -1540,6 +1546,7 @@ async def _run_claimed_task(
         on_rate_limit=lane.router.record_rate_limit,
         router=lane.router,
         injection_observer=injector,
+        publication_guard=make_client.publication_guard,
     )
     injector.bind(session)
     if start_plan.resume_session_id is not None:

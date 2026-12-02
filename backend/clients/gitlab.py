@@ -20,6 +20,7 @@ from services.errors import ExternalServiceError
 logger = get_logger("gitlab_client")
 
 _API_BASE_PATH = "/api/v4"
+_MERGE_REQUEST_PAGE_SIZE = 100
 
 
 class GitlabAccessDeniedError(ExternalServiceError):
@@ -57,15 +58,38 @@ class GitlabClient:
         self._http_client = http_client
 
     async def _get(self, path: str, *, params: dict[str, str] | None = None) -> Any:
+        return await self._request("GET", path, params=params)
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        return self._json(await self._send(method, path, params=params, payload=payload))
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> httpx.Response:
         url = f"{self._base_url}{_API_BASE_PATH}{path}"
         try:
-            response = await self._http_client.get(
+            response = await self._http_client.request(
+                method,
                 url,
                 params=params,
+                json=payload,
                 headers={"PRIVATE-TOKEN": self._token},
+                follow_redirects=False,
             )
         except httpx.TransportError as exc:
-            message = f"Сетевая ошибка обращения к GitLab: {exc}"
+            message = "Сетевая ошибка обращения к GitLab"
             raise ExternalServiceError(message, is_transient=True) from exc
 
         status = response.status_code
@@ -75,9 +99,125 @@ class GitlabClient:
         if failure is HttpFailure.ACCESS_DENIED:
             raise GitlabAccessDeniedError(f"GitLab отклонил токен API ({status})")
         if failure is HttpFailure.CLIENT_ERROR:
-            message = f"GitLab вернул {status} для {path}: {response.text}"
+            message = f"GitLab вернул {status} для {path}"
             raise ExternalServiceError(message, is_transient=False)
-        return response.json()
+        if response.is_redirect:
+            raise ExternalServiceError("GitLab перенаправил запрос API", is_transient=False)
+        return response
+
+    @staticmethod
+    def _json(response: httpx.Response) -> Any:
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise ExternalServiceError(
+                "GitLab вернул некорректный JSON", is_transient=True
+            ) from exc
+
+    async def _find_merge_requests(
+        self,
+        *,
+        path: str,
+        params: dict[str, str],
+        project_id: int,
+    ) -> list[dict[str, Any]]:
+        page = 1
+        while True:
+            response = await self._send(
+                "GET",
+                path,
+                params={
+                    **params,
+                    "page": str(page),
+                    "per_page": str(_MERGE_REQUEST_PAGE_SIZE),
+                },
+            )
+            items = self._json(response)
+            if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                raise ExternalServiceError(
+                    "GitLab вернул некорректный список MR", is_transient=True
+                )
+            matching = [item for item in items if item.get("source_project_id") == project_id]
+            if matching:
+                return matching
+            next_page = response.headers.get("X-Next-Page")
+            if next_page is None and "next" in response.links:
+                try:
+                    # Берём только номер страницы; token не уходит на URL из Link.
+                    next_page = httpx.URL(response.links["next"]["url"]).params.get("page")
+                except httpx.InvalidURL as exc:
+                    raise ExternalServiceError(
+                        "Некорректная пагинация GitLab",
+                        is_transient=True,
+                    ) from exc
+                if next_page is None:
+                    raise ExternalServiceError(
+                        "Некорректная пагинация GitLab",
+                        is_transient=True,
+                    )
+            if next_page is None:
+                if len(items) < _MERGE_REQUEST_PAGE_SIZE:
+                    return []
+                page += 1
+            elif not next_page:
+                return []
+            else:
+                try:
+                    following = int(next_page)
+                except ValueError as exc:
+                    raise ExternalServiceError(
+                        "Некорректная пагинация GitLab", is_transient=True
+                    ) from exc
+                if following <= page:
+                    raise ExternalServiceError("Некорректная пагинация GitLab", is_transient=True)
+                page = following
+
+    async def ensure_merge_request(
+        self,
+        *,
+        project_path: str,
+        source_branch: str,
+        target_branch: str,
+        title: str,
+        description: str,
+    ) -> dict[str, Any]:
+        """Повтор использует существующий открытый MR для той же пары веток."""
+        project = await self.get_project(project_path)
+        project_id = project["id"]
+        path = f"/projects/{_encode_path(project_path)}/merge_requests"
+        params = {
+            "state": "opened",
+            "source_branch": source_branch,
+            "target_branch": target_branch,
+        }
+        payload = {"title": title, "description": description}
+
+        existing = await self._find_merge_requests(path=path, params=params, project_id=project_id)
+        if existing:
+            updated: dict[str, Any] = await self._request(
+                "PUT", f"{path}/{int(existing[0]['iid'])}", payload=payload
+            )
+            return updated
+        try:
+            created: dict[str, Any] = await self._request(
+                "POST",
+                path,
+                payload={
+                    **payload,
+                    "source_branch": source_branch,
+                    "target_branch": target_branch,
+                },
+            )
+            return created
+        except ExternalServiceError:
+            # Сервер мог принять POST, даже если ответ потерялся; не создаём второй MR.
+            existing = await self._find_merge_requests(
+                path=path, params=params, project_id=project_id
+            )
+            if existing:
+                recovered: dict[str, Any] = existing[0]
+                return recovered
+            raise
 
     async def get_project(self, project_path: str) -> dict[str, Any]:
         """Проект по пути `group/project`: проверка, что токен видит репозиторий."""

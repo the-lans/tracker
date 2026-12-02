@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -130,3 +132,147 @@ class TestGetProject:
         client = _client_with_handler(httpx.MockTransport(handler))
 
         assert await client.get_project("group/project") == {"id": 7}
+
+
+class TestMergeRequestPublication:
+    async def test_create_and_update(self) -> None:
+        stored: list[dict[str, object]] = []
+        methods: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if not request.url.path.endswith("merge_requests") and request.method == "GET":
+                return httpx.Response(200, json={"id": 1})
+            methods.append(request.method)
+            if request.method == "GET":
+                assert request.url.params["state"] == "opened"
+                assert request.url.params["source_branch"] == "feature/RR-1"
+                assert request.url.params["target_branch"] == "main"
+                return httpx.Response(200, json=stored)
+            payload = json.loads(request.content)
+            assert payload["title"] == "Title"
+            if request.method == "POST":
+                assert payload["target_branch"] == "main"
+                stored.append(
+                    {
+                        "iid": 7,
+                        "source_project_id": 1,
+                        "web_url": "https://gitlab.example.com/p/-/merge_requests/7",
+                    }
+                )
+            return httpx.Response(200, json=stored[0])
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        args = dict(
+            project_path="group/project",
+            source_branch="feature/RR-1",
+            target_branch="main",
+            title="Title",
+            description="Description",
+        )
+        first = await client.ensure_merge_request(**args)
+        second = await client.ensure_merge_request(**args)
+        assert first["iid"] == second["iid"] == 7
+        assert methods == ["GET", "POST", "GET", "PUT"]
+
+    async def test_lost_response(self) -> None:
+        stored: list[dict[str, object]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if not request.url.path.endswith("merge_requests"):
+                return httpx.Response(200, json={"id": 1})
+            if request.method == "GET":
+                return httpx.Response(200, json=stored)
+            stored.append({"iid": 7, "source_project_id": 1})
+            raise httpx.ReadTimeout("response lost", request=request)
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        result = await client.ensure_merge_request(
+            project_path="group/project",
+            source_branch="feature/RR-1",
+            target_branch="main",
+            title="Title",
+            description="Description",
+        )
+        assert result["iid"] == 7
+        assert len(stored) == 1
+
+    async def test_fork_isolation(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if not request.url.path.endswith("merge_requests"):
+                assert request.method == "GET"
+                return httpx.Response(200, json={"id": 1})
+            if request.method == "GET":
+                return httpx.Response(200, json=[{"iid": 9, "source_project_id": 2}])
+            assert request.method == "POST"
+            return httpx.Response(201, json={"iid": 10, "source_project_id": 1})
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        result = await client.ensure_merge_request(
+            project_path="group/project",
+            source_branch="feature/RR-1",
+            target_branch="main",
+            title="Title",
+            description="Description",
+        )
+        assert result["iid"] == 10
+
+    @pytest.mark.parametrize("pagination_header", ["X-Next-Page", "Link"])
+    async def test_paginated_lookup(self, pagination_header: str) -> None:
+        methods: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.host == "gitlab.example.com"
+            if not request.url.path.endswith("merge_requests"):
+                if request.method == "PUT":
+                    methods.append("PUT")
+                    return httpx.Response(200, json={"iid": 7, "source_project_id": 1})
+                return httpx.Response(200, json={"id": 1})
+            methods.append(request.method)
+            assert request.method == "GET"
+            if request.url.params["page"] == "1":
+                return httpx.Response(
+                    200,
+                    json=[{"iid": 9, "source_project_id": 2}],
+                    headers={
+                        pagination_header: "2"
+                        if pagination_header == "X-Next-Page"
+                        else '<https://untrusted.example/api/merge_requests?page=2>; rel="next"',
+                    },
+                )
+            assert request.url.params["page"] == "2"
+            return httpx.Response(200, json=[{"iid": 7, "source_project_id": 1}])
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        result = await client.ensure_merge_request(
+            project_path="group/project",
+            source_branch="patch-1",
+            target_branch="main",
+            title="Title",
+            description="Description",
+        )
+        assert result["iid"] == 7
+        assert methods == ["GET", "GET", "PUT"]
+
+
+class TestApiSafety:
+    @pytest.mark.parametrize(
+        ("status", "headers", "error_type"),
+        [
+            (403, {}, GitlabAccessDeniedError),
+            (302, {"Location": "https://other.example"}, ExternalServiceError),
+        ],
+    )
+    async def test_error_response(
+        self,
+        status: int,
+        headers: dict[str, str],
+        error_type: type[ExternalServiceError],
+    ) -> None:
+        client = _client_with_handler(
+            httpx.MockTransport(
+                lambda request: httpx.Response(status, headers=headers, text="echoed-secret-token"),
+            )
+        )
+        with pytest.raises(error_type) as error:
+            await client.get_project("group/project")
+        assert "echoed-secret-token" not in str(error.value)
