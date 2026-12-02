@@ -29,7 +29,7 @@ PASSWORD = "tracker_test"
 SERVICES: dict[str, ServiceSpec] = {
     "mysql": {
         "image": "mysql:8.0",
-        "memory": "512m",
+        "memory": "1g",
         "environment": {
             "MYSQL_ROOT_PASSWORD": PASSWORD,
             "MYSQL_ROOT_HOST": "%",
@@ -61,6 +61,7 @@ READY_TIMEOUT = 120
 READY_PROBE_TIMEOUT = 10
 READY_POLL_SECONDS = 1
 ERROR_DETAIL_LIMIT = 500
+SERVICE_LOG_TAIL_LINES = 20
 SERVICE_CPU_LIMIT = "0.5"
 SERVICE_PIDS_LIMIT = "128"
 LOG_MAX_SIZE = "2m"
@@ -149,6 +150,35 @@ def rollback_environment(task_id: uuid.UUID, resources: list[tuple[str, str]]) -
         raise EnvironmentError("; ".join(errors))
 
 
+def service_failure(service: str, name: str, detail: str, info: dict[str, Any] | None) -> str:
+    """
+    Диагностика до очистки: состояние и ограниченный хвост, без Docker Config/Env.
+    """
+    state = (info or {}).get("State", {})
+    details = [detail]
+    if info is None:
+        details.append("container disappeared")
+    else:
+        details.append(f"exit_code={state.get('ExitCode')}; oom_killed={state.get('OOMKilled')}")
+    try:
+        result = subprocess.run(
+            ["docker", "logs", "--tail", str(SERVICE_LOG_TAIL_LINES), name],
+            capture_output=True,
+            text=True,
+            timeout=READY_PROBE_TIMEOUT,
+        )
+        logs = (result.stdout or "") + (result.stderr or "")
+    except (OSError, subprocess.TimeoutExpired):
+        logs = ""
+    if logs:
+        details.append(logs[-ERROR_DETAIL_LIMIT:])
+    message = f"Test service {service}: " + "; ".join(details)
+    for value in SERVICES[service]["environment"].values():
+        if len(value) >= 4:
+            message = message.replace(value, "***")
+    return message
+
+
 def prepare_environment(
     task_id: uuid.UUID,
     services: str,
@@ -184,7 +214,6 @@ def prepare_environment(
                 args = [
                     "run",
                     "-d",
-                    "--rm",
                     "--name",
                     name,
                     "--network",
@@ -234,8 +263,20 @@ def prepare_environment(
                     ) from exc
                 if result.returncode == 0:
                     break
+                current = inspect_owned("container", name, task_id)
+                if current is None or not current.get("State", {}).get("Running", False):
+                    raise EnvironmentError(
+                        service_failure(service, name, "container stopped", current)
+                    )
                 if time.monotonic() >= deadline:
-                    raise EnvironmentError(f"Test service {service} did not become ready")
+                    raise EnvironmentError(
+                        service_failure(
+                            service,
+                            name,
+                            "did not become ready",
+                            current,
+                        )
+                    )
                 if stop is None:
                     time.sleep(READY_POLL_SECONDS)
                 else:
