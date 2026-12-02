@@ -179,6 +179,8 @@ class NodeExecutionOutcome:
     is_transient: bool = True
     session_lost: bool = False
     interrupted: bool = False
+    # Отказ инструмента публикации — не сбой SDK и не повод менять LLM-аккаунт.
+    operation_failed: bool = False
     # Аккаунт, модель и уровень хода (раздел 19.7); у скриптов — None.
     route: TurnRoute | None = None
     # Все аккаунты оказались на пороге уже после ворот лимита: до когда ждать.
@@ -199,6 +201,7 @@ async def record_sdk_failure(
     """
     if (
         outcome.success
+        or outcome.operation_failed
         or outcome.plan_result is not None
         or (outcome.is_transient and not outcome.session_lost)
     ):
@@ -259,6 +262,15 @@ async def execute_llm_node(
             and turn.result.api_error_status is None
             and turn.result.terminal_reason in {"aborted_streaming", "aborted_tools"},
             is_transient=is_transient,
+            route=turn.route,
+        )
+    if publication_error := claude_session.publication_error():
+        return NodeExecutionOutcome(
+            success=False,
+            llm_output_text=turn.text,
+            error_message=publication_error,
+            operation_failed=True,
+            is_transient=False,
             route=turn.route,
         )
     return NodeExecutionOutcome(

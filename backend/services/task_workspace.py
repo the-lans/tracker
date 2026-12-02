@@ -13,6 +13,7 @@ Claude Code; внутри — по директории на каждый реп
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -44,8 +45,9 @@ if TYPE_CHECKING:
 
 logger = get_logger("task_workspace")
 
-_GIT_PUSH_LOCK_OPERATION = "git_push"
-_GIT_PUSH_LOCK_TTL_SECONDS = 600
+GIT_PUSH_LOCK_OPERATION = "git_push"
+GIT_PUSH_LOCK_TTL_SECONDS = 600
+_GIT_PUSH_SHUTDOWN_GRACE_SECONDS = 30
 _JSON_INDENT = 2
 _CLONE_LOG_SOURCE = "task_workspace"
 # Роль репозитория в служебном сообщении агенту (раздел 3.2).
@@ -297,11 +299,14 @@ async def push_task_workspace(
     повторный запуск Celery-задачи не выполнит пуш параллельно.
     """
     root = task_root(repos_root, task)
-    async with acquire_task_operation_lock(
-        redis_client,
-        task_id=task.id,
-        operation=_GIT_PUSH_LOCK_OPERATION,
-        ttl_seconds=_GIT_PUSH_LOCK_TTL_SECONDS,
+    async with (
+        acquire_task_operation_lock(
+            redis_client,
+            task_id=task.id,
+            operation=GIT_PUSH_LOCK_OPERATION,
+            ttl_seconds=GIT_PUSH_LOCK_TTL_SECONDS,
+        ),
+        asyncio.timeout(GIT_PUSH_LOCK_TTL_SECONDS - _GIT_PUSH_SHUTDOWN_GRACE_SECONDS),
     ):
         for task_repository, repository in await load_task_repositories(db_session, task.id):
             if task_repository.role is not RepositoryRole.READ_WRITE:

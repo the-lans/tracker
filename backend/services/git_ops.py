@@ -1,4 +1,5 @@
-"""Git-провижининг репозиториев задачи (этап 4 плана реализации).
+"""
+Git-провижининг репозиториев задачи (этап 4 плана реализации).
 
 ТЗ разделы: 1.2 (сценарии 1, 10), 3.1 (`task_repositories`), 14
 (`rebase_conflict`), 19.3 (изоляция — здесь применимо только "монтируется
@@ -13,14 +14,16 @@
 Рабочую директорию меняют агент и script-ноды, поэтому git воркера не
 исполняет ничего из репозитория (раздел 19.3, решение №22 плана): хуки и
 `fsmonitor` отключены параметрами командной строки, системный и глобальный
-конфиг не читаются, а локальный `.git/config` перед каждой операцией
-сводится к белому списку ключей с `origin` из `repositories.git_url`.
+конфиг не читаются. Авторизованные операции агента и автоматический push
+используют доверенную копию метаданных с origin из БД, без локального конфига
+и хуков агента. Для прежних локальных операций конфиг сводится к белому списку.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -35,6 +38,7 @@ from db.models.tasks import TaskRepository
 from services.crypto import decrypt
 from services.errors import ExternalServiceError, ValidationError
 from services.git_credentials import HTTPS_TOKEN_KIND, git_host
+from services.git_snapshot import GitSnapshot
 from services.git_ssh import (
     HOST_KEY_REJECTED_MESSAGE,
     host_key_rejected,
@@ -55,6 +59,54 @@ _SYMREF_TARGET = "HEAD"
 _KEY_FILE_MODE = 0o600
 _HELPER_FILE_MODE = 0o700
 _GIT_CHECK_TIMEOUT_SECONDS = 30
+GIT_OPERATION_TIMEOUT_SECONDS = 120
+_HTTP_FORBIDDEN_PATTERN = r"\b(?:http(?:/[\d.]+)?(?: error)?|returned error:)\s*403\b"
+
+
+class GitOperationError(ExternalServiceError):
+    """Безопасная для показа агенту причина отказа Git, без вывода stderr."""
+
+    def __init__(self, code: str, message: str, *, is_transient: bool = False) -> None:
+        super().__init__(message, is_transient=is_transient)
+        self.code = code
+        self.exit_code: int | None = None
+
+
+def git_failure(stderr: str) -> GitOperationError:
+    text = stderr.lower()
+    if any(
+        part in text
+        for part in (
+            "authentication failed",
+            "could not read username",
+            "permission denied (publickey)",
+            "terminal prompts disabled",
+            "http basic: access denied",
+        )
+    ):
+        return GitOperationError("git_authentication", "Git отклонил учётные данные")
+    if re.search(_HTTP_FORBIDDEN_PATTERN, text) or any(
+        part in text for part in ("not allowed to push", "protected branch")
+    ):
+        return GitOperationError("git_forbidden", "Git-сервер запретил операцию")
+    if any(part in text for part in ("non-fast-forward", "fetch first", "[rejected]")):
+        return GitOperationError(
+            "git_conflict", "Удалённая ветка изменилась; обновите её без force"
+        )
+    if any(
+        part in text
+        for part in (
+            "could not resolve",
+            "connection timed out",
+            "connection refused",
+            "connection reset",
+        )
+    ):
+        return GitOperationError("git_network", "Git-сервер временно недоступен", is_transient=True)
+    return GitOperationError(
+        "git_failed", "Git-операция не выполнена; проверьте доступ и состояние ветки"
+    )
+
 
 GIT_IDENTITY_NAME = "AI Tracker"
 GIT_IDENTITY_EMAIL = "tracker@localhost"
@@ -79,6 +131,7 @@ _ISOLATED_GIT_ENV = {
 # Параметры командной строки сильнее локального конфига: даже если его
 # успели изменить после очистки, хуки и `fsmonitor` не запустятся.
 _HARDENING_ARGS = (
+    "--no-replace-objects",
     "-c",
     f"core.hooksPath={os.devnull}",
     "-c",
@@ -98,9 +151,10 @@ _LOCAL_CONFIG_ALLOWED_KEYS = frozenset(
         "core.ignorecase",
         "core.precomposeunicode",
         "core.symlinks",
+        "extensions.objectformat",
+        "extensions.refstorage",
     },
 )
-_LOCAL_CONFIG_ALLOWED_PREFIXES = ("extensions.",)
 _BRANCH_SECTION = "branch."
 _BRANCH_ALLOWED_SUFFIXES = (".remote", ".merge")
 _ORIGIN_URL_KEY = "remote.origin.url"
@@ -133,6 +187,17 @@ def _credential_environment() -> dict[str, str]:
             "SSH_ASKPASS",
             "GIT_SSH_COMMAND",
             "GIT_CURL_VERBOSE",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_TEMPLATE_DIR",
+            "GIT_SSH",
+            "GIT_EXEC_PATH",
+            "GIT_PROXY_COMMAND",
+            "GIT_EXTERNAL_DIFF",
         ):
             env.pop(key)
     env.update(_ISOLATED_GIT_ENV)
@@ -216,28 +281,32 @@ async def _run_git(
         start_new_session=True,
     )
     try:
-        stdout, stderr = await process.communicate()
-    except BaseException:
+        async with asyncio.timeout(GIT_OPERATION_TIMEOUT_SECONDS):
+            stdout, stderr = await process.communicate()
+    except BaseException as error:
         if process.returncode is None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         await process.wait()
+        if isinstance(error, TimeoutError):
+            raise GitOperationError(
+                "git_timeout", "Превышено время Git-операции", is_transient=True
+            ) from error
         raise
     returncode = process.returncode if process.returncode is not None else -1
     if check and returncode != 0 and host_key_rejected(stderr.decode()):
         raise ExternalServiceError(HOST_KEY_REJECTED_MESSAGE, is_transient=False)
     if check and returncode != 0:
-        raise ExternalServiceError(
-            f"Git-операция {args[0] if args else 'unknown'} завершилась с кодом {returncode}",
-            is_transient=False,
-        )
+        failure = git_failure(stderr.decode(errors="replace"))
+        failure.exit_code = returncode
+        raise failure
     return returncode, stdout.decode(), stderr.decode()
 
 
 def _is_allowed_local_key(key: str) -> bool:
-    if key in _LOCAL_CONFIG_ALLOWED_KEYS or key.startswith(_LOCAL_CONFIG_ALLOWED_PREFIXES):
+    if key in _LOCAL_CONFIG_ALLOWED_KEYS:
         return True
     return key.startswith(_BRANCH_SECTION) and key.endswith(_BRANCH_ALLOWED_SUFFIXES)
 
@@ -313,6 +382,53 @@ async def _existing_repository_env(
     async with _deploy_key_env(repository) as env:
         await sanitize_local_config(repo_dir=repo_dir, git_url=repository.git_url, env=env)
         yield env
+
+
+@asynccontextmanager
+async def trusted_repository_env(
+    repository: Repository,
+    repo_dir: Path,
+) -> AsyncIterator[tuple[GitSnapshot, dict[str, str]]]:
+    """
+    Секреты и сеть доступны только доверенному временному bare-репозиторию.
+    """
+    snapshot = GitSnapshot(repo_dir)
+    try:
+        local_env = _credential_environment()
+        entries = await _read_config_file(
+            snapshot.config_path,
+            repo_dir=snapshot.directory,
+            env=local_env,
+        )
+        settings = dict(entries)
+        object_format = settings.get("extensions.objectformat", "sha1")
+        if object_format not in ("sha1", "sha256"):
+            raise ValidationError("Некорректный формат Git-объектов")
+        await _run_git(
+            "init",
+            "--bare",
+            "--template=",
+            f"--object-format={object_format}",
+            ".",
+            cwd=snapshot.directory,
+            env=local_env,
+        )
+        for key in ("core.filemode", "core.ignorecase", "core.symlinks", "core.precomposeunicode"):
+            if key in settings:
+                await _run_git("config", key, settings[key], cwd=snapshot.directory, env=local_env)
+        await snapshot.copy()
+        await _run_git(
+            "remote",
+            "add",
+            "origin",
+            repository.git_url,
+            cwd=snapshot.directory,
+            env=local_env,
+        )
+        async with _deploy_key_env(repository) as env:
+            yield snapshot, env
+    finally:
+        snapshot.close()
 
 
 async def _remote_branch_exists(branch_name: str, *, repo_dir: Path, env: dict[str, str]) -> bool:
@@ -397,8 +513,15 @@ async def push_task_repository(
         )
         return
 
-    async with _existing_repository_env(repository, repo_dir) as env:
-        await _run_git("push", "origin", task_repository.branch_name, cwd=repo_dir, env=env)
+    async with trusted_repository_env(repository, repo_dir) as (snapshot, env):
+        await _run_git(
+            "push",
+            "origin",
+            f"refs/heads/{task_repository.branch_name}:refs/heads/{task_repository.branch_name}",
+            cwd=snapshot.directory,
+            env=env,
+        )
+        await snapshot.copy((task_repository.branch_name,))
 
     logger.info(
         "repository_pushed",

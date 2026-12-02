@@ -23,7 +23,7 @@ import dataclasses
 import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -42,7 +42,7 @@ from claude_agent_sdk import (
 )
 
 from app_logging.config import get_logger
-from prompts.agent import TWG_SESSION_CONTEXT
+from prompts.agent import GIT_AGENT_INSTRUCTIONS, TWG_SESSION_CONTEXT
 from services import agent_metrics
 from services.twg import TWG_PLUGIN_PATH, twg_enabled
 
@@ -305,6 +305,7 @@ def build_claude_agent_options(
                 else ""
             )
             + ("\n" + TWG_SESSION_CONTEXT if load_twg else "")
+            + (GIT_AGENT_INSTRUCTIONS if "tracker-git" in mcp_servers else "")
             + (
                 "\nUse MCP tracker-tests for configured checks; call profiles to list them. "
                 "For tracker-managed CI, use run_ci for unit+lint and integration, collect both "
@@ -336,7 +337,10 @@ def build_claude_agent_options(
                 else ""
             ),
         }
-        if "tracker-knowledge" in mcp_servers or "tracker-tests" in mcp_servers or load_twg
+        if any(
+            name in mcp_servers for name in ("tracker-knowledge", "tracker-tests", "tracker-git")
+        )
+        or load_twg
         else None,
         env={
             **(cli_env or {}),
@@ -433,6 +437,20 @@ class SessionTurnResult:
 _ABORT_DRAIN_TIMEOUT_SECONDS = 10.0
 
 
+class PublicationGuard(Protocol):
+    """
+    Подтверждённые отказы публикации текущего хода, независимо от текста модели.
+    """
+
+    def reset(self) -> None: ...
+
+    def error(self) -> str | None: ...
+
+    def tool_started(self, call_id: str, name: str, args: dict[str, Any]) -> None: ...
+
+    def tool_finished(self, call_id: str, *, error: bool, content: Any) -> None: ...
+
+
 class UserWaitClock:
     """
     Раздел 7.3: таймаут ноды ограничивает ожидание ответа LLM, а не решения
@@ -476,6 +494,7 @@ class ClaudeCodeSession:
         on_rate_limit: RateLimitHandler | None = None,
         router: TurnRouter | None = None,
         injection_observer: InjectionObserver | None = None,
+        publication_guard: PublicationGuard | None = None,
     ) -> None:
         self._client = client
         self._on_text_delta = on_text_delta
@@ -483,6 +502,7 @@ class ClaudeCodeSession:
         self._on_rate_limit = on_rate_limit
         self._router = router
         self._injection_observer = injection_observer
+        self._publication_guard = publication_guard
         # Влитые в идущий ход сообщения: `message_id` → агент уже взял (раздел 7.3).
         self._injections: dict[str, bool] = {}
         # Ход модели идёт и принимает влитые сообщения: открыт обычный ход
@@ -511,6 +531,9 @@ class ClaudeCodeSession:
         # Служебная строка трекера (например, о добавленных репозиториях,
         # раздел 3.2) — уходит первой строкой следующего обычного хода.
         self._pending_notice: str | None = None
+
+    def publication_error(self) -> str | None:
+        return self._publication_guard.error() if self._publication_guard else None
 
     def take_partial_turn_text(self) -> str | None:
         """
@@ -710,12 +733,32 @@ class ClaudeCodeSession:
                 await self._injection_observer.taken(message_id)
             await self._drain_followup_turn()
 
+    def _observe_publication(self, message: Message) -> None:
+        """
+        Учитывает публикацию в основном и дополнительном ходе влитого запроса.
+        """
+        if self._publication_guard is None:
+            return
+        if isinstance(message, AssistantMessage):
+            for block in message.content:
+                if isinstance(block, ToolUseBlock):
+                    self._publication_guard.tool_started(block.id, block.name, block.input)
+        elif isinstance(message, UserMessage) and isinstance(message.content, list):
+            for block in message.content:
+                if isinstance(block, ToolResultBlock):
+                    self._publication_guard.tool_finished(
+                        block.tool_use_id,
+                        error=bool(block.is_error),
+                        content=block.content,
+                    )
+
     async def _drain_followup_turn(self) -> None:
         stream = self._client.receive_response().__aiter__()
         timeout = _FOLLOWUP_FIRST_EVENT_SECONDS
         try:
             while True:
                 message = await asyncio.wait_for(stream.__anext__(), timeout=timeout)
+                self._observe_publication(message)
                 timeout = _FOLLOWUP_EVENT_SECONDS
                 if isinstance(message, ResultMessage):
                     return
@@ -767,6 +810,8 @@ class ClaudeCodeSession:
         async with self._lock:
             # До выбора аккаунта: таймаут на этом этапе не должен показать
             # прогресс прошлого хода.
+            if self._publication_guard is not None:
+                self._publication_guard.reset()
             progress = self.turn_progress = agent_metrics.TurnProgress()
             route = await self._route(effort=effort, node_type=node_type, boundary=boundary)
             # Только после выбора аккаунта: ворота лимита (`LlmLimitWaitError`)
@@ -805,6 +850,7 @@ class ClaudeCodeSession:
                         await self._forward_text_delta(message)
                     if isinstance(message, RateLimitEvent) and self._on_rate_limit is not None:
                         await self._on_rate_limit(message.rate_limit_info)
+                    self._observe_publication(message)
                     if isinstance(message, AssistantMessage):
                         if message.error is not None:
                             assistant_error = message.error
