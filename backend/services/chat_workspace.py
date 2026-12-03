@@ -19,7 +19,7 @@ from db.models.repositories import Repository
 from services.distributed_lock import wait_for_lock
 from services.errors import ConflictError, ExternalServiceError
 from services.git_ops import _credential_environment, _deploy_key_env, _run_git
-from services.repository_validation import validate_repository_name
+from services.repository_validation import validate_branch_name, validate_repository_name
 from services.task_workspace import resolve_repos_root
 
 _GIT_TIMEOUT_SECONDS = 240
@@ -58,6 +58,8 @@ async def enabled_repositories(db: AsyncSession) -> list[Repository]:
 @asynccontextmanager
 async def _updated_cache(repository: Repository, redis: Redis) -> AsyncIterator[tuple[Path, str]]:
     name = validate_repository_name(repository.name)
+    branch = validate_branch_name(repository.default_branch)
+    reference = f"refs/heads/{branch}"
     cache_root = project_root() / "cache"
     cache_root.mkdir(parents=True, exist_ok=True)
     cache = cache_root / f"{repository.id}.git"
@@ -80,7 +82,7 @@ async def _updated_cache(repository: Repository, redis: Redis) -> AsyncIterator[
                                 "--bare",
                                 "--single-branch",
                                 "--branch",
-                                "main",
+                                branch,
                                 "--",
                                 repository.git_url,
                                 str(temp),
@@ -98,14 +100,14 @@ async def _updated_cache(repository: Repository, redis: Redis) -> AsyncIterator[
                             "--force",
                             "--",
                             repository.git_url,
-                            "+refs/heads/main:refs/heads/main",
+                            f"+{reference}:{reference}",
                             cwd=cache,
                             env=env,
                         )
                 _, revision, _ = await _run_git(
                     "rev-parse",
                     "--verify",
-                    "refs/heads/main^{commit}",
+                    f"{reference}^{{commit}}",
                     cwd=cache,
                     env=_credential_environment(),
                 )

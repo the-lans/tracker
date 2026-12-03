@@ -15,6 +15,7 @@ from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from db.models.agent_prompts import AgentPromptOverride
 from db.models.chats import Chat, ChatMessage
 from db.models.enums import ReasoningEffort
 from db.models.users import User
@@ -171,9 +172,13 @@ async def test_limit_wait_preserves_draft_and_schedules_retry(
 
 @pytest.mark.parametrize("prompt", ["", "Ответь"])
 @pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("overridden", [False, True])
+@pytest.mark.parametrize("discussion", [False, True])
 async def test_generation_result_and_previous_draft(
     prompt: str,
     fails: bool,
+    overridden: bool,
+    discussion: bool,
     tmp_path: Path,
     db_session: AsyncSession,
     current_user: User,
@@ -199,6 +204,39 @@ async def test_generation_result_and_previous_draft(
     chat.generation_prompt = prompt
     db_session.add(ChatMessage(id=uuid.uuid4(), chat_id=chat.id, author="U2", content="Где код?"))
     await db_session.commit()
+    if discussion:
+        chat.generation_mode = "discussion"
+        db_session.add(
+            ChatMessage(
+                id=generation_id,
+                chat_id=chat.id,
+                author=current_user.email,
+                content="",
+                local_prompt=prompt or "Объясни код",
+                local_status="queued",
+            )
+        )
+        await db_session.commit()
+    if overridden:
+        db_session.add(
+            AgentPromptOverride(
+                key="message.chat_discussion" if discussion else "message.chat_reply",
+                revision=1,
+                updated_by=current_user.id,
+                text=(
+                    "Особые правила ответа. {repository_versions} "
+                    "{message_history} {user_instructions}"
+                ),
+            )
+        )
+        await db_session.commit()
+    secret_snapshot = discussion and bool(prompt) and not overridden
+    if secret_snapshot:
+        from services.crypto import encrypt
+
+        chat.generation_input_encrypted = encrypt("Ответь SECRET_RUNTIME")
+        chat.generation_prompt = "Ответь ••••••"
+        await db_session.commit()
     observed: dict[str, Any] = {}
     monkeypatch.setattr(
         chat_generation, "async_session_factory", _non_closing_session_factory(db_session)
@@ -217,6 +255,18 @@ async def test_generation_result_and_previous_draft(
         await asyncio.Event().wait()
 
     async def snapshot(*args: Any, **kwargs: Any) -> list[RepositorySnapshot]:
+        if discussion:
+            # Even delayed Slack events with an old source timestamp append after the discussion.
+            db_session.add(
+                ChatMessage(
+                    chat_id=chat.id,
+                    author="U2",
+                    content="Новое сообщение во время генерации",
+                    slack_ts="1.000001",
+                    created_at=datetime(2020, 1, 1, tzinfo=UTC),
+                )
+            )
+            await db_session.commit()
         return [RepositorySnapshot(uuid.uuid4(), "service", "abc123")]
 
     async def route(*args: Any, **kwargs: Any) -> TurnRoute:
@@ -269,10 +319,34 @@ async def test_generation_result_and_previous_draft(
     assert await redis_client.get(newer_reservation) is not None
     await redis_client.delete(newer_reservation)
     assert "Где код?" in observed["prompt"] and "abc123" in observed["prompt"]
+    assert ("Особые правила ответа." in observed["prompt"]) == overridden
+    if discussion:
+        row = await db_session.get(ChatMessage, generation_id, populate_existing=True)
+        assert row is not None
+        assert row.local_status == ("failed" if fails else "idle")
+        if secret_snapshot:
+            assert "SECRET_RUNTIME" in observed["prompt"]
+            assert "SECRET_RUNTIME" not in (row.rendered_prompt or "")
+            assert "••••••" in (row.rendered_prompt or "")
+        else:
+            assert row.rendered_prompt == observed["prompt"]
+        assert "Новое сообщение во время генерации" not in observed["prompt"]
+        assert chat.draft == "Старый ответ"
+        if not fails:
+            assert row.content == "Новый ответ"
+            from services.chats import list_messages
+
+            timeline = await list_messages(db_session, chat=chat)
+            assert timeline[-2].id == generation_id
+            assert timeline[-1].content == "Новое сообщение во время генерации"
+            next_prompt = chat_generation._prompt("Что изменилось?", timeline, [])
+            assert "Новое сообщение во время генерации" in next_prompt
+            assert (prompt or "Объясни код") in next_prompt
     if fails:
         assert chat.generation_status == "failed" and chat.draft == "Старый ответ"
     else:
-        assert chat.generation_status == "idle" and chat.draft == "Новый ответ"
+        assert chat.generation_status == "idle"
+        assert chat.draft == ("Старый ответ" if discussion else "Новый ответ")
         assert (
             chat.session_id == "new-session" and chat.repository_versions[0]["commit"] == "abc123"
         )
@@ -288,3 +362,30 @@ def test_generation_instruction_includes_context_with_optional_prompt(prompt: st
     assert ("Дополнительные указания пользователя:" in result) == bool(prompt.strip())
     if prompt.strip():
         assert prompt.strip() in result
+
+
+async def test_lost_worker_marks_local_discussion_failed(
+    db_session: AsyncSession, current_user: User, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.chats import create_chat, list_messages
+    from tasks import chat_generation as task
+
+    created = await create_chat(db_session, user=current_user, title="Обсуждение")
+    chat = await chat_generation.queue_generation(
+        db_session,
+        user=current_user,
+        chat_id=created.id,
+        prompt="Вопрос",
+        mode="discussion",
+    )
+    chat.generation_status = "running"
+    chat.generation_started_at = datetime.now(UTC) - timedelta(minutes=5)
+    row = (await list_messages(db_session, chat=chat))[0]
+    row.local_status = "running"
+    await db_session.commit()
+    monkeypatch.setattr(task, "async_session_factory", _non_closing_session_factory(db_session))
+    await task.recover_chat_generations()
+    await db_session.refresh(row)
+    await db_session.refresh(chat)
+    assert row.local_status == "failed" and row.local_error
+    assert chat.generation_status == "failed" and chat.draft == ""

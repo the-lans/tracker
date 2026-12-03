@@ -123,7 +123,7 @@ async def choose_chat_route(
                     threshold_pct=user.llm_switch_threshold_5h_pct,
                     week_threshold_pct=await get_llm_week_threshold(db),
                     current_id=previous_id,
-                    start_id=None,
+                    start_id=user.chat_start_llm_account_id,
                     tasks_in_work=1 + sum(view.tasks for view in views),
                 ),
             )

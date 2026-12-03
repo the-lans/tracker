@@ -49,6 +49,7 @@ class UserResponse(BaseModel):
     ci_agent_provider: str
     ci_agent_effort: ReasoningEffort
     ci_agent_model: str
+    chat_start_llm_account_id: uuid.UUID | None = None
     llm_compact_on_switch: bool
     # Раздел 14.4: лимит параллельных задач — задаёт администратор.
     max_parallel_tasks: int

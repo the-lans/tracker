@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
@@ -25,6 +27,7 @@ from services.jira_import import clear_jira_connection, update_jira_connection
 from services.sftp_connection import SftpConnection, sftp_connection_for
 from services.users import (
     clear_ssh_public_key,
+    set_chat_start_llm_account,
     set_ci_agent_model,
     set_llm_compact_on_switch,
     set_llm_switch_threshold,
@@ -135,6 +138,22 @@ async def update_ci_agent_model(
         model=body.model,
         provider=body.provider,
         effort=body.effort,
+    )
+
+
+class ChatStartAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: uuid.UUID | None
+
+
+@router.put("/chat-start-account", response_model=UserResponse)
+async def update_chat_start_account(
+    body: ChatStartAccountRequest,
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    return await set_chat_start_llm_account(
+        db_session, user=current_user, account_id=body.account_id
     )
 
 

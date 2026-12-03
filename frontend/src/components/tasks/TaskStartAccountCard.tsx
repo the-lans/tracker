@@ -1,7 +1,7 @@
 import { Card } from "@/components/ui/card";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { StartLlmAccountSelect } from "@/components/common/inputs/StartLlmAccountSelect";
 import { useLlmAccounts } from "@/hooks/useLlmAccounts";
-import { AUTO_ACCOUNT, AUTO_ACCOUNT_LABEL, startAccountOptions } from "@/lib/llmAccounts";
+import { startAccountOptions } from "@/lib/llmAccounts";
 import type { Task, TaskUpdateRequest } from "@/lib/types";
 import { isPreLaunch } from "@/lib/taskStatusTransitions";
 
@@ -26,25 +26,9 @@ export function TaskStartAccountCard({
   return (
     <Card>
       <div className="text-body font-bold">Стартовый LLM-аккаунт</div>
-      <Select
-        value={task.llm_account_id ?? AUTO_ACCOUNT}
-        disabled={!editable || pending}
-        onValueChange={(choice) =>
-          onUpdate({ llm_account_id: choice === AUTO_ACCOUNT ? null : choice })
-        }
-      >
-        <SelectTrigger aria-label="Стартовый LLM-аккаунт" className="mt-2">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={AUTO_ACCOUNT}>{AUTO_ACCOUNT_LABEL}</SelectItem>
-          {(options?.choices ?? []).map((account) => (
-            <SelectItem key={account.id} value={account.id}>
-              {account.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      <StartLlmAccountSelect value={task.llm_account_id} accounts={options?.choices ?? []}
+        disabled={!editable || pending} label="Стартовый LLM-аккаунт" className="mt-2"
+        onChange={(id) => onUpdate({ llm_account_id: id })} />
       {options && options.own.length > 0 && options.choices.length === 0 && (
         <div className="mt-1 text-meta text-warning-text">
           Нет активных аккаунтов: войдите в аккаунт или включите его в разделе «LLM-аккаунты».

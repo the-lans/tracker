@@ -216,3 +216,49 @@ async def test_large_image_can_be_downloaded_but_not_previewed(
         headers={"Range": "bytes=0-9"},
     )
     assert download.status_code == 206 and len(download.content) == 10
+
+
+async def test_discussion_is_private_and_never_sent_to_slack(
+    authed_client: AsyncClient,
+    db_session: AsyncSession,
+    admin_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tasks.chat_generation import generate_chat_reply
+
+    monkeypatch.setattr(generate_chat_reply, "delay", lambda *args: None)
+    chat_id = (await authed_client.post("/chats", json={"title": "Личный разбор"})).json()["id"]
+    await authed_client.put(f"/chats/{chat_id}/draft", json={"draft": "Публичный черновик"})
+    empty = await authed_client.post(
+        f"/chats/{chat_id}/generate", json={"mode": "discussion", "prompt": "  "}
+    )
+    assert empty.status_code == 422
+    queued = await authed_client.post(
+        f"/chats/{chat_id}/generate", json={"mode": "discussion", "prompt": "Объясни контекст"}
+    )
+    assert queued.status_code == 202
+    assert queued.json()["draft"] == "Публичный черновик"
+    messages = (await authed_client.get(f"/chats/{chat_id}/messages")).json()
+    assert len(messages) == 1 and messages[0]["local_prompt"] == "Объясни контекст"
+    assert messages[0]["local_status"] == "queued" and messages[0]["content"] == ""
+    from db.models.chats import ChatMessage
+
+    other = Chat(id=uuid.uuid4(), user_id=admin_user.id, title="Чужое обсуждение")
+    db_session.add(other)
+    await db_session.flush()
+    db_session.add(
+        ChatMessage(
+            chat_id=other.id,
+            author=admin_user.email,
+            content="Личный ответ",
+            local_prompt="Личный промпт",
+            local_status="idle",
+        )
+    )
+    await db_session.commit()
+    assert (await authed_client.get(f"/chats/{other.id}/messages")).status_code == 404
+    again = await authed_client.post(
+        f"/chats/{chat_id}/generate", json={"mode": "discussion", "prompt": "Повтор"}
+    )
+    assert again.status_code == 409
+    assert (await authed_client.post(f"/chats/{chat_id}/send")).status_code == 409

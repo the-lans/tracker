@@ -30,6 +30,9 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
         sa.ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
     title: Mapped[str] = mapped_column(sa.String(200))
+    hidden: Mapped[bool] = mapped_column(sa.Boolean, default=False, server_default=sa.false())
+    hidden_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    history_cleared_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     draft: Mapped[str] = mapped_column(sa.Text, default="", server_default="")
     slack_team_id: Mapped[str | None] = mapped_column(sa.String(64))
     slack_channel_id: Mapped[str | None] = mapped_column(sa.String(64))
@@ -42,8 +45,12 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     generation_status: Mapped[str] = mapped_column(
         sa.String(30), default="idle", server_default="idle"
     )
+    generation_mode: Mapped[str] = mapped_column(
+        sa.String(20), default="draft", server_default="draft"
+    )
     generation_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
     generation_error: Mapped[str | None] = mapped_column(sa.Text)
+    generation_input_encrypted: Mapped[str | None] = mapped_column(sa.Text)
     generation_prompt: Mapped[str | None] = mapped_column(sa.Text)
     generation_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     generation_next_attempt_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
@@ -60,10 +67,18 @@ class ChatMessage(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "chat_messages"
     __table_args__ = (
         sa.Index("ix_chat_messages_chat_created", "chat_id", "created_at", "id"),
+        sa.Index("ix_chat_messages_received", "chat_id", "received_at", "id"),
         sa.UniqueConstraint("chat_id", "slack_ts", name="uq_chat_messages_slack_ts"),
     )
 
     chat_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("chats.id", ondelete="CASCADE"))
+    local_prompt: Mapped[str | None] = mapped_column(sa.Text)
+    local_status: Mapped[str | None] = mapped_column(sa.Text)
+    local_error: Mapped[str | None] = mapped_column(sa.Text)
+    rendered_prompt: Mapped[str | None] = mapped_column(sa.Text)
+    received_at: Mapped[datetime] = mapped_column(
+        sa.DateTime(timezone=True), server_default=sa.text("clock_timestamp()")
+    )
     content: Mapped[str] = mapped_column(sa.Text)
     author: Mapped[str] = mapped_column(sa.String(200))
     slack_ts: Mapped[str | None] = mapped_column(sa.String(32))

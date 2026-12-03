@@ -252,6 +252,7 @@ export interface User {
   ci_agent_provider: string;
   ci_agent_effort: ReasoningEffort;
   ci_agent_model: string;
+  chat_start_llm_account_id: string | null;
   llm_compact_on_switch: boolean;
   /** Раздел 14.4: лимит параллельных задач, задаёт администратор (1–50). */
   max_parallel_tasks: number;

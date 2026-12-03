@@ -6,21 +6,23 @@ import os
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
+from api.tasks.commands import CommandResponse
 from app_logging.config import get_logger
 from db.models.chats import Chat, ChatMessage, SlackConnection, SlackMetadata
 from db.models.users import User
 from db.session import get_session
 from services import chats
 from services.chat_generation import queue_generation
+from services.chat_prompts import chat_commands, chat_variables, render_chat_prompt
 from services.errors import NotFoundError, ValidationError
 from services.slack_delivery import resolve_delivery, send_slack_draft
 from services.slack_events import chat_artifact_dir
@@ -48,6 +50,8 @@ class ChatResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
     title: str
+    hidden: bool = False
+    hidden_at: datetime | None = None
     draft: str
     created_at: datetime
     updated_at: datetime
@@ -55,8 +59,10 @@ class ChatResponse(BaseModel):
     slack_channel_id: str | None
     slack_thread_ts: str | None
     generation_status: str
+    generation_mode: str = "draft"
     generation_error: str | None
     generation_next_attempt_at: datetime | None
+    llm_account_id: uuid.UUID | None = None
     repository_versions: list[dict[str, str]]
     delivery_status: str | None
     delivery_error: str | None
@@ -83,6 +89,10 @@ class MessageResponse(BaseModel):
     author_name: str | None = None
     author_avatar_url: str | None = None
     content_parts: list[MessageTextPart] = Field(default_factory=list)
+    local_prompt: str | None = None
+    local_status: str | None = None
+    local_error: str | None = None
+    rendered_prompt: str | None = None
     created_at: datetime
     attachments: list[dict[str, str]]
     deleted: bool
@@ -107,6 +117,7 @@ class ResolveDeliveryRequest(BaseModel):
 
 
 class GenerateRequest(BaseModel):
+    mode: Literal["draft", "discussion"] = "draft"
     prompt: str = Field(default="", max_length=100000)
 
 
@@ -116,8 +127,10 @@ class LocalMessageRequest(BaseModel):
 
 
 @router.get("", response_model=list[ChatResponse])
-async def list_chats(db: Db, user: CurrentUser, search: str = "") -> list[Chat]:
-    return await chats.list_chats(db, user=user, search=search)
+async def list_chats(
+    db: Db, user: CurrentUser, search: str = "", include_hidden: bool = False
+) -> list[Chat]:
+    return await chats.list_chats(db, user=user, search=search, include_hidden=include_hidden)
 
 
 @router.post("", response_model=ChatResponse, status_code=201)
@@ -133,10 +146,51 @@ async def get_chat(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> Chat:
     return await chats.get_chat(db, user=user, chat_id=chat_id)
 
 
+class ChatVisibilityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hidden: bool
+
+
+@router.put("/{chat_id}/visibility", response_model=ChatResponse)
+async def update_chat_visibility(
+    chat_id: uuid.UUID, body: ChatVisibilityRequest, db: Db, user: CurrentUser
+) -> Chat:
+    return await chats.set_visibility(db, user=user, chat_id=chat_id, hidden=body.hidden)
+
+
 class MentionUserResponse(BaseModel):
     user_id: str
     name: str
     avatar_url: str | None = None
+
+
+class ChatPromptPreviewRequest(BaseModel):
+    text: str = Field(max_length=100000)
+
+
+@router.get("/{chat_id}/commands", response_model=list[CommandResponse])
+async def get_chat_commands(
+    chat_id: uuid.UUID, db: Db, user: CurrentUser, prefix: str = Query(default="", max_length=65)
+) -> list[CommandResponse]:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    return [
+        CommandResponse.model_validate(row)
+        for row in await chat_commands(db, chat=chat, prefix=prefix)
+    ]
+
+
+@router.get("/{chat_id}/prompt/variables")
+async def get_chat_variables(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> list[dict[str, str]]:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    return await chat_variables(db, chat=chat)
+
+
+@router.post("/{chat_id}/prompt/preview")
+async def preview_chat_prompt(
+    chat_id: uuid.UUID, body: ChatPromptPreviewRequest, db: Db, user: CurrentUser
+) -> dict[str, str]:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    return {"rendered_text": (await render_chat_prompt(db, chat=chat, text=body.text)).display}
 
 
 @router.get("/{chat_id}/mention-users", response_model=list[MentionUserResponse])
@@ -292,7 +346,9 @@ async def save_draft(chat_id: uuid.UUID, body: DraftRequest, db: Db, user: Curre
 
 @router.post("/{chat_id}/generate", response_model=ChatResponse, status_code=202)
 async def generate(chat_id: uuid.UUID, body: GenerateRequest, db: Db, user: CurrentUser) -> Chat:
-    chat = await queue_generation(db, user=user, chat_id=chat_id, prompt=body.prompt)
+    chat = await queue_generation(
+        db, user=user, chat_id=chat_id, prompt=body.prompt, mode=body.mode
+    )
     from tasks.chat_generation import generate_chat_reply
 
     try:

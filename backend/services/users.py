@@ -16,6 +16,7 @@ from db.models.enums import AppLogLevel, ReasoningEffort, UserRole
 from db.models.logs import AppLog
 from db.models.users import AllowedEmail, User
 from db.queries.users import deactivate_user
+from services.access import ensure_llm_account_of_owner
 from services.errors import ConflictError
 from services.ssh_keys import parse_public_key
 
@@ -34,6 +35,25 @@ async def set_ssh_public_key(db_session: AsyncSession, *, user: User, public_key
     user.ssh_public_key = parse_public_key(public_key).to_authorized_keys_line()
     # Раздел 16.2: давность использования считается заново для нового ключа.
     user.ssh_key_last_used_at = None
+    await db_session.commit()
+    await db_session.refresh(user)
+    return user
+
+
+async def set_chat_start_llm_account(
+    db_session: AsyncSession,
+    *,
+    user: User,
+    account_id: uuid.UUID | None,
+) -> User:
+    if account_id is not None:
+        await ensure_llm_account_of_owner(
+            db_session,
+            account_id,
+            owner_id=user.id,
+            require_active=account_id != user.chat_start_llm_account_id,
+        )
+    user.chat_start_llm_account_id = account_id
     await db_session.commit()
     await db_session.refresh(user)
     return user

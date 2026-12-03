@@ -112,6 +112,12 @@ async def _save_message(
     timestamp = _timestamp(ts)
     if timestamp is None or not isinstance(ts, str):
         return False
+    # Проверяем исходное время сообщения до чтения/скачивания вложений.
+    # Поздняя правка или повтор события не должны восстанавливать очищенный текст.
+    if chat.history_cleared_at is not None and timestamp <= Decimal(
+        str(chat.history_cleared_at.timestamp())
+    ):
+        return False
     text = item.get("text")
     author = _id(item.get("user")) or _id(item.get("bot_id")) or "Slack"
     edited = item.get("edited")
@@ -180,8 +186,60 @@ async def _save_message(
     return result is not None or reactions_changed
 
 
+async def _show_after_personal_mention(
+    db: AsyncSession,
+    *,
+    chat: Chat,
+    connection: SlackConnection,
+    event: dict[str, Any],
+    item: dict[str, Any],
+    previous_text: str | None,
+) -> None:
+    text = item.get("text")
+    if not isinstance(text, str) or not _mentioned(text, connection.slack_user_id):
+        return
+    edited = item.get("edited")
+    revision = (
+        (
+            _timestamp(event.get("event_ts"))
+            or (_timestamp(edited.get("ts")) if isinstance(edited, dict) else None)
+            or _timestamp(item.get("ts"))
+        )
+        if event.get("subtype") == "message_changed"
+        else _timestamp(item.get("ts"))
+    )
+    assert chat.hidden_at is not None
+    if revision is None or revision <= Decimal(str(chat.hidden_at.timestamp())):
+        return
+    if event.get("subtype") == "message_changed":
+        previous = event.get("previous_message")
+        previous_text = previous.get("text") if isinstance(previous, dict) else previous_text
+        if not isinstance(previous_text, str) or _mentioned(
+            previous_text, connection.slack_user_id
+        ):
+            return
+    # A delayed edit cannot reveal a chat using content superseded by a newer revision or deletion.
+    current = await db.execute(
+        sa.select(ChatMessage.content, ChatMessage.slack_revision, ChatMessage.deleted).where(
+            ChatMessage.chat_id == chat.id,
+            ChatMessage.slack_ts == item.get("ts"),
+        )
+    )
+    row = current.first()
+    if row is None or row.deleted or row.content != text:
+        return
+    if row.slack_revision is not None and row.slack_revision > revision:
+        return
+    chat.hidden = False
+
+
 async def process_event(
-    db: AsyncSession, client: SlackClient, *, connection: SlackConnection, payload: dict[str, Any]
+    db: AsyncSession,
+    client: SlackClient,
+    *,
+    connection: SlackConnection,
+    payload: dict[str, Any],
+    from_history: bool = False,
 ) -> None:
     event = payload.get("event")
     if not isinstance(event, dict):
@@ -192,7 +250,14 @@ async def process_event(
     if event.get("type") != "message":
         return
     subtype = event.get("subtype")
-    if subtype not in (None, "file_share", "message_changed", "message_deleted"):
+    if subtype not in (
+        None,
+        "file_share",
+        "bot_message",
+        "thread_broadcast",
+        "message_changed",
+        "message_deleted",
+    ):
         return
     channel = _id(event.get("channel"))
     if channel is None:
@@ -320,8 +385,16 @@ async def process_event(
                 if direct
                 else await client.messages(channel, thread_ts=thread_key)
             )
-            for historic in history:
+            for historic in sorted(history, key=lambda row: str(row.get("ts", ""))):
                 await _save_message(db, client, chat, historic, include_reactions=True)
+    previous_text = None
+    if not from_history and chat.hidden and subtype == "message_changed":
+        previous_text = await db.scalar(
+            sa.select(ChatMessage.content).where(
+                ChatMessage.chat_id == chat.id,
+                ChatMessage.slack_ts == ts,
+            )
+        )
     changed_message = await _save_message(
         db,
         client,
@@ -329,5 +402,14 @@ async def process_event(
         item,
         revision=event.get("event_ts") if subtype == "message_changed" else None,
     )
+    if not from_history and chat.hidden and chat.hidden_at is not None:
+        await _show_after_personal_mention(
+            db,
+            chat=chat,
+            connection=connection,
+            event=event,
+            item=item,
+            previous_text=previous_text,
+        )
     if created or changed_message:
         chat.updated_at = datetime.now(UTC)

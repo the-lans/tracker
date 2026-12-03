@@ -45,7 +45,7 @@ function AgentPromptEditor({ item, onClose }: { item: AgentPrompt; onClose: () =
     }}>
       <PromptBadges item={item} />
       <p className="text-small text-text-2">{item.description}</p>
-      <p className="text-caption text-text-3">Тип задан назначением сообщения и не меняется. Изменения применятся при следующем создании или восстановлении сессии.</p>
+      <p className="text-caption text-text-3">Тип задан назначением сообщения и не меняется. Изменения применятся при следующем создании или восстановлении сессии. Для ответа в чате — при следующем запуске «Сформировать ответ».</p>
       <div>
         <Label htmlFor="agent-prompt-text" required>Текст сообщения</Label>
         <Textarea id="agent-prompt-text" value={text} onChange={(event) => setText(event.target.value)}

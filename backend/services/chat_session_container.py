@@ -29,9 +29,10 @@ def chat_config_dir(chat_id: uuid.UUID) -> Path:
     return directory
 
 
-def chat_workdir(chat_id: uuid.UUID) -> Path:
+def chat_workdir(chat_id: uuid.UUID, *, create: bool = True) -> Path:
     directory = resolve_repos_root() / "chat-project" / "workspaces" / str(chat_id)
-    directory.mkdir(parents=True, exist_ok=True)
+    if create:
+        directory.mkdir(parents=True, exist_ok=True)
     return directory
 
 

@@ -41,14 +41,19 @@ async def _sync_contents(
         if channel_id is None:
             continue
         channel_type = "mpim" if channel.get("is_mpim") else "im"
-        for message in await direct_history(client, channel_id, oldest=f"{oldest:.6f}"):
+        for message in sorted(
+            await direct_history(client, channel_id, oldest=f"{oldest:.6f}"),
+            key=lambda row: str(row.get("ts", "")),
+        ):
             event = {
                 **message,
                 "type": "message",
                 "channel": channel_id,
                 "channel_type": channel_type,
             }
-            await process_event(db, client, connection=connection, payload={"event": event})
+            await process_event(
+                db, client, connection=connection, payload={"event": event}, from_history=True
+            )
             await db.commit()
     search_from = (since - _OVERLAP - timedelta(days=1)).date().isoformat()
     for message in await client.search_mentions(connection.slack_user_id, after_date=search_from):
@@ -76,7 +81,9 @@ async def _sync_contents(
             else "channel"
         )
         event = {**message, "type": "message", "channel": channel_id, "channel_type": channel_type}
-        await process_event(db, client, connection=connection, payload={"event": event})
+        await process_event(
+            db, client, connection=connection, payload={"event": event}, from_history=True
+        )
         await db.commit()
     # Повторное чтение уже привязанных тредов также подхватывает пропущенные правки.
     bound = list(
@@ -104,7 +111,7 @@ async def _sync_contents(
             else await direct_history(client, chat.slack_channel_id)
         )
         changed = False
-        for item in messages:
+        for item in sorted(messages, key=lambda row: str(row.get("ts", ""))):
             changed = await _save_message(db, client, chat, item, include_reactions=True) or changed
         # При потере события удаления повторное чтение полного обсуждения
         # выявляет сообщения, которых Slack больше не возвращает. Не называем

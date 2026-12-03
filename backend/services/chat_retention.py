@@ -76,9 +76,32 @@ async def purge_old_chats(db: AsyncSession, *, now: datetime) -> tuple[int, int]
             _remove_directory(resolve_sessions_root() / "chats" / str(chat.id))
             _remove_directory(project_root() / "workspaces" / str(chat.id))
             _remove_directory(project_root() / "snapshots" / str(chat.id))
-            await db.delete(chat)
+            if chat.hidden:
+                # Оставляем личную привязку и видимость, но не старый текст и контекст сессии.
+                await db.execute(sa.delete(ChatMessage).where(ChatMessage.chat_id == chat.id))
+                await db.execute(
+                    sa.update(Chat)
+                    .where(Chat.id == chat.id)
+                    .values(
+                        history_cleared_at=now,
+                        session_id=None,
+                        generation_id=None,
+                        generation_prompt=None,
+                        generation_input_encrypted=None,
+                        generation_error=None,
+                        generation_status="idle",
+                        generation_next_attempt_at=None,
+                        delivery_status=None,
+                        delivery_text=None,
+                        delivery_error=None,
+                        repository_versions=[],
+                        updated_at=Chat.updated_at,
+                    )
+                )
+            else:
+                await db.delete(chat)
+                chats_removed += 1
             await db.commit()
-            chats_removed += 1
             continue
         if chat.updated_at < now - timedelta(days=artifact_days):
             root = chat_artifact_dir(chat.id)

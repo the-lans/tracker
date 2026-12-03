@@ -59,6 +59,20 @@ TASK_FIELDS = frozenset(
     },
 )
 
+# У библиотеки могут быть промпты, предназначенные только для чатов.
+CHAT_FIELDS = frozenset(
+    {
+        "id",
+        "title",
+        "draft",
+        "slack_team_id",
+        "slack_channel_id",
+        "slack_thread_ts",
+        "repos_path",
+        "artifacts_path",
+    }
+)
+
 # {{session.*}} — единственная переменная раздела 5.
 SESSION_FIELDS = frozenset({"id"})
 
@@ -111,7 +125,12 @@ def validate_template_variables(
     параметризующего ``{{node.llm_output_last_n}}`` (см. ``db/models/pipelines.py``).
     """
     for namespace, field in VARIABLE_PATTERN.findall(template):
-        if namespace == "task":
+        if namespace == "chat":
+            if scope is not RenderScope.LIBRARY or field not in CHAT_FIELDS:
+                raise ValidationError(
+                    f"Переменная {{{{chat.{field}}}}} недоступна в этом контексте"
+                )
+        elif namespace == "task":
             if field not in TASK_FIELDS:
                 raise ValidationError(f"Неизвестная переменная {{{{task.{field}}}}}")
         elif namespace == "session":

@@ -1,6 +1,9 @@
 import { useRef, useState } from "react";
 import { Eye, MessageSquarePlus, Send } from "lucide-react";
 import { toast } from "sonner";
+import { PromptCommandMenu } from "@/components/common/inputs/PromptCommandMenu";
+import { ExpandableComposer } from "@/components/common/inputs/ExpandableComposer";
+import { ComposerPanel } from "@/components/common/inputs/ComposerPanel";
 import { ResizableTextarea } from "@/components/common/inputs/ResizableTextarea";
 import { Button } from "@/components/ui/button";
 import { useManualQueue, useSubmitFreeformPrompt } from "@/hooks/useTasks";
@@ -135,7 +138,7 @@ export function Composer({
   }
 
   return (
-    <div className={`border-t border-border bg-surface px-3.5 pb-3.5 ${queueSummary.shown ? "pt-1 md:pt-2" : "pt-3.5"} short:sticky short:bottom-0 short:z-10 short:px-3 short:py-1.5`}>
+    <ComposerPanel className={`px-3.5 pb-3.5 ${queueSummary.shown ? "pt-1 md:pt-2" : "pt-3.5"} short:sticky short:bottom-0 short:z-10 short:px-3 short:py-1.5`}>
       {queueSummary.shown && <QueueInjectBar taskId={taskId} taskStatus={taskStatus} summary={queueSummary} />}
       {manualRequestsClosed && acceptsRequests ? (
         <p className="rounded-lg bg-surface-2 px-3 py-2.5 text-note text-text-3">
@@ -161,16 +164,10 @@ export function Composer({
           <MessageSquarePlus className="size-3.5 shrink-0" />
           Свободный промт доступен, пока сессия задачи активна
         </div>
-      ) : !open ? (
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          className="flex touch-target w-full items-center gap-2 rounded-lg bg-surface-2 px-3 py-2.5 text-left text-note text-text-3 short:py-1"
-        >
-          <MessageSquarePlus className="size-3.5 shrink-0" />
-          {refining ? "Сообщение агенту — обсудить задачу до запуска" : "Свободный промт — задать вопрос сессии в любой момент"}
-        </button>
       ) : (
+        <ExpandableComposer label={refining ? "Сообщение агенту — обсудить задачу до запуска" : "Свободный промт — задать вопрос сессии в любой момент"}
+          triggerLabel={refining ? "Сообщение агенту — обсудить задачу до запуска" : "Свободный промт — задать вопрос сессии в любой момент"}
+          preview={text} open={open} onOpenChange={setOpen}>
         <div className="flex flex-col gap-2">
           {previewText !== null && (
             <div className="whitespace-pre-wrap rounded-lg border border-border bg-surface-2 px-3 py-2 text-note text-text-2">
@@ -181,31 +178,18 @@ export function Composer({
             </div>
           )}
           {!llmAvailable && <p className="text-small text-text-3">{NO_LLM_ACCOUNT} — доступны только команды-скрипты.</p>}
-          {showCommands && <div id="task-command-options" role="listbox" aria-label="Команды библиотеки"
-            className="max-h-60 overflow-y-auto rounded-md border border-border bg-surface">
-            {commandsError && <p className="p-3 text-small text-text-3">Не удалось загрузить команды. Можно повторить поиск или отправку.</p>}
-            {commandsLoading && <p className="p-3 text-small text-text-3">Загрузка команд…</p>}
-            {!commandsError && !commandsLoading && commands.length === 0 && <p className="p-3 text-small text-text-3">Нет подходящих команд библиотеки.</p>}
-            {commands.map((command, index) => <button key={command.id} type="button" role="option"
-              id={`task-command-${index}`} aria-selected={index === selectedIndex}
-              className={`flex w-full flex-col p-3 text-left ${index === selectedIndex ? "bg-surface-2" : ""}`}
-              onMouseDown={(event) => event.preventDefault()} onClick={() => chooseCommand(command)}>
-              <span className="font-bold">/{command.slash_name} <span className="font-normal text-text-3">{command.argument_hint}</span></span>
-              <span className="text-small text-text-3">{command.node_type === "script" ? "Скрипт" : "Промт"} · {command.description || command.name}</span>
-            </button>)}
-            {commands.length === 50 && <p className="p-3 text-small text-text-3">Показаны первые 50 команд. Уточните имя.</p>}
-          </div>}
+          {showCommands && <PromptCommandMenu id="task-command-options" commands={commands}
+            selected={selectedIndex} loading={commandsLoading} error={commandsError} onChoose={chooseCommand} />}
           {unknownCommand && llmAvailable && <Button variant="secondary" onClick={() => handleSend(true)}
             disabled={submitFreeform.isPending}>Отправить напрямую агенту</Button>}
           <div className="flex items-end gap-2">
             <div className="relative min-w-0 flex-1">
             <ResizableTextarea
-              autoFocus
               ref={fieldRef}
               aria-label="Промт или команда"
               aria-autocomplete="list"
               aria-controls={showCommands ? "task-command-options" : undefined}
-              aria-activedescendant={showCommands && commands[selectedIndex] ? `task-command-${selectedIndex}` : undefined}
+              aria-activedescendant={showCommands && commands[selectedIndex] ? `task-command-options-${selectedIndex}` : undefined}
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing) return;
                 if (mobile && event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey) return;
@@ -260,7 +244,8 @@ export function Composer({
             </div>
           </div>
         </div>
+        </ExpandableComposer>
       )}
-    </div>
+    </ComposerPanel>
   );
 }

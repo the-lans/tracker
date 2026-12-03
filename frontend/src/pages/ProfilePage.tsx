@@ -9,6 +9,7 @@ import { JiraConnectionCard } from "@/components/profile/JiraConnectionCard";
 import { SlackConnectionCard } from "@/components/profile/SlackConnectionCard";
 import { TwgConnectionCard } from "@/components/profile/TwgConnectionCard";
 import { LlmCompactSwitchCard } from "@/components/profile/LlmCompactSwitchCard";
+import { ChatStartAccountCard } from "@/components/profile/ChatStartAccountCard";
 import { CiAgentModelCard } from "@/components/profile/CiAgentModelCard";
 import { LlmThresholdsCard } from "@/components/profile/LlmThresholdsCard";
 import { Card } from "@/components/ui/card";
@@ -66,6 +67,7 @@ export function ProfilePage() {
       label: "Настройки агента",
       content: (
         <div className="flex max-w-lg flex-col gap-4">
+          <ChatStartAccountCard />
           <LlmThresholdsCard />
           <LlmCompactSwitchCard />
           <CiAgentModelCard />

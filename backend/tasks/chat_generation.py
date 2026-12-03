@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
 
-from db.models.chats import Chat
+from db.models.chats import Chat, ChatMessage
 from db.session import async_session_factory
 from services.chat_generation import execute_generation
 from services.errors import ServiceUnavailableError
@@ -52,6 +52,16 @@ async def recover_chat_generations() -> None:
                 generation_error="Воркер генерации потерял связь",
                 generation_started_at=None,
             )
+        )
+        await db.execute(
+            sa.update(ChatMessage)
+            .where(
+                ChatMessage.id.in_(
+                    sa.select(Chat.generation_id).where(Chat.generation_status == "failed")
+                ),
+                ChatMessage.local_status.in_(("queued", "running", "awaiting_limit")),
+            )
+            .values(local_status="failed", local_error="Воркер генерации потерял связь")
         )
         ready = (
             await db.execute(

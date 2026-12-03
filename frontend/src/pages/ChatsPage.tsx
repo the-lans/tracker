@@ -1,6 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Hash, MessageCircle, MessagesSquare, Save, Send, Sparkles, Plus, MessageSquarePlus, Check, X } from "lucide-react";
+import { Braces, Eye, Hash, MessageCircle, MessagesSquare, Save, Send, Sparkles, Plus, MessageSquarePlus, Check, X } from "lucide-react";
+import { ChatPromptInput, type ChatPromptControls } from "@/components/chats/ChatPromptInput";
+import { LocalDiscussion } from "@/components/chats/LocalDiscussion";
+import { LlmAccountBadge } from "@/components/common/feedback/LlmAccountBadge";
+import { VisibilityButton } from "@/components/common/actions/VisibilityButton";
+import { Switch } from "@/components/ui/switch";
 import { FullscreenButton } from "@/components/common/actions/FullscreenButton";
 import { useStickToBottom } from "@/hooks/useStickToBottom";
 import { ScrollToBottomButton } from "@/components/common/navigation/ScrollToBottomButton";
@@ -11,7 +16,10 @@ import { previewKindOf, canOpenInNewTab } from "@/lib/artifactPreview";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { ResizableTextarea, TEXTAREA_MIN_HEIGHT } from "@/components/common/inputs/ResizableTextarea";
 import { MentionTextarea } from "@/components/common/inputs/MentionTextarea";
-import type { MentionUser } from "@/lib/mentionEditor";
+import { mentionEditor, type MentionUser } from "@/lib/mentionEditor";
+import { ExpandableComposer } from "@/components/common/inputs/ExpandableComposer";
+import { ComposerPanel } from "@/components/common/inputs/ComposerPanel";
+import { FieldActions, FieldActionButton } from "@/components/common/inputs/FieldActions";
 import { SearchInput } from "@/components/common/inputs/SearchInput";
 import { UserAvatar } from "@/components/common/avatar/UserAvatar";
 import { Badge } from "@/components/ui/badge";
@@ -29,10 +37,13 @@ import { PAGE_BODY, PAGE_ROOT } from "@/styles/classes";
 interface Chat {
   id: string;
   title: string;
+  hidden?: boolean;
   draft: string;
+  llm_account_id?: string | null;
   slack_team_id: string | null;
   slack_thread_ts: string | null;
   generation_status: string;
+  generation_mode?: "draft" | "discussion";
   generation_error: string | null;
   generation_next_attempt_at: string | null;
   delivery_status: string | null;
@@ -40,7 +51,7 @@ interface Chat {
   repository_versions: { repository_id: string; name: string; commit: string }[];
 }
 interface Attachment { id: string; name: string; path: string; status: string; error?: string }
-interface Message { id: string; author: string; author_name?: string | null; author_avatar_url?: string | null; content: string; content_parts?: MessageTextPart[]; attachments: Attachment[]; deleted: boolean; reactions?: MessageReaction[] }
+interface Message { id: string; author: string; author_name?: string | null; author_avatar_url?: string | null; content: string; content_parts?: MessageTextPart[]; local_prompt?: string | null; local_status?: string | null; local_error?: string | null; rendered_prompt?: string | null; attachments: Attachment[]; deleted: boolean; reactions?: MessageReaction[] }
 interface OutputFile { path: string; name: string }
 const ACTIVE = ["queued", "running", "awaiting_limit"];
 const textareaClass = "min-h-28 w-full rounded-md border border-border bg-surface p-3 text-text disabled:opacity-60";
@@ -57,15 +68,17 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, messages, children
   const showJump = awayFromBottom || hasUnseen;
   const composer = children(fixedComposer || (fullscreen && following) ? "top" : "bottom");
   return (
-    <div className={cn("flex min-h-0 min-w-0 flex-col", fullscreen ? "flex-1" : "gap-4")}>
+    <div className={cn("flex min-h-0 min-w-0 flex-col", fullscreen && "flex-1")}>
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div ref={ref} onScroll={onScroll} role="region" aria-label="История сообщений"
-          tabIndex={0} className={cn("overflow-y-auto overscroll-contain [overflow-anchor:none]",
-            fullscreen ? "min-h-0 flex-1" : "max-h-[70dvh] min-h-24 pr-1 lg:max-h-[50dvh] lg:pr-2")}>
+          tabIndex={0} className={cn("overflow-y-auto [overflow-anchor:none]",
+            fullscreen ? "min-h-0 flex-1 overscroll-contain" : "overscroll-y-auto h-[65dvh] min-h-64 max-h-[48rem] pr-1 lg:pr-2")}>
           <div ref={contentRef} className={cn(fullscreen && "flex min-h-full flex-col")}>
             <div className={cn("divide-y divide-border", fullscreen && "grow shrink-0 px-3 py-3 lg:px-5")}>
               {messages?.length === 0 && <p>Сообщений пока нет</p>}
-          {messages?.map((message) => (
+          {messages?.map((message) => message.local_prompt !== undefined && message.local_prompt !== null ? (
+            <div key={message.id} className="min-w-0 py-3"><LocalDiscussion message={message} /></div>
+          ) : (
             <div key={message.id} className="min-w-0 py-3 first:pt-0">
               <div className="mb-2 flex min-w-0 items-center gap-2.5">
                 <UserAvatar name={message.author_name || message.author} imageUrl={message.author_avatar_url} />
@@ -102,7 +115,9 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, messages, children
   );
 }
 
-function ChatDetail({ chatId }: { chatId: string }) {
+function ChatDetail({ chatId, onVisibilityChange, visibilityPending }: {
+  chatId: string; onVisibilityChange: (id: string, hidden: boolean) => void; visibilityPending: boolean;
+}) {
   const queryClient = useQueryClient();
   const [fullscreen, setFullscreen] = useState(false);
   const desktop = useMediaQuery("(min-width: 1024px)");
@@ -122,12 +137,12 @@ function ChatDetail({ chatId }: { chatId: string }) {
   const chat = useQuery({
     queryKey: ["chat", chatId],
     queryFn: () => api.get<Chat>(`/chats/${chatId}`),
-    refetchInterval: (query) => ACTIVE.includes(query.state.data?.generation_status ?? "") ? 2000 : false,
+    refetchInterval: (query) => ACTIVE.includes(query.state.data?.generation_status ?? "") ? 2000 : 10000,
   });
   const messages = useQuery({
     queryKey: ["chat", chatId, "messages"],
     queryFn: () => api.get<Message[]>(`/chats/${chatId}/messages`),
-    refetchInterval: 10000,
+    refetchInterval: () => ACTIVE.includes(chat.data?.generation_status ?? "") ? 2000 : 10000,
   });
   const outputs = useQuery({
     queryKey: ["chat", chatId, "outputs"],
@@ -147,18 +162,26 @@ function ChatDetail({ chatId }: { chatId: string }) {
   const [draft, setDraft] = useState("");
   const [dirty, setDirty] = useState(false);
   const [prompt, setPrompt] = useState("");
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [variablesOpen, setVariablesOpen] = useState(false);
+  const promptControls = useRef<ChatPromptControls>(null);
+  const [draftOpen, setDraftOpen] = useState(false);
   const [incoming, setIncoming] = useState("");
   const previousStatus = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!chat.data) return;
     const finished = previousStatus.current !== undefined
       && ACTIVE.includes(previousStatus.current) && !ACTIVE.includes(chat.data.generation_status);
-    if (!dirty || finished) {
+    if (finished) {
+      void queryClient.invalidateQueries({ queryKey: ["chat", chatId, "messages"] });
+    }
+    const discussionFinished = chat.data.generation_mode === "discussion";
+    if (!dirty || (finished && !discussionFinished)) {
       setDraft(chat.data.draft);
-      if (finished) setDirty(false);
+      if (finished && !discussionFinished) setDirty(false);
     }
     previousStatus.current = chat.data.generation_status;
-  }, [chat.data, dirty]);
+  }, [chat.data, dirty, chatId, queryClient]);
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ["chat", chatId] });
     void queryClient.invalidateQueries({ queryKey: ["chats"] });
@@ -176,12 +199,21 @@ function ChatDetail({ chatId }: { chatId: string }) {
     onSuccess: (updated) => { setDirty(false); queryClient.setQueryData(["chat", chatId], updated); refresh(); },
     onError: toastError("Не удалось начать генерацию"),
   });
+  const discuss = useMutation({
+    mutationFn: () => api.post<Chat>(`/chats/${chatId}/generate`, { prompt, mode: "discussion" }),
+    onSuccess: (updated) => { setPrompt(""); setPromptOpen(false); queryClient.setQueryData(["chat", chatId], updated); refresh(); },
+    onError: toastError("Не удалось отправить промпт в локальное обсуждение"),
+  });
   const send = useMutation({
     mutationFn: async () => {
       if (dirty) await api.put(`/chats/${chatId}/draft`, { draft });
       return api.post<Message>(`/chats/${chatId}/send`);
     },
-    onSuccess: () => { setDraft(""); setDirty(false); refresh(); },
+    onSuccess: async () => {
+      await queryClient.cancelQueries({ queryKey: ["chat", chatId], exact: true });
+      queryClient.setQueryData<Chat>(["chat", chatId], (current) => current ? { ...current, draft: "" } : current);
+      setDraft(""); setDraftOpen(false); setDirty(false); refresh();
+    },
     onError: (error) => { toastError("Не удалось отправить сообщение")(error); refresh(); },
   });
   const resolve = useMutation({
@@ -198,23 +230,32 @@ function ChatDetail({ chatId }: { chatId: string }) {
   if (!chat.data) return <p role="status">Загрузка чата…</p>;
   const active = ACTIVE.includes(chat.data.generation_status);
   const uncertain = ["sending", "unknown"].includes(chat.data.delivery_status ?? "");
-  const busy = active || uncertain || save.isPending || generate.isPending || send.isPending;
+  const busy = active || uncertain || save.isPending || generate.isPending || discuss.isPending || send.isPending;
   return (
     <Card role="region" aria-label="Переписка" className={cn("flex min-w-0 flex-col gap-4 p-3 lg:p-4",
       fullscreen && "fixed inset-0 z-40 h-dvh gap-0 rounded-none border-0 bg-surface p-0 lg:p-0")}>
       <div className={cn("flex items-center gap-3", fullscreen && "shrink-0 border-b border-border px-3 py-1 lg:px-4")}>
         <h2 className="min-w-0 break-words text-body-lg font-semibold leading-snug" title={chat.data.title}>{chat.data.title}</h2>
+        {chat.data.hidden && <>
+          <Badge tone="neutral">Скрытый чат</Badge>
+          <VisibilityButton isHidden label="Вернуть чат в список" disabled={visibilityPending}
+            onClick={() => onVisibilityChange(chatId, false)} />
+        </>}
         <FullscreenButton fullscreen={fullscreen} onClick={() => setFullscreen((prev) => !prev)} className="size-7 min-h-0! min-w-0!" />
       </div>
       {messages.isError && <p role="alert">Не удалось загрузить сообщения</p>}
       <ChatMessageFeed chatId={chatId} fullscreen={fullscreen} fixedComposer={syncComposerHeight} messages={messages.data}>
       {(resizePosition) => (
-      <div className={cn("flex flex-col gap-4", fullscreen && "gap-2 border-t border-border p-3 lg:p-4")}>
-      {!chat.data.slack_team_id && <div className="flex flex-col gap-2">
-        <Label htmlFor="chat-incoming">Сообщение собеседника</Label>
-        <ResizableTextarea resizePosition={resizePosition} resizeLabel="Изменить высоту сообщения собеседника" id="chat-incoming" value={incoming} onChange={(event) => setIncoming(event.target.value)} className={textareaClass} />
-        <Button className="self-start" variant="secondary" disabled={!incoming.trim() || addMessage.isPending} onClick={() => addMessage.mutate()}><MessageSquarePlus aria-hidden="true" /> Добавить сообщение</Button>
-      </div>}
+      <ComposerPanel className={cn("flex flex-col gap-4 p-3 lg:p-4",
+        fullscreen ? "gap-2" : "-mx-3 -mb-3 rounded-b-lg lg:-mx-4 lg:-mb-4")}>
+      {!chat.data.slack_team_id && <FieldActions resizePosition={resizePosition} actions={
+        <FieldActionButton label="Добавить сообщение" icon={<MessageSquarePlus aria-hidden="true" />} variant="secondary"
+          disabled={!incoming.trim() || addMessage.isPending} onClick={() => addMessage.mutate()} />
+      }>
+        <ResizableTextarea resizePosition={resizePosition} resizeLabel="Изменить высоту сообщения собеседника"
+          id="chat-incoming" aria-label="Сообщение собеседника" placeholder="Сообщение собеседника"
+          value={incoming} onChange={(event) => setIncoming(event.target.value)} className={textareaClass} />
+      </FieldActions>}
       {chat.data.repository_versions.length > 0 && (
         <details><summary>Версии кода для последнего ответа</summary>
           {chat.data.repository_versions.map((repo) => <p key={repo.repository_id} className="break-all">{repo.name}: {repo.commit}</p>)}
@@ -227,17 +268,47 @@ function ChatDetail({ chatId }: { chatId: string }) {
       </div>}
       <div className={cn("grid gap-4", fullscreen && "gap-3 lg:grid-cols-2")}>
       <div className="flex min-w-0 flex-col gap-2">
-      <Label htmlFor="chat-prompt">Промт для ответа</Label>
-      <ResizableTextarea resizePosition={resizePosition} height={syncComposerHeight ? composerHeight : undefined} onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля промпта" id="chat-prompt" placeholder="Оставьте пустым, чтобы подготовить ответ по контексту переписки" value={prompt} onChange={(event) => setPrompt(event.target.value)} disabled={busy} className={cn(textareaClass, fullscreen && "min-h-16")} />
-      <Button size={desktop ? "default" : "compact"} className={cn("self-start", !desktop && "pr-3")} disabled={busy} onClick={() => generate.mutate()}>
-        <Sparkles aria-hidden="true" /> Сформировать ответ
-      </Button>
-      {active && <p role="status">{chat.data.generation_status === "awaiting_limit" ? "Ожидание лимита LLM" : "Ответ формируется…"}</p>}
+      <ExpandableComposer label="Промт для ответа" preview={prompt} open={promptOpen} onOpenChange={setPromptOpen}
+        footer={<button type="button" className="touch-hit inline-flex items-center gap-1 text-caption text-text-3"
+          disabled={busy} aria-expanded={variablesOpen} onClick={() => setVariablesOpen(!variablesOpen)}>
+          <Braces className="size-3" /> Переменные
+        </button>}>
+      <FieldActions resizePosition={resizePosition} actions={<>
+        <FieldActionButton label="Сформировать ответ" icon={<Sparkles aria-hidden="true" />} variant="secondary"
+          disabled={busy} onClick={() => { setDraftOpen(true); generate.mutate(); }} />
+        <FieldActionButton label="Обсудить в чате" icon={<MessageSquarePlus aria-hidden="true" />}
+          disabled={!prompt.trim() || busy} onClick={() => discuss.mutate()}
+          title="Обсудить в чате — локальное обсуждение, не отправляется в Slack" />
+        <FieldActionButton label="Предпросмотр" icon={<Eye aria-hidden="true" />} variant="secondary"
+          disabled={busy} onClick={() => promptControls.current?.preview()} />
+      </>}>
+        <ChatPromptInput ref={promptControls} variablesOpen={variablesOpen} onVariablesOpenChange={setVariablesOpen} chatId={chatId} resizePosition={resizePosition} height={syncComposerHeight ? composerHeight : undefined}
+          onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля промпта"
+          id="chat-prompt" aria-label="Промт для ответа"
+          placeholder="Промт для ответа. /команда аргументы, {{chat.title}}, {{session.id}}. Можно оставить пустым"
+          value={prompt} onValueChange={setPrompt} disabled={busy}
+          className={cn(textareaClass, fullscreen && "min-h-16")} />
+      </FieldActions>
+      </ExpandableComposer>
       {chat.data.generation_status === "failed" && <p role="alert">{chat.data.generation_error ?? "Ошибка генерации"}</p>}
       </div>
       <div className="flex min-w-0 flex-col gap-2">
-      <Label htmlFor="chat-draft">Черновик ответа</Label>
-      <MentionTextarea ownUserId={slackProfile.data?.slack_user_id ?? undefined} users={mentionUsers.data ?? []} resizePosition={resizePosition} height={syncComposerHeight ? composerHeight : undefined} onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля черновика" id="chat-draft" value={draft} onValueChange={(value) => { setDraft(value); setDirty(true); }} disabled={busy} className={cn(textareaClass, fullscreen && "min-h-16")} />
+      <ExpandableComposer label="Черновик ответа" preview={mentionEditor(draft, mentionUsers.data ?? []).text}
+        icon={<Save className="size-3.5 shrink-0" />} open={draftOpen} onOpenChange={setDraftOpen}>
+      <FieldActions resizePosition={resizePosition} actions={<>
+        <FieldActionButton label="Сохранить черновик" icon={<Save aria-hidden="true" />} variant="secondary"
+          disabled={!dirty || busy} onClick={() => save.mutate()} />
+        <FieldActionButton label={chat.data.slack_team_id ? "Отправить в Slack" : "Отправить"}
+          icon={<Send aria-hidden="true" />} disabled={!draft.trim() || busy} onClick={() => send.mutate()} />
+      </>}>
+        <MentionTextarea ownUserId={slackProfile.data?.slack_user_id ?? undefined} users={mentionUsers.data ?? []}
+          resizePosition={resizePosition} height={syncComposerHeight ? composerHeight : undefined}
+          onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля черновика"
+          id="chat-draft" aria-label="Черновик ответа" placeholder="Черновик ответа. Отредактируйте или напишите сообщение"
+          value={draft} onValueChange={(value) => { setDraft(value); setDirty(true); }} disabled={busy}
+          className={cn(textareaClass, fullscreen && "min-h-16")} />
+      </FieldActions>
+      </ExpandableComposer>
       {uncertain && <Card role="alert">
         <p>Результат предыдущей отправки неизвестен. Проверьте переписку в Slack и укажите результат.</p>
         <div className="mt-3 flex flex-wrap gap-2">
@@ -246,35 +317,22 @@ function ChatDetail({ chatId }: { chatId: string }) {
         </div>
       </Card>}
       {chat.data.delivery_status === "failed" && <p role="alert">{chat.data.delivery_error}</p>}
-      <div className={desktop ? "flex flex-wrap gap-2" : "grid grid-cols-2 gap-2"}>
-        <Button size={desktop ? "default" : "compact"} variant="secondary"
-          aria-label="Сохранить черновик" title="Сохранить черновик"
-          disabled={!dirty || busy} onClick={() => save.mutate()}>
-          <Save aria-hidden="true" />
-          {desktop ? "Сохранить черновик" : "Сохранить"}
-        </Button>
-        <Button size={desktop ? "default" : "compact"}
-          aria-label={chat.data.slack_team_id ? "Отправить в Slack" : "Отправить"}
-          title={chat.data.slack_team_id ? "Отправить в Slack" : "Отправить"}
-          disabled={!draft.trim() || busy} onClick={() => send.mutate()}>
-          <Send aria-hidden="true" />
-          {desktop && chat.data.slack_team_id ? "Отправить в Slack" : "Отправить"}
-        </Button>
       </div>
       </div>
-      </div>
-      </div>
+      </ComposerPanel>
       )}
       </ChatMessageFeed>
     </Card>
   );
 }
 
-function ChatListGroup({ title, chats, selected, onSelect }: {
+function ChatListGroup({ title, chats, selected, onSelect, onVisibilityChange, visibilityPending }: {
   title: string;
   chats: Chat[];
   selected: string | null;
   onSelect: (id: string) => void;
+  onVisibilityChange: (id: string, hidden: boolean) => void;
+  visibilityPending: boolean;
 }) {
   return (
     <section aria-label={title} className="flex min-w-0 flex-col gap-1">
@@ -285,13 +343,20 @@ function ChatListGroup({ title, chats, selected, onSelect }: {
       {chats.map((chat) => {
         const Icon = chat.slack_team_id && chat.slack_thread_ts ? Hash : MessageCircle;
         return (
-          <Button key={chat.id} variant="ghost" aria-pressed={selected === chat.id}
-            className={cn("h-auto min-h-11 w-full justify-start whitespace-normal px-2 py-3 text-left font-medium",
-              selected === chat.id && "bg-accent-tint text-accent hover:bg-accent-tint hover:text-accent")}
-            onClick={() => onSelect(chat.id)}>
-            <Icon aria-hidden="true" />
-            <span className="min-w-0 break-words">{chat.title}</span>
-          </Button>
+          <div key={chat.id} className={cn("flex min-w-0 items-center rounded-md",
+            selected === chat.id && "bg-accent-tint")}>
+            <Button variant="ghost" aria-label={chat.title} aria-pressed={selected === chat.id}
+              className={cn("h-auto min-h-11 min-w-0 flex-1 justify-start whitespace-normal px-2 py-3 text-left font-medium",
+                selected === chat.id && "bg-accent-tint text-accent hover:bg-accent-tint hover:text-accent")}
+              onClick={() => onSelect(chat.id)}>
+              <Icon aria-hidden="true" />
+              <span className="min-w-0 break-words">{chat.title}</span>
+            </Button>
+            <VisibilityButton isHidden={chat.hidden ?? false}
+              label={chat.hidden ? `Вернуть чат «${chat.title}» в список` : `Скрыть чат «${chat.title}»`}
+              disabled={visibilityPending} className="shrink-0"
+              onClick={() => onVisibilityChange(chat.id, !chat.hidden)} />
+          </div>
         );
       })}
     </section>
@@ -301,11 +366,26 @@ function ChatListGroup({ title, chats, selected, onSelect }: {
 export function ChatsPage() {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
+  const [showHidden, setShowHidden] = useState(false);
   const [title, setTitle] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const chats = useQuery({
-    queryKey: ["chats", search], queryFn: () => api.get<Chat[]>("/chats", { search }), refetchInterval: 10000,
+  const selectedChat = useQuery({
+    queryKey: ["chat", selected],
+    queryFn: () => api.get<Chat>(`/chats/${selected}`),
+    enabled: selected !== null,
   });
+  const chats = useQuery({
+    queryKey: ["chats", search, showHidden], queryFn: () => api.get<Chat[]>("/chats", { search, include_hidden: showHidden }), refetchInterval: 10000,
+  });
+  const visibility = useMutation({
+    mutationFn: ({ id, hidden }: { id: string; hidden: boolean }) => api.put<Chat>(`/chats/${id}/visibility`, { hidden }),
+    onSuccess: (chat) => {
+      queryClient.setQueryData(["chat", chat.id], chat);
+      void queryClient.invalidateQueries({ queryKey: ["chats"] });
+    },
+    onError: toastError("Не удалось изменить видимость чата"),
+  });
+  const changeVisibility = (id: string, hidden: boolean) => visibility.mutate({ id, hidden });
   const create = useMutation({
     mutationFn: () => api.post<Chat>("/chats", { title }),
     onSuccess: (chat) => { setTitle(""); setSearch(""); setSelected(chat.id); void queryClient.invalidateQueries({ queryKey: ["chats"] }); },
@@ -315,18 +395,24 @@ export function ChatsPage() {
   const channels = (chats.data ?? []).filter((chat) => chat.slack_team_id && chat.slack_thread_ts);
   return (
     <div className={PAGE_ROOT}>
-      <PageHeader title="Чаты" />
+      <PageHeader title="Чаты" actions={selectedChat.data?.llm_account_id
+        ? <LlmAccountBadge accountId={selectedChat.data.llm_account_id} /> : undefined}
+        actionsClassName="min-w-0 max-w-full lg:max-w-[75%]" />
       <div className={cn(PAGE_BODY, "px-3 lg:px-8")}>
         <SearchInput id="chat-search" aria-label="Поиск по чатам" placeholder="Название чата или текст сообщения…" value={search}
           onChange={(event) => setSearch(event.target.value)} onClear={() => setSearch("")} />
+        <div className="mt-3 flex min-h-11 items-center gap-3">
+          <Switch id="show-hidden-chats" checked={showHidden} onCheckedChange={setShowHidden} />
+          <Label htmlFor="show-hidden-chats" className="cursor-pointer text-small text-text-2">Показать скрытые</Label>
+        </div>
         <div className="mt-4 grid min-w-0 items-start gap-4 md:grid-cols-[minmax(180px,280px)_minmax(0,1fr)]">
           <Card className="flex min-w-0 flex-col gap-4 p-2">
             {chats.isError && <p role="alert">Не удалось загрузить чаты</p>}
             {chats.isLoading && <p role="status">Загрузка чатов…</p>}
             {!chats.isLoading && !chats.isError && <>
-              <ChatListGroup title="Личные" chats={personal} selected={selected} onSelect={setSelected} />
+              <ChatListGroup title="Личные" chats={personal} selected={selected} onSelect={setSelected} onVisibilityChange={changeVisibility} visibilityPending={visibility.isPending} />
               <div className="border-t border-border pt-2">
-                <ChatListGroup title="Каналы" chats={channels} selected={selected} onSelect={setSelected} />
+                <ChatListGroup title="Каналы" chats={channels} selected={selected} onSelect={setSelected} onVisibilityChange={changeVisibility} visibilityPending={visibility.isPending} />
               </div>
             </>}
             <details className="border-t border-border px-2 pt-3 pb-2">
@@ -338,7 +424,7 @@ export function ChatsPage() {
               </div>
             </details>
           </Card>
-          {selected ? <ChatDetail key={selected} chatId={selected} /> : <Card>
+          {selected ? <ChatDetail key={selected} chatId={selected} onVisibilityChange={changeVisibility} visibilityPending={visibility.isPending} /> : <Card>
             <EmptyState icon={MessagesSquare} title="Выберите чат"
               hint="Выберите личную переписку или обсуждение в канале из списка." />
           </Card>}

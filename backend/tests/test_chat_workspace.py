@@ -20,20 +20,29 @@ def git(path: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+@pytest.mark.parametrize("branch", ["main", "master", "release/next"])
 async def test_snapshots_remain_at_pinned_commits(
-    tmp_path: Path, db_session: AsyncSession, redis_client: Redis, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    db_session: AsyncSession,
+    redis_client: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+    branch: str,
 ) -> None:
     monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path / "tracker"))
     origin = tmp_path / "origin"
     origin.mkdir()
-    git(origin, "init", "-b", "main")
+    git(origin, "init", "-b", branch)
     git(origin, "config", "user.email", "tester@example.com")
     git(origin, "config", "user.name", "Tester")
     (origin / "code.txt").write_text("первая версия")
     git(origin, "add", "code.txt")
     git(origin, "commit", "-m", "first")
     repository = Repository(
-        id=uuid.uuid4(), name="service", git_url=str(origin), available_for_chats=True
+        id=uuid.uuid4(),
+        name="service",
+        git_url=str(origin),
+        default_branch=branch,
+        available_for_chats=True,
     )
     ignored = Repository(
         id=uuid.uuid4(), name="ignored", git_url=str(origin), available_for_chats=False
@@ -42,6 +51,9 @@ async def test_snapshots_remain_at_pinned_commits(
     await db_session.commit()
     chat_id, first_id, second_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     first = await prepare_snapshot(db_session, redis_client, chat_id=chat_id, run_id=first_id)
+    git(origin, "checkout", "-b", "updated/base")
+    repository.default_branch = "updated/base"
+    await db_session.commit()
     (origin / "code.txt").write_text("вторая версия")
     git(origin, "add", "code.txt")
     git(origin, "commit", "-m", "second")

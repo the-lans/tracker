@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.models.chats import Chat, ChatMessage, SlackConnection, SlackEvent
 from db.models.users import User
 from services.slack_events import process_event
+from services.slack_sync import _sync_contents
 from tasks.slack import process_slack_event
 
 
@@ -326,3 +327,71 @@ async def test_mention_creates_thread_and_later_reply_syncs(
     ).attachments[0]
     assert attachment["status"] == "available"
     assert (tmp_path / "chats" / str(chat.id) / attachment["path"]).read_bytes() == b"attachment"
+
+
+class TestMessageSubtypes:
+    @pytest.mark.parametrize("subtype", ["bot_message", "thread_broadcast"])
+    async def test_imports_and_deduplicates(
+        self, db_session: AsyncSession, current_user: User, subtype: str
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        db_session.add(connection)
+        await db_session.commit()
+        event = {
+            "type": "message",
+            "subtype": subtype,
+            "channel": "D1" if subtype == "bot_message" else "C1",
+            "channel_type": "im" if subtype == "bot_message" else "channel",
+            "thread_ts": "100.000001",
+            "ts": "100.000002",
+            "text": "<@U1> Содержательное сообщение",
+            **({"bot_id": "B1"} if subtype == "bot_message" else {"user": "U2"}),
+        }
+        for _ in range(2):
+            await process_event(
+                db_session, FakeSlack(), connection=connection, payload={"event": event}
+            )  # type: ignore[arg-type]
+            await db_session.commit()
+        chat = await db_session.scalar(sa.select(Chat).where(Chat.user_id == current_user.id))
+        assert chat is not None
+        rows = list(
+            await db_session.scalars(
+                sa.select(ChatMessage).where(
+                    ChatMessage.chat_id == chat.id, ChatMessage.slack_ts == event["ts"]
+                )
+            )
+        )
+        assert len(rows) == 1
+        assert rows[0].content == event["text"]
+        assert rows[0].author == ("B1" if subtype == "bot_message" else "U2")
+
+    async def test_sync_discovers_bot_dialog(
+        self, db_session: AsyncSession, current_user: User
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        db_session.add(connection)
+        await db_session.commit()
+        event = {
+            "type": "message",
+            "subtype": "bot_message",
+            "bot_id": "B1",
+            "ts": "100.000002",
+            "text": "Релиз завершён",
+        }
+
+        class BotSlack(FakeSlack):
+            async def direct_conversations(self) -> list[dict[str, Any]]:
+                return [{"id": "D1"}]
+
+            async def messages(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                return [event]
+
+            async def search_mentions(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                return []
+
+        await _sync_contents(db_session, BotSlack(), connection, datetime.fromtimestamp(99, UTC))  # type: ignore[arg-type]
+        await db_session.commit()
+        chat = await db_session.scalar(sa.select(Chat).where(Chat.user_id == current_user.id))
+        assert chat is not None
+        row = await db_session.scalar(sa.select(ChatMessage).where(ChatMessage.chat_id == chat.id))
+        assert row is not None and row.content == event["text"] and row.author == "B1"
