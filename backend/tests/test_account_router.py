@@ -961,3 +961,69 @@ class TestRateLimitEvent:
 
         await db_session.refresh(account)
         assert account.status is LlmAccountStatus.ACTIVE
+
+
+@pytest.mark.usefixtures("recorded")
+class TestPinnedAccount:
+    async def test_pin_overrides_start_and_balance(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        setup: Setup,
+    ) -> None:
+        other = await setup.account(pct_5h="1", started_ago=timedelta(hours=1))
+        pinned = await setup.account(pct_5h="60", started_ago=timedelta(hours=1))
+        task = await setup.task(other, current=other)
+        await redis_client.set(
+            account_router_module.PINNED_ACCOUNT_KEY.format(task_id=task.id), str(pinned.id)
+        )
+        router = _router(db_session, redis_client, fake_cliproxy, task)
+        plan = await router.plan_turn(effort=None, node_type=None, has_history=True)
+        assert plan.route.account_id == pinned.id
+        assert plan.compact_with is None or plan.compact_with.account_id == pinned.id
+        # Закрепление другой задачи не распространяется на этот запрос.
+        independent = await setup.task(other)
+        assert (
+            await _router(db_session, redis_client, fake_cliproxy, independent).route(
+                effort=None, node_type=None
+            )
+        ).account_id == other.id
+
+    async def test_pin_waits_instead_of_switching(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        setup: Setup,
+    ) -> None:
+        available = await setup.account(pct_5h="1")
+        pinned = await setup.account(pct_5h="95", resets_in=timedelta(hours=1))
+        task = await setup.task(available)
+        await redis_client.set(
+            account_router_module.PINNED_ACCOUNT_KEY.format(task_id=task.id), str(pinned.id)
+        )
+        router = _router(db_session, redis_client, fake_cliproxy, task)
+        with pytest.raises(LlmLimitWaitError):
+            await router.route(effort=None, node_type=None)
+        assert await router.limit_gate() is not None
+
+    async def test_unavailable_model_releases_pin(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        setup: Setup,
+    ) -> None:
+        disabled = await setup.account(status=LlmAccountStatus.DISABLED)
+        disabled.disabled_reason = "Модель недоступна"
+        available = await setup.account()
+        task = await setup.task(disabled, current=disabled)
+        await db_session.commit()
+        key = account_router_module.PINNED_ACCOUNT_KEY.format(task_id=task.id)
+        await redis_client.set(key, str(disabled.id))
+        route = await _router(db_session, redis_client, fake_cliproxy, task).route(
+            effort=None, node_type=None
+        )
+        assert route.account_id == available.id
+        assert not await redis_client.exists(key)

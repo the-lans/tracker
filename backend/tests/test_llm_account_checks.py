@@ -11,11 +11,14 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import sqlalchemy as sa
 
 from db.models.enums import LlmAccountStatus
 from db.models.llm import LlmAccount
+from services.errors import ExternalServiceError
 from services.llm_account_checks import check_llm_accounts, require_login
 from services.llm_account_login import start_login
+from services.llm_accounts import set_account_enabled
 from services.notifications import NotificationEvent
 from tests.cliproxy_support import FakeCliproxy
 from tests.factories import make_llm_account, make_user
@@ -68,8 +71,11 @@ async def _account(
         credential=credential,
         status=status,
     )
+    if provider == "openai":
+        account.default_model = "gpt-6-sol"
     if in_proxy:
-        fake_cliproxy.add_credential(credential)
+        assert account.default_model is not None
+        fake_cliproxy.add_credential(credential, models=[account.default_model])
     return account
 
 
@@ -317,3 +323,105 @@ class TestRequireLogin:
         assert await require_login(db_session, account.id) is changed
 
         assert len(pushes) == int(changed)
+
+
+@pytest.mark.usefixtures("pushes")
+class TestModelAvailability:
+    async def test_missing_model_disables_once(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+    ) -> None:
+        account = await _account(db_session, fake_cliproxy)
+        assert account.cliproxy_credential is not None
+        fake_cliproxy.credentials[account.cliproxy_credential].models = ["another-model"]
+        result = await _check(db_session, redis_client, fake_cliproxy)
+        assert result.disabled == [account.id]
+        assert account.status is LlmAccountStatus.DISABLED
+        assert account.default_model is not None and account.disabled_reason is not None
+        assert account.default_model in account.disabled_reason
+        assert fake_cliproxy.credentials[account.cliproxy_credential].disabled
+        assert (await _check(db_session, redis_client, fake_cliproxy)).disabled == []
+        # Прокси скрывает модели выключенной учётки: включение остаётся ручным.
+        proxy = fake_cliproxy.client()
+        await set_account_enabled(
+            db_session=db_session, cliproxy=proxy, account=account, enabled=True, now=_NOW
+        )
+        enabled_status = await db_session.scalar(
+            sa.select(LlmAccount.status).where(LlmAccount.id == account.id)
+        )
+        assert enabled_status is LlmAccountStatus.ACTIVE and account.disabled_reason is None
+        assert (await _check(db_session, redis_client, fake_cliproxy)).disabled == [account.id]
+        fake_cliproxy.credentials[account.cliproxy_credential].models = [account.default_model]
+        await set_account_enabled(
+            db_session=db_session, cliproxy=proxy, account=account, enabled=True, now=_NOW
+        )
+        assert (await _check(db_session, redis_client, fake_cliproxy)).disabled == []
+
+    async def test_model_check_failure_keeps_enabled(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        account = await _account(db_session, fake_cliproxy)
+        assert account.cliproxy_credential is not None
+
+        async def unavailable(*args: Any, **kwargs: Any) -> list[str]:
+            raise ExternalServiceError("Временный сбой", is_transient=True)
+
+        monkeypatch.setattr("services.llm_account_checks.account_models", unavailable)
+        result = await _check(db_session, redis_client, fake_cliproxy)
+        assert result.disabled == []
+        assert account.status is LlmAccountStatus.ACTIVE
+        assert not fake_cliproxy.credentials[account.cliproxy_credential].disabled
+
+    async def test_one_missing_model_does_not_stop_others(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+    ) -> None:
+        missing = await _account(db_session, fake_cliproxy)
+        available = await _account(db_session, fake_cliproxy)
+        assert missing.cliproxy_credential is not None
+        fake_cliproxy.credentials[missing.cliproxy_credential].models = []
+        fake_cliproxy.api_responses[_ANTHROPIC_USAGE] = _anthropic_usage(12)
+        result = await _check(db_session, redis_client, fake_cliproxy)
+        assert result.disabled == [missing.id]
+        assert available.id in result.polled and available.status is LlmAccountStatus.ACTIVE
+
+    async def test_changed_model_not_disabled(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        account = await _account(db_session, fake_cliproxy)
+        assert account.cliproxy_credential is not None
+
+        async def changed(*args: Any, **kwargs: Any) -> list[str]:
+            account.default_model = "replacement-model"
+            await db_session.flush()
+            return ["replacement-model"]
+
+        monkeypatch.setattr("services.llm_account_checks.account_models", changed)
+        result = await _check(db_session, redis_client, fake_cliproxy)
+        assert result.disabled == [] and account.status is LlmAccountStatus.ACTIVE
+
+    async def test_proxy_disabled_not_misclassified_as_missing_model(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+    ) -> None:
+        account = await _account(db_session, fake_cliproxy)
+        assert account.cliproxy_credential is not None
+        fake_cliproxy.credentials[account.cliproxy_credential].disabled = True
+        fake_cliproxy.credentials[account.cliproxy_credential].models = []
+        result = await _check(db_session, redis_client, fake_cliproxy)
+        assert result.disabled == [account.id] and account.disabled_reason is None
+        assert account.status is LlmAccountStatus.DISABLED

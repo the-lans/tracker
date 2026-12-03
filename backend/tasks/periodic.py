@@ -219,6 +219,7 @@ def check_llm_account_limits() -> None:
             "llm_accounts_checked",
             restored=len(result.restored),
             polled=len(result.polled),
+            disabled=len(result.disabled),
             login_required=len(result.login_required),
             cancelled_logins=result.cancelled_logins,
             limit_waits_resumed=len(resumed),

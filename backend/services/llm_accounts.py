@@ -210,7 +210,9 @@ async def update_account(
     if default_effort is not None:
         account.default_effort = default_effort
     if enabled is not None:
-        await set_account_enabled(db_session, cliproxy, account, enabled=enabled, now=now)
+        await set_account_enabled(
+            db_session=db_session, cliproxy=cliproxy, account=account, enabled=enabled, now=now
+        )
     await db_session.commit()
     await db_session.refresh(account)
     return account
@@ -225,12 +227,13 @@ def _enabled_status(account: LlmAccount, *, now: datetime) -> LlmAccountStatus:
 
 
 async def set_account_enabled(
+    *,
     db_session: AsyncSession,
     cliproxy: CliproxyManagementClient,
     account: LlmAccount,
-    *,
     enabled: bool,
     now: datetime,
+    disabled_reason: str | None = None,
 ) -> None:
     """
     Раздел 19.7: выключенный в трекере аккаунт выключается и в прокси — сначала
@@ -242,6 +245,7 @@ async def set_account_enabled(
         await cliproxy.set_credential_disabled(account.cliproxy_credential, disabled=not enabled)
     async with managed_limit_write(db_session):
         account.status = _enabled_status(account, now=now) if enabled else LlmAccountStatus.DISABLED
+        account.disabled_reason = None if enabled else disabled_reason
     await db_session.commit()
     logger.info("llm_account_enabled_changed", account_id=str(account.id), enabled=enabled)
 

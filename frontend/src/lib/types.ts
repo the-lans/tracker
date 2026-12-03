@@ -843,6 +843,7 @@ export interface LlmAccount {
   /** Место в порядке переключения (раздел 19.7). */
   switch_order: number;
   status: LlmAccountStatus;
+  disabled_reason?: string | null;
   rate_limit_resets_at: string | null;
   /** Расход окон лимита в процентах — строки Decimal; null — неизвестен. */
   usage_5h_pct: string | null;

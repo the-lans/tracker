@@ -26,7 +26,7 @@ from db.models.enums import LlmAccountStatus
 from db.models.llm import LlmAccount
 from services.errors import ExternalServiceError
 from services.llm_account_login import cancel_expired_logins
-from services.llm_accounts import restore_expired_rate_limits
+from services.llm_accounts import account_models, restore_expired_rate_limits, set_account_enabled
 from services.llm_providers import get_provider
 from services.llm_usage import (
     USAGE_LOGIN_REQUIRED_MESSAGE,
@@ -57,6 +57,7 @@ class AccountsCheckResult:
     polled: list[uuid.UUID] = field(default_factory=list)
     login_required: list[uuid.UUID] = field(default_factory=list)
     cancelled_logins: int = 0
+    disabled: list[uuid.UUID] = field(default_factory=list)
 
 
 async def require_login(db_session: AsyncSession, account_id: uuid.UUID) -> bool:
@@ -96,6 +97,48 @@ async def _signed_in_accounts(db_session: AsyncSession) -> list[LlmAccount]:
     return list((await db_session.execute(stmt)).scalars())
 
 
+async def _disable_missing_model(
+    *,
+    db_session: AsyncSession,
+    cliproxy: CliproxyManagementClient,
+    account: LlmAccount,
+    now: datetime,
+) -> bool:
+    model, credential = account.default_model, account.cliproxy_credential
+    if not model or not credential:
+        return False
+    try:
+        if model in await account_models(cliproxy, account):
+            return False
+        # Пока шёл запрос, пользователь мог сменить модель или отключить аккаунт.
+        locked = await db_session.scalar(
+            sa.select(LlmAccount)
+            .where(LlmAccount.id == account.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if locked is None or locked.status not in _SIGNED_IN_STATUSES:
+            return True
+        if locked.default_model != model or locked.cliproxy_credential != credential:
+            return False
+        reason = f"Модель {model} недоступна для этой учётной записи"
+        await set_account_enabled(
+            db_session=db_session,
+            cliproxy=cliproxy,
+            account=locked,
+            enabled=False,
+            now=now,
+            disabled_reason=reason,
+        )
+    except ExternalServiceError as exc:
+        logger.warning(
+            "llm_model_availability_check_failed", account_id=str(account.id), error=exc.message
+        )
+        return False
+    logger.warning("llm_account_model_unavailable", account_id=str(account.id), model=model)
+    return True
+
+
 async def _check_account(
     *,
     db_session: AsyncSession,
@@ -115,6 +158,18 @@ async def _check_account(
             requires_login=True,
         ):
             result.login_required.append(account.id)
+        return
+    if credential.disabled:
+        await set_account_enabled(
+            db_session=db_session, cliproxy=cliproxy, account=account, enabled=False, now=now
+        )
+        result.disabled.append(account.id)
+        return
+    if await _disable_missing_model(
+        db_session=db_session, cliproxy=cliproxy, account=account, now=now
+    ):
+        if account.disabled_reason:
+            result.disabled.append(account.id)
         return
     snapshot = await refresh_account_usage(
         cliproxy=cliproxy,

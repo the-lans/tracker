@@ -120,6 +120,13 @@ async def test_chat_route_reuses_start_threshold_switch_and_wait_policy(
     assert (
         await choose(first.id) == first.id
     )  # A preference change does not restart an existing session.
+    second.status = LlmAccountStatus.DISABLED
+    second.disabled_reason = "Модель недоступна"
+    await db_session.commit()
+    assert await choose(second.id) == first.id
+    assert await choose(None) == first.id
+    second.status = LlmAccountStatus.ACTIVE
+    second.disabled_reason = None
     second.usage_5h_pct = Decimal(current_user.llm_switch_threshold_5h_pct)
     await db_session.commit()
     assert await choose(second.id) == first.id

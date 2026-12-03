@@ -203,9 +203,9 @@ class TestSetEnabled:
         account = await _signed_in(db_session, fake_cliproxy)
 
         await set_account_enabled(
-            db_session,
-            fake_cliproxy.client(),
-            account,
+            db_session=db_session,
+            cliproxy=fake_cliproxy.client(),
+            account=account,
             enabled=False,
             now=_NOW,
         )
@@ -236,9 +236,9 @@ class TestSetEnabled:
         account.rate_limit_resets_at = resets_at
 
         await set_account_enabled(
-            db_session,
-            fake_cliproxy.client(),
-            account,
+            db_session=db_session,
+            cliproxy=fake_cliproxy.client(),
+            account=account,
             enabled=True,
             now=_NOW,
         )
@@ -256,9 +256,9 @@ class TestSetEnabled:
 
         with pytest.raises(CliproxyUnavailableError):
             await set_account_enabled(
-                db_session,
-                fake_cliproxy.client(),
-                account,
+                db_session=db_session,
+                cliproxy=fake_cliproxy.client(),
+                account=account,
                 enabled=False,
                 now=_NOW,
             )
