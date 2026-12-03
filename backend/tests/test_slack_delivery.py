@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
+from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from clients.slack import SlackIdentity, SlackSendUncertain
@@ -108,3 +109,28 @@ async def test_delivery_timeout_stays_uncertain_until_user_checks(
         await slack_delivery.send_slack_draft(db_session, user=current_user, chat_id=chat.id)
     await db_session.refresh(chat)
     assert client.calls == 1 and chat.delivery_status == "unknown" and chat.draft == "Ответ"
+
+
+async def test_named_mention_draft_survives_reload_and_sends_slack_id(
+    db_session: AsyncSession,
+    current_user: User,
+    authed_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class MentionClient(FakeClient):
+        async def send(self, *, channel: str, text: str, thread_ts: str | None) -> dict[str, Any]:
+            self.calls += 1
+            assert text == "Привет <@U2>, проверь релиз"
+            assert channel == "C1" and thread_ts == "100.000001"
+            return {"channel": channel, "ts": "101.000001"}
+
+    client = MentionClient()
+    install_fake(monkeypatch, client)
+    chat = await make_chat(db_session, current_user)
+    draft = "Привет <@U2>, проверь релиз"
+    saved = await authed_client.put(f"/chats/{chat.id}/draft", json={"draft": draft})
+    assert saved.status_code == 200 and saved.json()["draft"] == draft
+    assert (await authed_client.get(f"/chats/{chat.id}")).json()["draft"] == draft
+    sent = await authed_client.post(f"/chats/{chat.id}/send")
+    assert sent.status_code == 200 and sent.json()["content"] == draft
+    assert client.calls == 1

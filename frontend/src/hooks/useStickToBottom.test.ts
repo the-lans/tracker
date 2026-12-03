@@ -8,9 +8,9 @@ const CLIENT_HEIGHT = 600;
 /** Лента с заданным расстоянием до конца: jsdom сам размеров не считает. */
 function setup() {
   const feed = document.createElement("div");
-  const metrics = { scrollTop: SCROLL_HEIGHT - CLIENT_HEIGHT };
+  const metrics = { scrollTop: SCROLL_HEIGHT - CLIENT_HEIGHT, height: SCROLL_HEIGHT };
   Object.defineProperties(feed, {
-    scrollHeight: { get: () => SCROLL_HEIGHT },
+    scrollHeight: { get: () => metrics.height },
     clientHeight: { get: () => CLIENT_HEIGHT },
     scrollTop: { get: () => metrics.scrollTop },
   });
@@ -30,11 +30,18 @@ function setup() {
     scrollTo,
     /** Пользователь остановился в `distance` px от конца ленты. */
     stopAt(distance: number) {
-      metrics.scrollTop = SCROLL_HEIGHT - CLIENT_HEIGHT - distance;
+      metrics.scrollTop = metrics.height - CLIENT_HEIGHT - distance;
       view.result.current.onScroll();
     },
     grow(signal: number) {
       view.rerender({ signal });
+    },
+    resizeBeforeObserver(height: number) {
+      metrics.height = height;
+      act(() => view.result.current.onScroll());
+    },
+    get following() {
+      return view.result.current.following;
     },
     get hasUnseen() {
       return view.result.current.hasUnseen;
@@ -185,4 +192,13 @@ describe("useStickToBottom", () => {
       expect(feed.hasUnseen).toBe(true);
     });
   });
+});
+
+
+test("увеличение высоты до ResizeObserver не отключает удержание конца", () => {
+  const feed = setup();
+  feed.grow(1);
+  feed.resizeBeforeObserver(SCROLL_HEIGHT + 500);
+  expect(feed.following).toBe(true);
+  expect(feed.scrollTo).toHaveBeenLastCalledWith({ top: SCROLL_HEIGHT + 500 });
 });

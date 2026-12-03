@@ -1,4 +1,4 @@
-"""Подписанный вебхук Slack и подключение пользователя к токену сервера."""
+"""Подписанный вебхук Slack и личные настройки подключения."""
 
 from __future__ import annotations
 
@@ -11,24 +11,26 @@ from typing import Annotated, Any
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import JSONResponse, Response
 
-from api.dependencies import get_current_user, require_admin
+from api.dependencies import get_current_user
 from app_logging.config import get_logger
 from clients.slack import open_slack_client
-from db.models.chats import SlackConnection, SlackEvent
+from db.models.chats import SlackConnection, SlackEvent, SlackMetadata
 from db.models.users import User
 from db.session import get_session
-from services.errors import ConflictError, ServiceUnavailableError, ValidationError
+from services.crypto import encrypt
+from services.errors import ConflictError, ValidationError
+from services.slack_credentials import connection_secret, connection_token
+from services.slack_metadata import refresh_own_profile
 
 logger = get_logger("slack_webhook")
 router = APIRouter(tags=["slack"])
 Db = Annotated[AsyncSession, Depends(get_session)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
-CurrentAdmin = Annotated[User, Depends(require_admin)]
 _MAX_EVENT_BYTES = 1_000_000
 _MAX_CLOCK_DRIFT_SECONDS = 300
 
@@ -58,46 +60,77 @@ class SlackConnectionResponse(BaseModel):
     team_id: str | None = None
     slack_user_id: str | None = None
     sync_error: str | None = None
+    personal_credentials: bool = False
+    display_name: str | None = None
+    avatar_url: str | None = None
 
 
 @router.get("/profile/slack", response_model=SlackConnectionResponse)
 async def get_connection(db: Db, user: CurrentUser) -> SlackConnectionResponse:
     connection = await db.get(SlackConnection, user.id)
+    profile = (
+        await db.get(SlackMetadata, (user.id, connection.team_id, "user", connection.slack_user_id))
+        if connection
+        else None
+    )
     return SlackConnectionResponse(
+        display_name=profile.name if profile else None,
+        avatar_url=profile.avatar_url if profile else None,
         connected=connection is not None,
         team_id=connection.team_id if connection else None,
         slack_user_id=connection.slack_user_id if connection else None,
         sync_error=connection.sync_error if connection else None,
+        personal_credentials=bool(connection and connection.token_encrypted),
     )
 
 
-@router.post("/profile/slack/connect", response_model=SlackConnectionResponse)
-async def connect(db: Db, user: CurrentAdmin) -> SlackConnectionResponse:
-    token = os.environ.get("SLACK_USER_TOKEN", "")
-    expected_user = os.environ.get("MY_SLACK_USER_ID", "")
-    if not token or not expected_user or not os.environ.get("SLACK_SIGNING_SECRET"):
-        raise ServiceUnavailableError("Подключение Slack не настроено на сервере")
+class SlackConnectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    signing_secret: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    slack_user_id: str = Field(pattern=r"^[UW][A-Z0-9]{1,63}$")
+
+
+@router.put("/profile/slack", response_model=SlackConnectionResponse)
+async def save_connection(
+    body: SlackConnectionRequest, db: Db, user: CurrentUser
+) -> SlackConnectionResponse:
+    connection = await db.get(SlackConnection, user.id)
+    token = (
+        body.token.get_secret_value()
+        if body.token
+        else (connection_token(connection) if connection and connection.token_encrypted else "")
+    )
+    secret = (
+        body.signing_secret.get_secret_value()
+        if body.signing_secret
+        else (
+            connection_secret(connection)
+            if connection and connection.signing_secret_encrypted
+            else ""
+        )
+    )
+    if not token or not secret:
+        raise ValidationError("Введите пользовательский токен и Signing Secret Slack")
     async with open_slack_client(token) as client:
         identity = await client.identity()
-    if identity.user_id != expected_user:
-        raise ValidationError("Пользователь токена Slack не совпадает с настройкой сервера")
-    # Серверный токен единственный; его нельзя привязать к другому пользователю.
-    existing = await db.scalar(
-        sa.select(SlackConnection).where(SlackConnection.team_id == identity.team_id)
-    )
-    if existing is not None and existing.user_id != user.id:
-        raise ConflictError("Подключение Slack уже принадлежит другому пользователю")
-    connection = await db.get(SlackConnection, user.id)
-    if connection is not None and connection.team_id != identity.team_id:
-        raise ConflictError("У пользователя уже подключено другое рабочее пространство Slack")
+    if identity.user_id != body.slack_user_id:
+        raise ValidationError("Slack User ID не совпадает с владельцем токена")
+    if connection and (
+        connection.team_id != identity.team_id or connection.slack_user_id != identity.user_id
+    ):
+        raise ConflictError("Сначала отключите прежний аккаунт Slack")
     if connection is None:
-        db.add(
-            SlackConnection(
-                user_id=user.id, team_id=identity.team_id, slack_user_id=identity.user_id
-            )
+        connection = SlackConnection(
+            user_id=user.id, team_id=identity.team_id, slack_user_id=identity.user_id
         )
-    else:
-        connection.slack_user_id = identity.user_id
+        db.add(connection)
+    connection.token_encrypted = encrypt(token)
+    connection.signing_secret_encrypted = encrypt(secret)
+    connection.sync_error = None
+    async with open_slack_client(token) as client:
+        await refresh_own_profile(db, client, connection=connection)
     await db.commit()
     from tasks.slack import sync_slack_connection
 
@@ -105,37 +138,56 @@ async def connect(db: Db, user: CurrentAdmin) -> SlackConnectionResponse:
         sync_slack_connection.delay(str(user.id))
     except Exception:
         logger.exception("slack_sync_enqueue_failed", user_id=str(user.id))
-    return SlackConnectionResponse(
-        connected=True, team_id=identity.team_id, slack_user_id=identity.user_id
-    )
+    return await get_connection(db, user)
+
+
+@router.delete("/profile/slack", response_model=SlackConnectionResponse)
+async def delete_connection(db: Db, user: CurrentUser) -> SlackConnectionResponse:
+    # Уже сохранённая история остаётся личной; необработанные события удаляются.
+    await db.execute(sa.delete(SlackEvent).where(SlackEvent.user_id == user.id))
+    await db.execute(sa.delete(SlackMetadata).where(SlackMetadata.user_id == user.id))
+    await db.execute(sa.delete(SlackConnection).where(SlackConnection.user_id == user.id))
+    await db.commit()
+    return SlackConnectionResponse(connected=False)
 
 
 @router.post("/slack/events", include_in_schema=False)
 async def slack_events(request: Request, db: Db) -> Response:
-    secret = os.environ.get("SLACK_SIGNING_SECRET", "")
-    if not secret:
-        raise ServiceUnavailableError("Приём событий Slack не настроен")
     chunks = bytearray()
     async for chunk in request.stream():
         chunks.extend(chunk)
         if len(chunks) > _MAX_EVENT_BYTES:
             return Response(status_code=413)
     body = bytes(chunks)
-    if not verify_signature(
-        secret=secret,
-        timestamp=request.headers.get("x-slack-request-timestamp", ""),
-        signature=request.headers.get("x-slack-signature", ""),
-        body=body,
-        now=time.time(),
-    ):
-        return Response(status_code=401)
     try:
         payload: Any = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         return Response(status_code=400)
     if not isinstance(payload, dict):
         return Response(status_code=400)
-    if payload.get("type") == "url_verification":
+    challenge_request = payload.get("type") == "url_verification"
+    query = sa.select(SlackConnection)
+    if not challenge_request:
+        team = payload.get("team_id")
+        if not isinstance(team, str):
+            return Response(status_code=400)
+        query = query.where(SlackConnection.team_id == team)
+    connections = list((await db.scalars(query)).all())
+
+    def valid(secret: str) -> bool:
+        return verify_signature(
+            secret=secret,
+            timestamp=request.headers.get("x-slack-request-timestamp", ""),
+            signature=request.headers.get("x-slack-signature", ""),
+            body=body,
+            now=time.time(),
+        )
+
+    connections = [c for c in connections if valid(connection_secret(c))]
+    legacy_valid = valid(os.environ.get("SLACK_SIGNING_SECRET", ""))
+    if not connections and not legacy_valid:
+        return Response(status_code=401)
+    if challenge_request:
         challenge = payload.get("challenge")
         return (
             JSONResponse({"challenge": challenge})
@@ -152,25 +204,29 @@ async def slack_events(request: Request, db: Db) -> Response:
         or not isinstance(event, dict)
     ):
         return Response(status_code=400)
-    connection = await db.scalar(
-        sa.select(SlackConnection.user_id).where(SlackConnection.team_id == team_id)
-    )
-    if connection is None:
-        # Не сохраняем содержимое чужого workspace.
-        return Response(status_code=200)
-    inserted = await db.scalar(
-        insert(SlackEvent)
-        .values(event_id=event_id, team_id=team_id, payload=payload, status="queued")
-        .on_conflict_do_nothing(index_elements=[SlackEvent.event_id])
-        .returning(SlackEvent.event_id)
-    )
-    await db.commit()
-    if inserted:
-        from tasks.slack import process_slack_event
+    from tasks.slack import process_slack_event
 
+    pending: list[str] = []
+    for connection in connections:
+        key = f"{connection.user_id.hex}:{event_id}" if connection.token_encrypted else event_id
+        inserted = await db.scalar(
+            insert(SlackEvent)
+            .values(
+                event_id=key,
+                team_id=team_id,
+                user_id=connection.user_id,
+                payload=payload,
+                status="queued",
+            )
+            .on_conflict_do_nothing(index_elements=[SlackEvent.event_id])
+            .returning(SlackEvent.event_id)
+        )
+        if inserted:
+            pending.append(inserted)
+    await db.commit()
+    for key in pending:
         try:
-            process_slack_event.delay(event_id)
+            process_slack_event.delay(key)
         except Exception:
-            # Восстановление очереди подберёт уже сохранённое событие.
-            logger.exception("slack_event_enqueue_failed", event_id=event_id)
+            logger.exception("slack_event_enqueue_failed", event_id=key)
     return Response(status_code=200)

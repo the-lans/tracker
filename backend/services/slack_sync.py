@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
@@ -15,6 +14,7 @@ from app_logging.config import get_logger
 from clients.slack import SlackClient, open_slack_client
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.session import async_session_factory
+from services.slack_credentials import connection_token
 from services.slack_events import (
     MISSING_SLACK_CONTENT,
     _id,
@@ -23,6 +23,7 @@ from services.slack_events import (
     direct_history,
     process_event,
 )
+from services.slack_metadata import refresh_chat_metadata
 
 logger = get_logger("slack_sync")
 _SYNC_TIMEOUT_SECONDS = 600
@@ -104,7 +105,7 @@ async def _sync_contents(
         )
         changed = False
         for item in messages:
-            changed = await _save_message(db, client, chat, item) or changed
+            changed = await _save_message(db, client, chat, item, include_reactions=True) or changed
         # При потере события удаления повторное чтение полного обсуждения
         # выявляет сообщения, которых Slack больше не возвращает. Не называем
         # причиной удаление: история может быть недоступна из-за её хранения.
@@ -124,6 +125,7 @@ async def _sync_contents(
             if stored_message.slack_ts not in visible:
                 stored_message.content = MISSING_SLACK_CONTENT
                 stored_message.deleted = True
+                stored_message.reactions = []
                 changed = True
         if changed:
             chat.updated_at = datetime.now(UTC)
@@ -156,7 +158,7 @@ async def sync_connection(user_id: uuid.UUID) -> None:
             connection.last_sync_at,
         )
     try:
-        token = os.environ.get("SLACK_USER_TOKEN", "")
+        token = connection_token(connection)
         if not token:
             raise RuntimeError("Токен Slack не настроен")
         async with asyncio.timeout(_SYNC_TIMEOUT_SECONDS), open_slack_client(token) as client:
@@ -172,6 +174,8 @@ async def sync_connection(user_id: uuid.UUID) -> None:
                 ):
                     return
                 await _sync_contents(db, client, connection, since)
+                await refresh_chat_metadata(db, client, connection=connection)
+                await db.commit()
         async with async_session_factory() as db:
             await db.execute(
                 sa.update(SlackConnection)

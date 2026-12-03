@@ -1,3 +1,4 @@
+import { ImagePreview } from "@/components/common/media/ImagePreview";
 import { ErrorState } from "@/components/common/feedback/ErrorState";
 import { LoadingState } from "@/components/common/feedback/LoadingState";
 import { AgentMessageText } from "@/components/tasks/AgentMessageText";
@@ -47,11 +48,7 @@ function MediaPreview({
   const url = useObjectUrl(blob, previewMimeOf(path));
   if (url === null) return <LoadingState />;
   return kind === "image" ? (
-    <img
-      src={url}
-      alt={path}
-      className="mx-auto max-h-[60vh] max-w-full object-contain"
-    />
+    <ImagePreview src={url} name={path} />
   ) : (
     <iframe
       src={url}

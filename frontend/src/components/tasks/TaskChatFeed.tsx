@@ -1,12 +1,12 @@
-import { useState, type ReactNode } from "react";
-import { Maximize2, MessagesSquare, Minimize2 } from "lucide-react";
+import { useLayoutEffect, useState, type ReactNode } from "react";
+import { MessagesSquare } from "lucide-react";
 import { EmptyState } from "@/components/common/feedback/EmptyState";
 import { NodeLogEntry } from "@/components/tasks/NodeLogEntry";
 import { DateSeparator } from "@/components/tasks/DateSeparator";
-import { ScrollToBottomButton } from "@/components/tasks/ScrollToBottomButton";
+import { ScrollToBottomButton } from "@/components/common/navigation/ScrollToBottomButton";
 import { SessionEventNotice } from "@/components/tasks/SessionEventNotice";
 import { Composer } from "@/components/tasks/Composer";
-import { Button } from "@/components/ui/button";
+import { FullscreenButton } from "@/components/common/actions/FullscreenButton";
 import { useLlmAccounts, useLlmAvailable } from "@/hooks/useLlmAccounts";
 import { useStickToBottom } from "@/hooks/useStickToBottom";
 import { useTaskOutputStream } from "@/hooks/useTaskStatusSocket";
@@ -85,13 +85,16 @@ export function TaskChatFeed({
   const streamedLength = Object.values(outputStream).reduce((total, text) => total + text.length, 0);
   const {
     ref: feedRef,
+    contentRef,
     onScroll: handleFeedScroll,
     hasUnseen,
     awayFromBottom,
     scrollToBottom,
+    refreshPosition,
   } = useStickToBottom<HTMLDivElement>(
     `${nodeLogs.length + (sessionEvents?.length ?? 0)}:${streamedLength}`,
   );
+  useLayoutEffect(refreshPosition, [fullscreen, refreshPosition]);
 
   return (
     <div
@@ -103,53 +106,47 @@ export function TaskChatFeed({
       {/* На широком экране высота как у шапки панели «Логи»: кнопка компактная, зона нажатия — `touch-hit`. */}
       <div className="flex items-center justify-between border-b border-border px-4 py-0.5 xl:px-6 xl:py-2">
         {header}
-        <Button
-          variant="ghost"
-          size="icon"
-          className="touch-hit ml-auto xl:size-7 xl:min-h-0! xl:min-w-0!"
-          aria-label={fullscreen ? "Свернуть ленту" : "Развернуть ленту на весь экран"}
-          onClick={() => setFullscreen((prev) => !prev)}
-        >
-          {fullscreen ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
-        </Button>
+        <FullscreenButton fullscreen={fullscreen} onClick={() => setFullscreen((prev) => !prev)} />
       </div>
 
       <div className="relative flex min-h-0 flex-1 flex-col">
-        <div ref={feedRef} onScroll={handleFeedScroll} className="@container flex min-h-0 flex-1 flex-col gap-4 overflow-auto px-2.5 py-5 sm:px-6 short:flex-none short:gap-3 short:overflow-visible short:py-3">
-          {feedItems.length === 0 && (
-            <EmptyState
-              icon={MessagesSquare}
-              {...EMPTY_FEED[emptyFeedKind(taskStatus)]}
-            />
-          )}
-          {feedEntries.map((entry) => {
-            if (entry.type === "date") return <DateSeparator key={`date-${entry.at}`} at={entry.at} />;
-            if (entry.type === "event") {
-              return <SessionEventNotice key={`event-${entry.event.id}`} kind={entry.event.kind} />;
-            }
-            const { log } = entry;
-            return (
-              <NodeLogEntry
-                key={log.id}
-                taskId={taskId}
-                log={log}
-                title={
-                  log.command_name
-                    ? `/${log.command_name} · версия ${log.command_revision}`
-                    : log.node_id
-                      ? nodeNames.get(log.node_id)
-                      : undefined
-                }
-                streamedText={outputStream[log.id]}
-                isAgentTurn={isAgentTurn(log, nodeTypes)}
-                injectedPrompts={injectedBy.get(log.id)}
-                accountLabel={log.llm_account_id ? accountLabels.get(log.llm_account_id) : undefined}
+        <div ref={feedRef} onScroll={handleFeedScroll} className="@container flex min-h-0 flex-1 flex-col overflow-auto px-2.5 py-5 sm:px-6 short:flex-none short:overflow-visible short:py-3">
+          <div ref={contentRef} className="flex shrink-0 flex-col gap-4 short:gap-3">
+            {feedItems.length === 0 && (
+              <EmptyState
+                icon={MessagesSquare}
+                {...EMPTY_FEED[emptyFeedKind(taskStatus)]}
               />
-            );
-          })}
+            )}
+            {feedEntries.map((entry) => {
+              if (entry.type === "date") return <DateSeparator key={`date-${entry.at}`} at={entry.at} />;
+              if (entry.type === "event") {
+                return <SessionEventNotice key={`event-${entry.event.id}`} kind={entry.event.kind} />;
+              }
+              const { log } = entry;
+              return (
+                <NodeLogEntry
+                  key={log.id}
+                  taskId={taskId}
+                  log={log}
+                  title={
+                    log.command_name
+                      ? `/${log.command_name} · версия ${log.command_revision}`
+                      : log.node_id
+                        ? nodeNames.get(log.node_id)
+                        : undefined
+                  }
+                  streamedText={outputStream[log.id]}
+                  isAgentTurn={isAgentTurn(log, nodeTypes)}
+                  injectedPrompts={injectedBy.get(log.id)}
+                  accountLabel={log.llm_account_id ? accountLabels.get(log.llm_account_id) : undefined}
+                />
+              );
+            })}
+          </div>
         </div>
         {(awayFromBottom || hasUnseen) && (
-          <ScrollToBottomButton hasUnseen={hasUnseen} onClick={scrollToBottom} />
+          <ScrollToBottomButton hasUnseen={hasUnseen} onClick={scrollToBottom} className="short:hidden" />
         )}
       </div>
 

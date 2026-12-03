@@ -14,7 +14,7 @@ type SearchInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, "value"> & {
 export const SearchInput = forwardRef<HTMLInputElement, SearchInputProps>(
   ({ value, onClear, clearVisible = Boolean(value), containerClassName, onContainerBlur, className, type = "text", ...props }, ref) => (
     <div className={cn(
-      "flex min-h-11 min-w-0 items-center gap-2 rounded-md border border-text-3/40 bg-surface-2 pl-3 text-text-3 focus-within:border-accent focus-within:ring-1 focus-within:ring-accent",
+      "flex min-h-11 min-w-0 items-center gap-2 rounded-md border border-text-3/40 bg-surface-2 pl-3 text-text-3 focus-within:border-accent focus-within:ring-1 focus-within:ring-inset focus-within:ring-accent",
       containerClassName,
     )} onBlur={onContainerBlur}>
       <Search aria-hidden="true" className="size-4 shrink-0" />

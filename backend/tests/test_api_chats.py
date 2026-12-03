@@ -108,3 +108,111 @@ async def test_chat_generation_is_rejected_during_deployment(
         assert chat["generation_status"] == "idle"
     finally:
         await redis_client.delete(MAINTENANCE_KEY)
+
+
+@pytest.mark.parametrize("body", [{}, {"prompt": ""}, {"prompt": "   "}])
+async def test_generation_without_prompt_uses_chat_context(
+    body: dict[str, str],
+    authed_client: AsyncClient,
+    db_session: AsyncSession,
+    redis_client: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tasks.chat_generation import generate_chat_reply
+
+    queued: list[str] = []
+    monkeypatch.setattr(
+        generate_chat_reply, "delay", lambda chat_id, generation_id: queued.append(chat_id)
+    )
+    chat_id = (await authed_client.post("/chats", json={"title": "Вопрос"})).json()["id"]
+    await authed_client.post(
+        f"/chats/{chat_id}/messages", json={"author": "Собеседник", "content": "Когда релиз?"}
+    )
+    response = await authed_client.post(f"/chats/{chat_id}/generate", json=body)
+    assert response.status_code == 202
+    assert response.json()["generation_status"] == "queued" and queued == [chat_id]
+    saved = await db_session.get(Chat, uuid.UUID(chat_id), populate_existing=True)
+    assert saved is not None and saved.generation_prompt == ""
+
+
+@pytest.mark.parametrize(
+    "extension,media_type", [("png", "image/png"), ("jpg", "image/jpeg"), ("webp", "image/webp")]
+)
+async def test_image_preview_is_private_and_inline(
+    extension: str,
+    media_type: str,
+    authed_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("TRACKER_USER_FILES_ROOT", str(tmp_path))
+    chat_id = (await authed_client.post("/chats", json={"title": "Картинка"})).json()["id"]
+    root = tmp_path / "chats" / chat_id / "slack"
+    root.mkdir(parents=True)
+    (root / f"image.{extension}").write_bytes(b"image-data")
+    path = f"/chats/{chat_id}/files"
+    response = await authed_client.get(
+        path, params={"path": f"slack/image.{extension}", "preview": "true"}
+    )
+    assert response.status_code == 200 and response.headers["content-type"] == media_type
+    assert response.headers["content-disposition"].startswith("inline;")
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    download = await authed_client.get(path, params={"path": f"slack/image.{extension}"})
+    assert download.headers["content-type"] == "application/octet-stream"
+    assert download.headers["content-disposition"].startswith("attachment;")
+
+
+@pytest.mark.parametrize("extension", ["svg", "html", "pdf"])
+async def test_active_documents_are_not_served_as_image_previews(
+    extension: str,
+    authed_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("TRACKER_USER_FILES_ROOT", str(tmp_path))
+    chat_id = (await authed_client.post("/chats", json={"title": "Файл"})).json()["id"]
+    root = tmp_path / "chats" / chat_id / "slack"
+    root.mkdir(parents=True)
+    (root / f"file.{extension}").write_text("<script>alert(1)</script>")
+    response = await authed_client.get(
+        f"/chats/{chat_id}/files", params={"path": f"slack/file.{extension}", "preview": "true"}
+    )
+    assert response.status_code == 422
+
+
+async def test_image_preview_does_not_expose_another_users_file(
+    authed_client: AsyncClient,
+    db_session: AsyncSession,
+    admin_user: User,
+) -> None:
+    chat = Chat(id=uuid.uuid4(), user_id=admin_user.id, title="Чужая картинка")
+    db_session.add(chat)
+    await db_session.commit()
+    response = await authed_client.get(
+        f"/chats/{chat.id}/files", params={"path": "slack/image.png", "preview": "true"}
+    )
+    assert response.status_code == 404
+
+
+async def test_large_image_can_be_downloaded_but_not_previewed(
+    authed_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("TRACKER_USER_FILES_ROOT", str(tmp_path))
+    chat_id = (await authed_client.post("/chats", json={"title": "Большая картинка"})).json()["id"]
+    root = tmp_path / "chats" / chat_id / "slack"
+    root.mkdir(parents=True)
+    with (root / "large.png").open("wb") as image:
+        image.truncate(25 * 1024 * 1024 + 1)
+    response = await authed_client.get(
+        f"/chats/{chat_id}/files", params={"path": "slack/large.png", "preview": "true"}
+    )
+    assert response.status_code == 422
+    download = await authed_client.get(
+        f"/chats/{chat_id}/files",
+        params={"path": "slack/large.png"},
+        headers={"Range": "bytes=0-9"},
+    )
+    assert download.status_code == 206 and len(download.content) == 10

@@ -64,8 +64,11 @@ async def test_generation_claim_stays_queued_if_deployment_starts(
     from tasks import chat_generation as task
 
     chat = Chat(
-        id=uuid.uuid4(), user_id=current_user.id, title="Тест",
-        generation_id=uuid.uuid4(), generation_status="queued",
+        id=uuid.uuid4(),
+        user_id=current_user.id,
+        title="Тест",
+        generation_id=uuid.uuid4(),
+        generation_status="queued",
     )
     db_session.add(chat)
     await db_session.commit()
@@ -166,8 +169,10 @@ async def test_limit_wait_preserves_draft_and_schedules_retry(
     assert chat.generation_status == "awaiting_limit" and chat.draft == "Старый ответ"
 
 
+@pytest.mark.parametrize("prompt", ["", "Ответь"])
 @pytest.mark.parametrize("fails", [False, True])
 async def test_generation_result_and_previous_draft(
+    prompt: str,
     fails: bool,
     tmp_path: Path,
     db_session: AsyncSession,
@@ -191,7 +196,7 @@ async def test_generation_result_and_previous_draft(
     await redis_client.set(newer_reservation, str(account.id))
     chat.generation_id = generation_id
     chat.generation_status = "queued"
-    chat.generation_prompt = "Ответь"
+    chat.generation_prompt = prompt
     db_session.add(ChatMessage(id=uuid.uuid4(), chat_id=chat.id, author="U2", content="Где код?"))
     await db_session.commit()
     observed: dict[str, Any] = {}
@@ -271,3 +276,15 @@ async def test_generation_result_and_previous_draft(
         assert (
             chat.session_id == "new-session" and chat.repository_versions[0]["commit"] == "abc123"
         )
+
+
+@pytest.mark.parametrize("prompt", ["", "   ", "Ответь кратко"])
+def test_generation_instruction_includes_context_with_optional_prompt(prompt: str) -> None:
+    message = ChatMessage(
+        author="Собеседник", content="Когда релиз?", attachments=[], deleted=False
+    )
+    result = chat_generation._prompt(prompt, [message], [])
+    assert "Когда релиз?" in result and "по контексту переписки" in result
+    assert ("Дополнительные указания пользователя:" in result) == bool(prompt.strip())
+    if prompt.strip():
+        assert prompt.strip() in result

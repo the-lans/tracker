@@ -72,20 +72,25 @@ class ChatMessage(UUIDPrimaryKeyMixin, Base):
     attachments: Mapped[list[dict[str, str]]] = mapped_column(
         JSONB, default=list, server_default=sa.text("'[]'::jsonb")
     )
+    reactions: Mapped[list[dict[str, str | int]]] = mapped_column(
+        JSONB, default=list, server_default=sa.text("'[]'::jsonb")
+    )
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), server_default=sa.func.now()
     )
 
 
 class SlackConnection(Base):
-    """Единственный владелец настроенного на сервере пользовательского токена."""
+    """Личное подключение Slack с зашифрованными секретами."""
 
     __tablename__ = "slack_connections"
     user_id: Mapped[uuid.UUID] = mapped_column(
         sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
-    team_id: Mapped[str] = mapped_column(sa.String(64), unique=True)
+    team_id: Mapped[str] = mapped_column(sa.String(64), index=True)
     slack_user_id: Mapped[str] = mapped_column(sa.String(64))
+    token_encrypted: Mapped[str | None] = mapped_column(sa.Text)
+    signing_secret_encrypted: Mapped[str | None] = mapped_column(sa.Text)
     last_sync_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), server_default=sa.func.now()
     )
@@ -109,8 +114,11 @@ class SlackEvent(Base):
     """Долговечная очередь событий до подтверждения их обработки."""
 
     __tablename__ = "slack_events"
-    event_id: Mapped[str] = mapped_column(sa.String(128), primary_key=True)
+    event_id: Mapped[str] = mapped_column(sa.String(192), primary_key=True)
     team_id: Mapped[str] = mapped_column(sa.String(64), index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
     payload: Mapped[dict[str, object]] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(sa.String(20), default="queued", server_default="queued")
     attempts: Mapped[int] = mapped_column(sa.Integer, default=0, server_default="0")
@@ -119,3 +127,19 @@ class SlackEvent(Base):
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), server_default=sa.func.now()
     )
+
+
+class SlackMetadata(Base):
+    """Кеш имён и аватаров в пределах личного подключения и workspace."""
+
+    __tablename__ = "slack_metadata"
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    team_id: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(sa.String(16), primary_key=True)
+    slack_id: Mapped[str] = mapped_column(sa.String(128), primary_key=True)
+    name: Mapped[str | None] = mapped_column(sa.String(200))
+    avatar_url: Mapped[str | None] = mapped_column(sa.Text)
+    peer_id: Mapped[str | None] = mapped_column(sa.String(128))
+    expires_at: Mapped[datetime] = mapped_column(sa.DateTime(timezone=True), index=True)

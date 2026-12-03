@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
+import sqlalchemy as sa
 from fastapi import APIRouter, Depends
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
 from app_logging.config import get_logger
-from db.models.chats import Chat, ChatMessage
+from db.models.chats import Chat, ChatMessage, SlackConnection, SlackMetadata
 from db.models.users import User
 from db.session import get_session
 from services import chats
@@ -23,10 +24,22 @@ from services.chat_generation import queue_generation
 from services.errors import NotFoundError, ValidationError
 from services.slack_delivery import resolve_delivery, send_slack_draft
 from services.slack_events import chat_artifact_dir
+from services.slack_metadata import display_mentions, mentioned_user_ids, message_text_parts
 from services.task_artifacts import resolve_inside
 
 router = APIRouter(prefix="/chats", tags=["chats"])
 logger = get_logger("chats_api")
+_IMAGE_PREVIEW_MAX_BYTES = 25 * 1024 * 1024
+# Только растровые изображения: SVG и HTML всегда скачиваются как файлы.
+_IMAGE_PREVIEW_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".bmp": "image/bmp",
+}
 Db = Annotated[AsyncSession, Depends(get_session)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 
@@ -49,14 +62,31 @@ class ChatResponse(BaseModel):
     delivery_error: str | None
 
 
+class ReactionResponse(BaseModel):
+    name: str
+    count: int
+    image_url: str | None = None
+    emoji_name: str | None = None
+
+
+class MessageTextPart(BaseModel):
+    text: str
+    user_id: str | None = None
+    is_self: bool = False
+
+
 class MessageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
     content: str
     author: str
+    author_name: str | None = None
+    author_avatar_url: str | None = None
+    content_parts: list[MessageTextPart] = Field(default_factory=list)
     created_at: datetime
     attachments: list[dict[str, str]]
     deleted: bool
+    reactions: list[ReactionResponse] = Field(default_factory=list)
 
 
 class OutputFileResponse(BaseModel):
@@ -77,7 +107,7 @@ class ResolveDeliveryRequest(BaseModel):
 
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(min_length=1, max_length=100000)
+    prompt: str = Field(default="", max_length=100000)
 
 
 class LocalMessageRequest(BaseModel):
@@ -103,10 +133,99 @@ async def get_chat(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> Chat:
     return await chats.get_chat(db, user=user, chat_id=chat_id)
 
 
-@router.get("/{chat_id}/messages", response_model=list[MessageResponse])
-async def list_messages(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> list[ChatMessage]:
+class MentionUserResponse(BaseModel):
+    user_id: str
+    name: str
+    avatar_url: str | None = None
+
+
+@router.get("/{chat_id}/mention-users", response_model=list[MentionUserResponse])
+async def mention_users(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> list[MentionUserResponse]:
     chat = await chats.get_chat(db, user=user, chat_id=chat_id)
-    return await chats.list_messages(db, chat=chat)
+    if not chat.slack_team_id:
+        return []
+    profiles = await db.scalars(
+        sa.select(SlackMetadata)
+        .where(
+            SlackMetadata.user_id == user.id,
+            SlackMetadata.team_id == chat.slack_team_id,
+            SlackMetadata.kind == "user",
+            SlackMetadata.name.is_not(None),
+        )
+        .order_by(SlackMetadata.name, SlackMetadata.slack_id)
+    )
+    return [
+        MentionUserResponse(
+            user_id=profile.slack_id,
+            name=profile.name or profile.slack_id,
+            avatar_url=profile.avatar_url,
+        )
+        for profile in profiles
+    ]
+
+
+@router.get("/{chat_id}/messages", response_model=list[MessageResponse])
+async def list_messages(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> list[MessageResponse]:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    messages = await chats.list_messages(db, chat=chat)
+    profiles = {}
+    if chat.slack_team_id and messages:
+        cached = await db.scalars(
+            sa.select(SlackMetadata).where(
+                SlackMetadata.user_id == user.id,
+                SlackMetadata.team_id == chat.slack_team_id,
+                SlackMetadata.kind == "user",
+                SlackMetadata.slack_id.in_(
+                    {message.author for message in messages}
+                    | {
+                        identity
+                        for message in messages
+                        for identity in mentioned_user_ids(message.content)
+                    }
+                ),
+            )
+        )
+        profiles = {profile.slack_id: profile for profile in cached}
+    emoji = {}
+    reaction_names = {
+        str(reaction["name"]) for message in messages for reaction in message.reactions
+    }
+    if chat.slack_team_id and reaction_names:
+        cached_emoji = await db.scalars(
+            sa.select(SlackMetadata).where(
+                SlackMetadata.user_id == user.id,
+                SlackMetadata.team_id == chat.slack_team_id,
+                SlackMetadata.kind == "emoji",
+                SlackMetadata.slack_id.in_(reaction_names),
+            )
+        )
+        emoji = {entry.slack_id: entry for entry in cached_emoji}
+    connection = await db.get(SlackConnection, user.id) if chat.slack_team_id else None
+    own_user_id = (
+        connection.slack_user_id
+        if connection and connection.team_id == chat.slack_team_id
+        else None
+    )
+    result = []
+    for message in messages:
+        item = MessageResponse.model_validate(message)
+        if chat.slack_team_id:
+            item.content_parts = [
+                MessageTextPart.model_validate(part)
+                for part in message_text_parts(item.content, profiles, own_user_id)
+            ]
+            item.content = display_mentions(item.content, profiles)
+        profile = profiles.get(message.author)
+        if profile:
+            item.author_name = profile.name
+            item.author_avatar_url = profile.avatar_url
+        for reaction in item.reactions:
+            entry = emoji.get(reaction.name)
+            if entry:
+                reaction.image_url = entry.avatar_url
+                reaction.emoji_name = entry.peer_id
+        result.append(item)
+    return result
 
 
 @router.post("/{chat_id}/messages", response_model=MessageResponse, status_code=201)
@@ -121,13 +240,26 @@ async def add_local_message(
 
 
 @router.get("/{chat_id}/files")
-async def get_chat_file(chat_id: uuid.UUID, path: str, db: Db, user: CurrentUser) -> FileResponse:
+async def get_chat_file(
+    chat_id: uuid.UUID, path: str, db: Db, user: CurrentUser, preview: bool = False
+) -> FileResponse:
     await chats.get_chat(db, user=user, chat_id=chat_id)
     if not path.startswith(("slack/", "output/")):
         raise NotFoundError("Файл чата не найден")
     target = resolve_inside(chat_artifact_dir(chat_id), path)
     if not target.is_file():
         raise NotFoundError("Файл чата не найден")
+    if preview:
+        media_type = _IMAGE_PREVIEW_MIME.get(target.suffix.lower())
+        if media_type is None or target.stat().st_size > _IMAGE_PREVIEW_MAX_BYTES:
+            raise ValidationError("Предпросмотр недоступен для этого файла; скачайте его")
+        return FileResponse(
+            target,
+            filename=target.name,
+            media_type=media_type,
+            content_disposition_type="inline",
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
     return FileResponse(target, filename=target.name, media_type="application/octet-stream")
 
 

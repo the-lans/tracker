@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from clients.slack import SlackClient, SlackError
 from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackConnection
+from services.slack_reactions import process_reaction_event, save_reactions
 from services.task_artifacts import resolve_user_files_root
 
 _SLACK_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -105,10 +106,11 @@ async def _save_message(
     item: dict[str, Any],
     *,
     revision: str | None = None,
+    include_reactions: bool = False,
 ) -> bool:
     ts = item.get("ts")
     timestamp = _timestamp(ts)
-    if timestamp is None:
+    if timestamp is None or not isinstance(ts, str):
         return False
     text = item.get("text")
     author = _id(item.get("user")) or _id(item.get("bot_id")) or "Slack"
@@ -170,14 +172,24 @@ async def _save_message(
             ),
         ).returning(ChatMessage.id)
     )
-    return result is not None
+    reactions_changed = False
+    if include_reactions:
+        reactions_changed = await save_reactions(
+            db, chat_id=chat.id, timestamp=ts, reactions=item.get("reactions")
+        )
+    return result is not None or reactions_changed
 
 
 async def process_event(
     db: AsyncSession, client: SlackClient, *, connection: SlackConnection, payload: dict[str, Any]
 ) -> None:
     event = payload.get("event")
-    if not isinstance(event, dict) or event.get("type") != "message":
+    if not isinstance(event, dict):
+        return
+    if event.get("type") in ("reaction_added", "reaction_removed"):
+        await process_reaction_event(db, client, connection=connection, event=event)
+        return
+    if event.get("type") != "message":
         return
     subtype = event.get("subtype")
     if subtype not in (None, "file_share", "message_changed", "message_deleted"):
@@ -215,7 +227,12 @@ async def process_event(
                 ChatMessage.slack_ts == ts,
                 sa.or_(ChatMessage.slack_revision.is_(None), ChatMessage.slack_revision < version),
             )
-            .values(content="Сообщение удалено в Slack", deleted=True, slack_revision=version)
+            .values(
+                content="Сообщение удалено в Slack",
+                deleted=True,
+                slack_revision=version,
+                reactions=[],
+            )
             .returning(ChatMessage.chat_id)
         )
         changed_chat_ids = list(changed)
@@ -304,7 +321,7 @@ async def process_event(
                 else await client.messages(channel, thread_ts=thread_key)
             )
             for historic in history:
-                await _save_message(db, client, chat, historic)
+                await _save_message(db, client, chat, historic, include_reactions=True)
     changed_message = await _save_message(
         db,
         client,

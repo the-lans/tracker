@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,6 +15,7 @@ from clients.slack import SlackError, SlackSendUncertain, open_slack_client
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.users import User
 from services.errors import ConflictError, ServiceUnavailableError, ValidationError
+from services.slack_credentials import connection_token
 
 _RESOLVE_AFTER_SECONDS = 90
 _DELIVERY_TIMEOUT_SECONDS = 60
@@ -39,7 +39,7 @@ async def send_slack_draft(db: AsyncSession, *, user: User, chat_id: uuid.UUID) 
     connection = await db.get(SlackConnection, user.id)
     if connection is None or connection.team_id != chat.slack_team_id:
         raise ValidationError("Подключение Slack недоступно")
-    token = os.environ.get("SLACK_USER_TOKEN", "")
+    token = connection_token(connection)
     if not token:
         raise ServiceUnavailableError("Токен Slack не настроен")
     channel, thread, content = chat.slack_channel_id, chat.slack_thread_ts or None, chat.draft

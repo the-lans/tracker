@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Eye, MessageSquarePlus, Send } from "lucide-react";
 import { toast } from "sonner";
-import { Textarea } from "@/components/ui/input";
+import { ResizableTextarea } from "@/components/common/inputs/ResizableTextarea";
 import { Button } from "@/components/ui/button";
 import { useManualQueue, useSubmitFreeformPrompt } from "@/hooks/useTasks";
 import { useCommandPreview, useRunTaskCommand, useTaskCommands, type TaskCommand } from "@/hooks/useTaskCommands";
@@ -14,7 +14,6 @@ import { TaskStatus } from "@/lib/types";
 import { summarizeQueue } from "@/lib/manualQueue";
 import { QueueInjectBar } from "@/components/tasks/QueueInjectBar";
 import { isPreLaunch } from "@/lib/taskStatusTransitions";
-import { ComposerResizeHandle } from "@/components/tasks/ComposerResizeHandle";
 
 function isMobileDevice() {
   return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
@@ -43,7 +42,6 @@ export function Composer({
   const [open, setOpen] = useState(false);
   const mobile = isMobileDevice();
   const [text, setText] = useState("");
-  const [fieldHeight, setFieldHeight] = useState<number>();
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [unknownCommand, setUnknownCommand] = useState(false);
   const requestIdentity = useRef<{ text: string; id: string } | null>(null);
@@ -201,7 +199,7 @@ export function Composer({
             disabled={submitFreeform.isPending}>Отправить напрямую агенту</Button>}
           <div className="flex items-end gap-2">
             <div className="relative min-w-0 flex-1">
-            <Textarea
+            <ResizableTextarea
               autoFocus
               ref={fieldRef}
               aria-label="Промт или команда"
@@ -235,10 +233,7 @@ export function Composer({
               placeholder="Текст промта… Доступны {{task.*}}, {{session.id}}, {{env.*}}"
               value={text}
               onChange={(event) => handleTextChange(event.target.value)}
-              className="block min-h-16 max-h-[55dvh] resize-none pr-8"
-              style={{ height: fieldHeight }}
             />
-            <ComposerResizeHandle fieldRef={fieldRef} onResize={setFieldHeight} />
             </div>
             <div className="flex shrink-0 flex-col gap-2 sm:flex-row">
             <Button

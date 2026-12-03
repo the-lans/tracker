@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackEvent
+from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackEvent, SlackMetadata
 from services.chat_generation import ACTIVE_GENERATION
 from services.chat_workspace import project_root
 from services.claude_config import resolve_sessions_root
@@ -39,6 +39,9 @@ def _remove_directory(path: Path) -> None:
 
 async def purge_old_chats(db: AsyncSession, *, now: datetime) -> tuple[int, int]:
     """Очищает файлы и историю по отдельным срокам, сохраняя активные чаты и черновики."""
+    await db.execute(
+        sa.delete(SlackMetadata).where(SlackMetadata.expires_at < now - timedelta(days=30))
+    )
     artifact_days = retention_days("CHAT_ARTIFACT_RETENTION_DAYS", ARTIFACT_RETENTION_DAYS)
     chat_days = retention_days("CHAT_HISTORY_RETENTION_DAYS", CHAT_RETENTION_DAYS)
     cutoff = now - timedelta(days=min(artifact_days, chat_days))
