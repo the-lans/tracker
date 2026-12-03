@@ -47,8 +47,12 @@ async def deliver(
     db: AsyncSession, connection: SlackConnection, event: dict[str, Any], *, history: bool = False
 ) -> None:
     await process_event(
-        db, FakeSlack(), connection=connection, payload={"event": event}, from_history=history
-    )  # type: ignore[arg-type]
+        db,
+        FakeSlack(),  # type: ignore[arg-type]
+        connection=connection,
+        payload={"event": event},
+        from_history=history,
+    )
     await db.commit()
 
 
@@ -278,7 +282,7 @@ class TestChatVisibility:
 
         await process_event(
             db_session,
-            ReactionSlack(),
+            ReactionSlack(),  # type: ignore[arg-type]
             connection=connection,
             payload={
                 "event": {
@@ -286,7 +290,7 @@ class TestChatVisibility:
                     "item": {"type": "message", "channel": "D1", "ts": timestamp(-1)},
                 }
             },
-        )  # type: ignore[arg-type]
+        )
         await db_session.commit()
         await db_session.refresh(chat)
         assert chat.hidden
@@ -373,7 +377,7 @@ class TestChatVisibility:
         )
         await process_event(
             db_session,
-            client,
+            client,  # type: ignore[arg-type]
             connection=connection,
             payload={
                 "event": {
@@ -384,7 +388,7 @@ class TestChatVisibility:
                     "message": {**old, "text": "Правка старого сообщения"},
                 }
             },
-        )  # type: ignore[arg-type]
+        )
         await db_session.commit()
         assert not await chats.list_messages(db_session, chat=chat)
         new = {**old, "ts": timestamp(1), "text": "Новое сообщение", "files": []}

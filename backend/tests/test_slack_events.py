@@ -349,8 +349,11 @@ class TestMessageSubtypes:
         }
         for _ in range(2):
             await process_event(
-                db_session, FakeSlack(), connection=connection, payload={"event": event}
-            )  # type: ignore[arg-type]
+                db_session,
+                FakeSlack(),  # type: ignore[arg-type]
+                connection=connection,
+                payload={"event": event},
+            )
             await db_session.commit()
         chat = await db_session.scalar(sa.select(Chat).where(Chat.user_id == current_user.id))
         assert chat is not None

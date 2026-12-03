@@ -53,6 +53,7 @@ async def test_chat_command_arguments_and_snapshot(
         mode="discussion",
     )
     actual = decrypt(queued.generation_input_encrypted or "")
+    assert queued.generation_prompt is not None
     assert "Мой чат / любой текст" in actual
     assert "private-token" in actual and "private-token" not in queued.generation_prompt
     assert SECRET_MASK in queued.generation_prompt
