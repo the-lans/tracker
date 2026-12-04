@@ -675,12 +675,7 @@ async def run_pipeline(
                 failed_order_index=resume_index,
                 stopped=outcome.stopped,
             )
-        # Для ноды плана единственная пауза — ожидание решения по плану.
-        if (
-            pause_after_node is not None
-            and node.node_type is not NodeType.PLAN_PROMPT
-            and await _should_pause_after(db_session, task_node)
-        ):
+        if pause_after_node is not None and await _should_pause_after(db_session, task_node):
             logger.info("pipeline_paused_after_node", order_index=task_node.order_index)
             decision = await pause_after_node()
             if decision is not CheckpointDecision.CONTINUE:

@@ -10,7 +10,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import pytest
 import sqlalchemy as sa
@@ -19,7 +19,7 @@ from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 from clients.claude_agent import ClaudeCodeSession
 from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, PermissionMode
 from db.models.logs import NodeLog
-from db.models.pipelines import Node
+from db.models.pipelines import Node, TaskNode
 from services.agent_prompts import load_prompt_texts
 from services.limit_wait import _waiting_node_type
 from services.llm_account_choice import LlmLimitWaitError
@@ -378,7 +378,14 @@ class TestPlanResultContract:
         status: str,
     ) -> None:
         task, context, callback = await setup_plan(db_session, redis_client)
+        await db_session.execute(
+            sa.update(TaskNode).where(TaskNode.task_id == task.id).values(pause_after=True)
+        )
         task.auto_accept_plan = True
+
+        async def unexpected_pause() -> NoReturn:
+            raise AssertionError("Незавершённая реализация не должна вызывать паузу после ноды")
+
         payload = {
             "protocol": "tracker-plan-result-v1",
             "status": status,
@@ -406,6 +413,7 @@ class TestPlanResultContract:
             claude_session=ClaudeCodeSession(fake),
             repos_path=tmp_path,
             active_node_context=context,
+            pause_after_node=unexpected_pause,
         )
         assert not outcome.completed
         assert outcome.failed_order_index == 0

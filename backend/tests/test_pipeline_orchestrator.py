@@ -1530,8 +1530,11 @@ class TestLibraryLink:
     @pytest.mark.parametrize("pause_after", [False, True])
     @pytest.mark.parametrize("auto_accept", [False, True])
     @pytest.mark.parametrize("sdk_failure", [False, True])
+    @pytest.mark.parametrize("toggle_pause", [False, True])
+    @pytest.mark.parametrize("stop_on_pause", [False, True])
     async def test_plan_approval_and_next_node(
         self,
+        *,
         db_session: AsyncSession,
         redis_client: Redis,
         tmp_path: Path,
@@ -1539,6 +1542,8 @@ class TestLibraryLink:
         pause_after: bool,
         auto_accept: bool,
         sdk_failure: bool,
+        toggle_pause: bool,
+        stop_on_pause: bool,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         task = await _make_task_with_pipeline(db_session)
@@ -1590,6 +1595,14 @@ class TestLibraryLink:
         patch_plan_mode_signals(monkeypatch, accept_manually)
 
         async def agent_turn() -> None:
+            if not context.plan_mode and len(fake.queries) == 2 and toggle_pause:
+                await db_session.execute(
+                    sa.update(TaskNode)
+                    .where(TaskNode.task_id == task.id, TaskNode.order_index == 0)
+                    .values(pause_after=not pause_after)
+                    .execution_options(synchronize_session=False),
+                )
+                await db_session.commit()
             if context.plan_mode:
                 task.auto_accept_plan = auto_accept
                 await db_session.flush()
@@ -1600,8 +1613,14 @@ class TestLibraryLink:
                 assert isinstance(result, PermissionResultDeny)
                 assert result.interrupt is True
 
-        async def unexpected_second_pause() -> CheckpointDecision:
-            raise AssertionError("An accepted plan must not pause twice")
+        paused_after: list[int] = []
+
+        async def pause() -> CheckpointDecision:
+            paused_after.append(len(fake.queries))
+            logs = await _node_logs_for(db_session, task.id)
+            assert logs[-1].plan_execution is not None
+            assert logs[-1].plan_execution["phase"] == "complete"
+            return CheckpointDecision.STOP if stop_on_pause else CheckpointDecision.CONTINUE
 
         fake = FakeClaudeAgentClient(
             messages_per_query=[
@@ -1621,9 +1640,26 @@ class TestLibraryLink:
             claude_session=ClaudeCodeSession(fake),
             repos_path=tmp_path,
             active_node_context=context,
-            pause_after_node=unexpected_second_pause,
+            pause_after_node=pause,
         )
         assert reviewed.is_set() == (not auto_accept)
+        should_pause = pause_after != toggle_pause
+        assert paused_after == ([2] if should_pause else [])
+        if should_pause and stop_on_pause:
+            assert outcome.stopped
+            assert not outcome.completed
+            assert outcome.failed_order_index == 1
+            assert len(fake.queries) == 2
+            outcome = await run_pipeline(
+                db_session,
+                task=task,
+                claude_session=ClaudeCodeSession(fake),
+                repos_path=tmp_path,
+                active_node_context=context,
+                start_after_order_index=outcome.failed_order_index - 1,
+                pause_after_node=pause,
+            )
+            assert paused_after == [2]
         assert outcome.completed
         assert fake.permission_modes == ["plan", "acceptEdits"]
         assert fake.queries == [
