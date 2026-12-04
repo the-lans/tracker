@@ -18,6 +18,7 @@ from clients.cliproxy import (
     OAuthState,
     OAuthStatus,
 )
+from services.errors import ExternalServiceError
 
 _KEY = "management-key"
 _CREDENTIAL = "claude-owner@example.com.json"
@@ -213,6 +214,13 @@ class TestCredentials:
                 status=None,
             ),
         ]
+
+    @pytest.mark.parametrize(
+        "body", [{}, {"models": None}, {"models": [{}]}, {"models": [{"id": 5}]}]
+    )
+    async def test_invalid_models_not_empty(self, body: dict[str, Any]) -> None:
+        with pytest.raises(ExternalServiceError):
+            await _client(_Proxy(_ok(body))).credential_models(_CREDENTIAL)
 
     async def test_models(self) -> None:
         models = {"models": [{"id": f"{_PREFIX}/claude-opus-5-5"}, {"id": f"{_PREFIX}/x"}]}

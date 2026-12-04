@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Check, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -40,10 +41,10 @@ export function ConfirmDialog({
         </DialogHeader>
         <DialogFooter>
           <Button variant="secondary" onClick={() => onOpenChange(false)}>
-            Отмена
+            <X aria-hidden="true" /> Отмена
           </Button>
           <Button variant={danger ? "danger" : "primary"} onClick={onConfirm} disabled={pending}>
-            {confirmLabel}
+            <Check aria-hidden="true" /> {confirmLabel}
           </Button>
         </DialogFooter>
       </DialogContent>

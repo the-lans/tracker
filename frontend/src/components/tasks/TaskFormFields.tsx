@@ -1,12 +1,12 @@
 import { Input, Textarea } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { StartLlmAccountSelect } from "@/components/common/inputs/StartLlmAccountSelect";
 import { TaskRepositoryPicker } from "@/components/tasks/TaskRepositoryPicker";
 import { useLlmAccounts } from "@/hooks/useLlmAccounts";
 import { useAuth } from "@/hooks/useAuth";
 import type { TaskFormValues } from "@/components/tasks/taskForm.types";
 import { EmptyState } from "@/components/common/feedback/EmptyState";
-import { AUTO_ACCOUNT, AUTO_ACCOUNT_LABEL, startAccountOptions } from "@/lib/llmAccounts";
+import { startAccountOptions } from "@/lib/llmAccounts";
 
 const WHITESPACE_RE = /\s/;
 
@@ -93,22 +93,9 @@ export function TaskFormFields({
           Необязателен: «Автоматически» — аккаунт выберет трекер. LLM нужен нодам с промтами,
           слэш-командами и планированием; задаче из одних скриптов не нужен.
         </div>
-        <Select
-          value={value.llmAccountId || AUTO_ACCOUNT}
-          onValueChange={(choice) => onChange({ llmAccountId: choice === AUTO_ACCOUNT ? "" : choice })}
-        >
-          <SelectTrigger id="task-llm-account">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={AUTO_ACCOUNT}>{AUTO_ACCOUNT_LABEL}</SelectItem>
-            {(llmAccounts ?? []).map((account) => (
-              <SelectItem key={account.id} value={account.id}>
-                {account.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <StartLlmAccountSelect id="task-llm-account" label="Стартовый LLM-аккаунт"
+          value={value.llmAccountId || null} accounts={llmAccounts ?? []}
+          onChange={(id) => onChange({ llmAccountId: id ?? "" })} />
         {ownAccounts && ownAccounts.length === 0 && (
           <EmptyState
             compact

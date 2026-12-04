@@ -9,6 +9,7 @@ import { ProtectedRoute, AdminRoute } from "@/components/layout/ProtectedRoute";
 import { LoginPage } from "@/pages/LoginPage";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { KnowledgePage } from "@/pages/KnowledgePage";
+import { ChatsPage } from "@/pages/ChatsPage";
 import { DailyPage } from "@/pages/DailyPage";
 import { TaskPage } from "@/pages/TaskPage";
 import { PipelinesPage } from "@/pages/PipelinesPage";
@@ -37,6 +38,7 @@ export function App() {
                 <Route element={<AppShell />}>
                   <Route index element={<DashboardPage />} />
                   <Route path="knowledge" element={<KnowledgePage />} />
+                  <Route path="chats" element={<ChatsPage />} />
                   <Route path="daily" element={<DailyPage />} />
                   <Route path="tasks/:taskId" element={<TaskPage />} />
                   <Route path="pipelines" element={<PipelinesPage />} />

@@ -18,6 +18,7 @@ const buttonVariants = cva(
       size: {
         default: "h-10 px-4 short:h-9",
         sm: "h-9 px-3 text-body short:h-8",
+        compact: "touch-hit h-8 min-h-0! px-2 text-small short:h-8",
         icon: "h-9 w-9 p-0 short:h-8 short:w-8",
       },
     },

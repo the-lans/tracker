@@ -32,7 +32,7 @@ class TestPromptCatalog:
         response = await admin_client.get("/agent-prompts")
         assert response.status_code == 200
         entries = response.json()
-        assert len(entries) == len(definitions()) == 12
+        assert len(entries) == len(definitions()) == 14
         assert all(not entry["overridden"] and entry["revision"] == 0 for entry in entries)
         assert await load_prompt_texts(db_session) == {
             key: entry.text for key, entry in definitions().items()
@@ -219,3 +219,26 @@ class TestRuntimePrompts:
         assert (
             recovery_notice({"recovery_notice": "legacy"}, resolve=current.__getitem__) == "legacy"
         )
+
+
+async def test_chat_reply_override_and_reset(
+    admin_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from services.chat_generation import _prompt
+
+    key = "message.chat_reply"
+    text = "Новые правила. {repository_versions} {message_history}{user_instructions}"
+    saved = await admin_client.put(f"/agent-prompts/{key}", json={"text": text, "revision": 0})
+    assert saved.status_code == 200
+    assert _prompt("Кратко", [], [], await load_prompt_texts(db_session)).startswith(
+        "Новые правила."
+    )
+    invalid = await admin_client.put(
+        f"/agent-prompts/{key}", json={"text": "Нет контекста", "revision": 1}
+    )
+    assert invalid.status_code == 422
+    reset = await admin_client.delete(f"/agent-prompts/{key}?revision=1")
+    assert reset.status_code == 200
+    assert _prompt("", [], [], await load_prompt_texts(db_session)).startswith(
+        "Подготовь один точный ответ"
+    )

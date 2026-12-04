@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { RepositoryBranchField } from "@/components/repositories/RepositoryBranchField";
@@ -39,6 +40,7 @@ export function RepositoryForm({
   const updateRepository = useUpdateRepository(repository?.id ?? "");
   const [name, setName] = useState(repository?.name ?? "");
   const [gitUrl, setGitUrl] = useState(repository?.git_url ?? "");
+  const [availableForChats, setAvailableForChats] = useState(repository?.available_for_chats ?? true);
   const [defaultBranch, setDefaultBranch] = useState(
     repository?.default_branch ?? DEFAULT_REPOSITORY_BRANCH,
   );
@@ -58,6 +60,7 @@ export function RepositoryForm({
     const body = {
       name,
       git_url: gitUrl,
+      available_for_chats: availableForChats,
       default_branch: defaultBranch.trim(),
       default_template_id: templateId === NO_TEMPLATE ? null : templateId,
       git_credential_id: selectedCredentialId,
@@ -96,6 +99,10 @@ export function RepositoryForm({
           gitUrl={gitUrl}
           credentialId={selectedCredentialId}
         />
+        <div className="flex items-center justify-between gap-3">
+          <Label htmlFor="repo-available-for-chats">Доступен для чатов</Label>
+          <Switch id="repo-available-for-chats" checked={availableForChats} onCheckedChange={setAvailableForChats} />
+        </div>
         <div>
           <Label htmlFor="repo-template">Шаблон по умолчанию</Label>
           <Select value={templateId} onValueChange={setTemplateId}>

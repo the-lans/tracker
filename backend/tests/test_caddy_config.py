@@ -61,6 +61,10 @@ class TestSecurityHeaders:
 
         csp = headers["Content-Security-Policy"][0]
         assert all(part in csp for part in _REQUIRED_CSP_PARTS), csp
+        image_policy = next(part for part in csp.split(";") if part.strip().startswith("img-src"))
+        assert "https://*.slack-edge.com" in image_policy
+        assert "https://secure.gravatar.com" in image_policy
+        assert "https:" not in image_policy.split()
         assert "'unsafe-eval'" not in csp
         assert "script-src 'self' 'unsafe-inline'" not in csp
         assert headers["X-Content-Type-Options"] == ["nosniff"]

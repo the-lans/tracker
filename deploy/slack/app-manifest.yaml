@@ -1,0 +1,33 @@
+display_information:
+  name: Tracker
+oauth_config:
+  scopes:
+    user:
+      - emoji:read
+      - reactions:read
+      - users:read
+      - channels:read
+      - groups:read
+      - channels:history
+      - groups:history
+      - im:history
+      - mpim:history
+      - im:read
+      - mpim:read
+      - search:read
+      - files:read
+      - chat:write
+settings:
+  event_subscriptions:
+    request_url: https://tracker.botelo.ru/slack/events
+    user_events:
+      - emoji_changed
+      - reaction_added
+      - reaction_removed
+      - message.channels
+      - message.groups
+      - message.im
+      - message.mpim
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

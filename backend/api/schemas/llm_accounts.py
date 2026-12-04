@@ -56,6 +56,7 @@ class LlmAccountFields(BaseModel):
     default_effort: ReasoningEffort
     switch_order: int
     status: LlmAccountStatus
+    disabled_reason: str | None = None
     rate_limit_resets_at: datetime | None
     usage_5h_pct: Decimal | None
     usage_week_pct: Decimal | None

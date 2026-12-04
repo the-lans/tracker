@@ -55,6 +55,27 @@ _VERIFY_SCHEDULE = moscow_cron(time(2, 0), weekday=_SUNDAY)
 # в секундах, строка — crontab по UTC, _NIGHT_SCHEDULE — от ночного окна.
 _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
     (
+        "purge_chat_snapshots",
+        "Очистка снимков чатов",
+        "Удаляет старые снимки кода после завершения генерации",
+        "tasks.periodic.purge_chat_snapshots",
+        _DAY,
+    ),
+    (
+        "recover_chats",
+        "Восстановление чатов",
+        "Возобновляет обработку событий Slack и генерацию ответов",
+        "tasks.periodic.recover_chats",
+        _MINUTE,
+    ),
+    (
+        "refresh_chat_repositories",
+        "Обновление репозиториев чатов",
+        "Обновляет основные ветки доступных для чатов репозиториев",
+        "tasks.periodic.refresh_chat_repositories",
+        30 * _MINUTE,
+    ),
+    (
         "check_scheduled_tasks_for_autostart",
         "Автозапуск запланированных задач",
         "Ставит в очередь (ready) задачи до запуска с автозапуском и наступившим "

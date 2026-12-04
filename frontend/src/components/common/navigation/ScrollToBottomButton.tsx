@@ -1,4 +1,5 @@
 import { ArrowDown } from "lucide-react";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
 /**
@@ -11,13 +12,15 @@ import { Button } from "@/components/ui/button";
 export function ScrollToBottomButton({
   hasUnseen,
   onClick,
+  className,
 }: {
   hasUnseen: boolean;
   onClick: () => void;
+  className?: string;
 }) {
   // Позиционирует обёртка: `touch-hit` у кнопки задаёт `position: relative` и перебил бы `absolute`.
   return (
-    <div className="absolute bottom-3 right-5 z-10 short:hidden">
+    <div className={cn("absolute bottom-3 right-5 z-10", className)}>
       <Button
         type="button"
         size="icon"

@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
-import { ScrollToBottomButton } from "@/components/tasks/ScrollToBottomButton";
+import { ScrollToBottomButton } from "@/components/common/navigation/ScrollToBottomButton";
 
 describe("ScrollToBottomButton", () => {
   test("клик прокручивает ленту к концу", async () => {

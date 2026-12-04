@@ -60,6 +60,7 @@ class LlmAccount(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
         pg_enum(LlmAccountStatus, name="llm_account_status"),
         default=LlmAccountStatus.LOGIN_REQUIRED,
     )
+    disabled_reason: Mapped[str | None] = mapped_column(sa.Text)
     # Когда истекает исчерпанное окно лимита (раздел 16.2, `check_llm_account_limits`).
     rate_limit_resets_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     # Реальный отказ модели/провайдера: общий снимок расхода его не отменяет.

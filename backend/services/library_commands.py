@@ -121,6 +121,7 @@ async def list_commands(
     prefix: str,
     limit: int,
     offset: int,
+    node_type: NodeType | None = None,
 ) -> Sequence[Node]:
     # Имя пользователя строгое: административный доступ не смешивает библиотеки.
     query = sa.select(Node).where(
@@ -129,6 +130,8 @@ async def list_commands(
         Node.is_archived.is_(False),
         Node.slash_name.is_not(None),
     )
+    if node_type is not None:
+        query = query.where(Node.node_type == node_type)
     if prefix:
         query = query.where(
             Node.slash_name.startswith(prefix.lower().removeprefix("/"), autoescape=True)

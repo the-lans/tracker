@@ -47,6 +47,9 @@ class Repository(UUIDPrimaryKeyMixin, Base):
     default_template_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("templates.id"))
     git_credential_id: Mapped[uuid.UUID | None] = mapped_column(sa.ForeignKey("git_credentials.id"))
     test_profile: Mapped[JsonValue | None] = mapped_column(JSONB)
+    available_for_chats: Mapped[bool] = mapped_column(
+        sa.Boolean, default=True, server_default=sa.true()
+    )
     git_credential: Mapped[GitCredential | None] = relationship(lazy="selectin")
 
 

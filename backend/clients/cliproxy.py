@@ -217,7 +217,15 @@ class CliproxyManagementClient:
     async def credential_models(self, credential: str) -> list[str]:
         """Модели учётки — уже с её префиксом (`<префикс>/<модель>`)."""
         data = await self._request("GET", "/credentials/models", params={"name": credential})
-        return [str(item["id"]) for item in data.get("models") or [] if isinstance(item, dict)]
+        models = data.get("models")
+        if not isinstance(models, list) or not all(
+            isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+            for item in models
+        ):
+            raise ExternalServiceError(
+                "Прокси вернул некорректный список моделей", is_transient=True
+            )
+        return [item["id"] for item in models]
 
     async def set_credential_prefix(self, credential: str, prefix: str) -> None:
         await self._request(

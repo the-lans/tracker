@@ -82,6 +82,9 @@ export function LlmAccountRow({
               Лимит до {formatDateTime(account.rate_limit_resets_at)}
             </div>
           )}
+          {disabled && account.disabled_reason && (
+            <p className="break-words text-small text-warning-text">{account.disabled_reason}</p>
+          )}
           <OwnerLabel ownerId={account.created_by} />
         </div>
       </div>

@@ -91,6 +91,7 @@ USAGE_MAX_AGE = timedelta(seconds=60)
 # Раздел 19.7: выбор по одному пользователю — под блокировкой, чтобы
 # параллельные задачи не открыли два окна разом. Выбор занимает доли секунды;
 # не дождавшись, ход выбирает без блокировки, а не падает.
+PINNED_ACCOUNT_KEY = "llm:task-account-pin:{task_id}"
 ROUTE_LOCK_KEY = "llm-route:{user_id}"
 ROUTE_LOCK_TTL_SECONDS = 30
 ROUTE_LOCK_WAIT_SECONDS = 10.0
@@ -300,6 +301,9 @@ class TaskAccountRouter:
         Маршрут сжатия на прежнем аккаунте; None — он не может выполнить ход:
         исключён (нет входа, выключен, без модели) или исчерпан.
         """
+        pinned = await self._pinned_account_id()
+        if pinned is not None and pinned != previous_id:
+            return None
         account = await self._db.get(LlmAccount, previous_id, populate_existing=True)
         if account is None:
             return None
@@ -373,6 +377,10 @@ class TaskAccountRouter:
         )
         return await self._db.scalar(last_turn) or task.llm_account_id
 
+    async def _pinned_account_id(self) -> uuid.UUID | None:
+        raw = await self._redis.get(PINNED_ACCOUNT_KEY.format(task_id=self._task.id))
+        return uuid.UUID(raw.decode() if isinstance(raw, bytes) else raw) if raw else None
+
     async def _accounts(self) -> list[LlmAccount]:
         stmt = (
             sa.select(LlmAccount)
@@ -380,6 +388,17 @@ class TaskAccountRouter:
             .order_by(LlmAccount.switch_order)
             .execution_options(populate_existing=True)
         )
+        pinned = await self._pinned_account_id()
+        if pinned is not None:
+            account = await self._db.get(LlmAccount, pinned, populate_existing=True)
+            if (
+                account is not None
+                and account.status is LlmAccountStatus.DISABLED
+                and account.disabled_reason
+            ):
+                await self._redis.delete(PINNED_ACCOUNT_KEY.format(task_id=self._task.id))
+            else:
+                stmt = stmt.where(LlmAccount.id == pinned)
         return list((await self._db.execute(stmt)).scalars())
 
     async def _threshold(self) -> int:

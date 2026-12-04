@@ -102,6 +102,14 @@ class User(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
         default=DEFAULT_CI_AGENT_MODEL,
         server_default=DEFAULT_CI_AGENT_MODEL,
     )
+    chat_start_llm_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        sa.ForeignKey(
+            "llm_accounts.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_users_chat_start_llm_account",
+        )
+    )
     llm_compact_on_switch: Mapped[bool] = mapped_column(
         sa.Boolean,
         default=True,

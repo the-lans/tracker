@@ -37,6 +37,14 @@ export function useUpdateLlmThresholds() {
   });
 }
 
+export function useUpdateChatStartAccount() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (accountId: string | null) => api.put<User>("/profile/chat-start-account", { account_id: accountId }),
+    onSuccess: (profile) => queryClient.setQueryData(PROFILE_KEY, profile),
+  });
+}
+
 /** Раздел 19.7: сжатие контекста `/compact` при смене LLM-аккаунта. */
 export function useUpdateLlmCompact() {
   const queryClient = useQueryClient();

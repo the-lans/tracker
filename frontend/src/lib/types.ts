@@ -252,6 +252,7 @@ export interface User {
   ci_agent_provider: string;
   ci_agent_effort: ReasoningEffort;
   ci_agent_model: string;
+  chat_start_llm_account_id: string | null;
   llm_compact_on_switch: boolean;
   /** Раздел 14.4: лимит параллельных задач, задаёт администратор (1–50). */
   max_parallel_tasks: number;
@@ -746,6 +747,7 @@ export type NodeUpdateRequest = Partial<NodeCreateRequest> & { is_archived?: boo
 // --- Репозитории / шаблоны -----------------------------------------------
 
 export interface Repository {
+  available_for_chats?: boolean;
   test_profile?: TestProfile | null;
   git_credential_id?: string | null;
   id: string;
@@ -757,6 +759,7 @@ export interface Repository {
 }
 
 export interface RepositoryCreateRequest {
+  available_for_chats?: boolean;
   test_profile?: TestProfile | null;
   name: string;
   git_url: string;
@@ -840,6 +843,7 @@ export interface LlmAccount {
   /** Место в порядке переключения (раздел 19.7). */
   switch_order: number;
   status: LlmAccountStatus;
+  disabled_reason?: string | null;
   rate_limit_resets_at: string | null;
   /** Расход окон лимита в процентах — строки Decimal; null — неизвестен. */
   usage_5h_pct: string | null;
