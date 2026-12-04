@@ -56,8 +56,8 @@ _VERIFY_SCHEDULE = moscow_cron(time(2, 0), weekday=_SUNDAY)
 _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
     (
         "purge_chat_snapshots",
-        "Очистка снимков чатов",
-        "Удаляет старые снимки кода после завершения генерации",
+        "Очистка данных чатов",
+        "Очищает историю, вложения и оставшиеся снимки прежней версии; общий код сохраняет",
         "tasks.periodic.purge_chat_snapshots",
         _DAY,
     ),
@@ -71,7 +71,7 @@ _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
     (
         "refresh_chat_repositories",
         "Обновление репозиториев чатов",
-        "Обновляет основные ветки доступных для чатов репозиториев",
+        "Обновляет общие рабочие репозитории чатов; занятые моделью откладывает",
         "tasks.periodic.refresh_chat_repositories",
         30 * _MINUTE,
     ),

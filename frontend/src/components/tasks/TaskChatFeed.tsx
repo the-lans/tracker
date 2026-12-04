@@ -2,7 +2,7 @@ import { useLayoutEffect, useState, type ReactNode } from "react";
 import { MessagesSquare } from "lucide-react";
 import { EmptyState } from "@/components/common/feedback/EmptyState";
 import { NodeLogEntry } from "@/components/tasks/NodeLogEntry";
-import { DateSeparator } from "@/components/tasks/DateSeparator";
+import { DateSeparator } from "@/components/common/feedback/DateSeparator";
 import { ScrollToBottomButton } from "@/components/common/navigation/ScrollToBottomButton";
 import { SessionEventNotice } from "@/components/tasks/SessionEventNotice";
 import { Composer } from "@/components/tasks/Composer";

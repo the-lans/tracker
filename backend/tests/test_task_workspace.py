@@ -1,4 +1,5 @@
-"""Тесты `services/task_workspace.py`: клон репозиториев задачи, файлы
+"""
+Тесты `services/task_workspace.py`: клон репозиториев задачи, файлы
 шаблона, push по завершении (разделы 1.2, 3.1, 11.3, 17.4 ТЗ).
 
 Origin — локальный bare-репозиторий (файловый transport git), как в
@@ -32,8 +33,8 @@ from services.task_workspace import (
     clone_missing_repositories,
     prepare_task_workspace,
     push_task_workspace,
-    write_template_files,
 )
+from services.workspace_templates import write_template_files
 from tests.factories import make_task, make_user
 
 if TYPE_CHECKING:
@@ -326,8 +327,10 @@ class TestCleanupDuringParentSummary:
         child_status: TaskStatus,
         allowed: bool,
     ) -> None:
-        """Пока сессия родителя пересказывает историю (ответвление работает в
-        его директории), очистка папки родителя запрещена."""
+        """
+        Пока сессия родителя пересказывает историю (ответвление работает в
+        его директории), очистка папки родителя запрещена.
+        """
         parent = await _make_task(db_session)
         parent.status = TaskStatus.DONE
         child = await _make_task(db_session)

@@ -14,9 +14,13 @@ from db.models.enums import BackupRunStatus
 from db.models.settings import (
     DEFAULT_BACKUP_FOLDER,
     DEFAULT_BACKUP_RETENTION_COUNT,
+    DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS,
+    DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS,
     MAX_BACKUP_RETENTION_COUNT,
+    MAX_CHAT_RETENTION_DAYS,
     MAX_LLM_COMPACT_MIN_CONTEXT_CHARS,
     MIN_BACKUP_RETENTION_COUNT,
+    MIN_CHAT_RETENTION_DAYS,
 )
 from db.models.users import (
     MAX_LLM_SWITCH_THRESHOLD_PCT,
@@ -36,6 +40,16 @@ _MAX_BACKUP_FIELD_LENGTH = 255
 class SystemSettingsBody(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
+    chat_hidden_direct_retention_days: int = Field(
+        default=DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS,
+        ge=MIN_CHAT_RETENTION_DAYS,
+        le=MAX_CHAT_RETENTION_DAYS,
+    )
+    chat_hidden_thread_retention_days: int = Field(
+        default=DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS,
+        ge=MIN_CHAT_RETENTION_DAYS,
+        le=MAX_CHAT_RETENTION_DAYS,
+    )
     default_timeout_seconds: TimeoutSeconds
     default_max_retries: MaxRetries
     default_retry_base_delay_seconds: RetryBaseDelaySeconds

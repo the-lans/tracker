@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 
 import pytest
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+from claude_agent_sdk.types import ToolPermissionContext
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,23 +21,29 @@ from db.models.agent_prompts import AgentPromptOverride
 from db.models.chats import Chat, ChatMessage
 from db.models.enums import ReasoningEffort
 from db.models.users import User
+from prompts.catalog import prompt_text
 from services import chat_generation
-from services.chat_workspace import RepositorySnapshot
+from services.chat_workspace import RepositoryVersion
+from services.chats import create_chat, list_messages
+from services.chats import reset_context as reset_chat_context
 from services.ci_turn_gate import reservation_key
+from services.crypto import encrypt
+from services.errors import ServiceUnavailableError
 from services.llm_account_choice import LlmLimitWaitError
 from services.llm_routing import TurnRoute
+from services.maintenance import MAINTENANCE_KEY
+from tasks import chat_generation as task
 from tests.factories import make_llm_account
+from tests.test_deploy_sessions import _deploy
 from tests.test_plan_mode import _non_closing_session_factory
 
 
 async def test_worker_leaves_queued_generation_during_deployment(
     redis_client: Redis, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from services.maintenance import MAINTENANCE_KEY
-    from tasks import chat_generation as task
 
     @asynccontextmanager
-    async def connection():  # type: ignore[no-untyped-def]
+    async def connection() -> AsyncIterator[Redis]:
         yield redis_client
 
     called = False
@@ -60,9 +68,6 @@ async def test_generation_claim_stays_queued_if_deployment_starts(
     redis_client: Redis,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from services.errors import ServiceUnavailableError
-    from services.maintenance import MAINTENANCE_KEY
-    from tasks import chat_generation as task
 
     chat = Chat(
         id=uuid.uuid4(),
@@ -97,7 +102,6 @@ async def test_generation_claim_stays_queued_if_deployment_starts(
 async def test_deployment_counts_running_chat_generations(
     db_session: AsyncSession, current_user: User
 ) -> None:
-    from tests.test_deploy_sessions import _deploy
 
     before = (await _deploy.deployment_state(db_session)).blockers
     chat = Chat(id=uuid.uuid4(), user_id=current_user.id, title="Тест", generation_status="running")
@@ -114,14 +118,16 @@ async def test_write_permissions_are_limited_to_output(tmp_path: Path) -> None:
     output.mkdir()
     callback = chat_generation.output_permission(output, tmp_path)
     assert isinstance(
-        await callback("Write", {"file_path": str(output / "answer.txt")}, None),
+        await callback("Write", {"file_path": str(output / "answer.txt")}, ToolPermissionContext()),
         PermissionResultAllow,
     )
     assert isinstance(
-        await callback("Write", {"file_path": str(tmp_path / "repo.py")}, None),
+        await callback("Write", {"file_path": str(tmp_path / "repo.py")}, ToolPermissionContext()),
         PermissionResultDeny,
     )
-    assert isinstance(await callback("Bash", {"command": "echo x"}, None), PermissionResultDeny)
+    assert isinstance(
+        await callback("Bash", {"command": "echo x"}, ToolPermissionContext()), PermissionResultDeny
+    )
 
 
 async def test_limit_wait_preserves_draft_and_schedules_retry(
@@ -147,23 +153,23 @@ async def test_limit_wait_preserves_draft_and_schedules_retry(
     )
 
     @asynccontextmanager
-    async def connection():  # type: ignore[no-untyped-def]
+    async def connection() -> AsyncIterator[Redis]:
         yield redis_client
 
     async def heartbeat(*args: Any) -> None:
         await asyncio.Event().wait()
 
-    async def snapshot(*args: Any, **kwargs: Any) -> list[RepositorySnapshot]:
-        return []
+    @asynccontextmanager
+    async def workspace(*args: Any, **kwargs: Any) -> AsyncIterator[list[RepositoryVersion]]:
+        yield []
 
     async def route(*args: Any, **kwargs: Any) -> None:
         raise LlmLimitWaitError(datetime.now(UTC) + timedelta(minutes=5))
 
     monkeypatch.setattr(chat_generation, "redis_connection", connection)
     monkeypatch.setattr(chat_generation, "_heartbeat", heartbeat)
-    monkeypatch.setattr(chat_generation, "prepare_snapshot", snapshot)
+    monkeypatch.setattr(chat_generation, "prepare_chat_workspace", workspace)
     monkeypatch.setattr(chat_generation, "choose_chat_route", route)
-    monkeypatch.setattr(chat_generation, "remove_snapshot", lambda *args: None)
     retry = await chat_generation.execute_generation(chat.id, generation_id)
     await db_session.refresh(chat)
     assert retry is not None and retry == chat.generation_next_attempt_at
@@ -174,11 +180,17 @@ async def test_limit_wait_preserves_draft_and_schedules_retry(
 @pytest.mark.parametrize("fails", [False, True])
 @pytest.mark.parametrize("overridden", [False, True])
 @pytest.mark.parametrize("discussion", [False, True])
+@pytest.mark.parametrize(
+    ("reset_context", "fresh_session"), [(False, False), (False, True), (True, False)]
+)
 async def test_generation_result_and_previous_draft(
+    *,
     prompt: str,
     fails: bool,
     overridden: bool,
     discussion: bool,
+    reset_context: bool,
+    fresh_session: bool,
     tmp_path: Path,
     db_session: AsyncSession,
     current_user: User,
@@ -191,10 +203,25 @@ async def test_generation_result_and_previous_draft(
         user_id=current_user.id,
         title="Тред",
         draft="Старый ответ",
-        session_id="old-session",
+        session_id=None if fresh_session else "old-session",
+        session_system_prompt=None if fresh_session else "Правила исходной сессии",
     )
     db_session.add(chat)
     await db_session.commit()
+    if reset_context:
+        db_session.add(
+            ChatMessage(
+                chat_id=chat.id,
+                author="U2",
+                content="Забытый контекст",
+                slack_ts="1577836800.000001",
+                created_at=datetime(2020, 1, 1, tzinfo=UTC),
+            )
+        )
+        await db_session.flush()
+        db_session.add(ChatMessage(chat_id=chat.id, author="U2", content="Последний вопрос"))
+        await db_session.commit()
+        await reset_chat_context(db_session, user=current_user, chat_id=chat.id)
     generation_id = uuid.uuid4()
     newer_generation_id = uuid.uuid4()
     newer_reservation = reservation_key(current_user.id, newer_generation_id)
@@ -230,10 +257,18 @@ async def test_generation_result_and_previous_draft(
             )
         )
         await db_session.commit()
+    if overridden:
+        db_session.add(
+            AgentPromptOverride(
+                key="system.chat",
+                revision=1,
+                updated_by=current_user.id,
+                text="Новые стартовые правила чата",
+            )
+        )
+        await db_session.commit()
     secret_snapshot = discussion and bool(prompt) and not overridden
     if secret_snapshot:
-        from services.crypto import encrypt
-
         chat.generation_input_encrypted = encrypt("Ответь SECRET_RUNTIME")
         chat.generation_prompt = "Ответь ••••••"
         await db_session.commit()
@@ -243,18 +278,19 @@ async def test_generation_result_and_previous_draft(
     )
 
     @asynccontextmanager
-    async def redis_connection():  # type: ignore[no-untyped-def]
+    async def redis_connection() -> AsyncIterator[Redis]:
         yield redis_client
 
     @asynccontextmanager
-    async def token(*args: Any, **kwargs: Any):  # type: ignore[no-untyped-def]
+    async def token(*args: Any, **kwargs: Any) -> AsyncIterator[str]:
         observed["token_id"] = args[1]
         yield "session-token"
 
     async def heartbeat(*args: Any) -> None:
         await asyncio.Event().wait()
 
-    async def snapshot(*args: Any, **kwargs: Any) -> list[RepositorySnapshot]:
+    @asynccontextmanager
+    async def workspace(*args: Any, **kwargs: Any) -> AsyncIterator[list[RepositoryVersion]]:
         if discussion:
             # Even delayed Slack events with an old source timestamp append after the discussion.
             db_session.add(
@@ -267,7 +303,12 @@ async def test_generation_result_and_previous_draft(
                 )
             )
             await db_session.commit()
-        return [RepositorySnapshot(uuid.uuid4(), "service", "abc123")]
+        observed["workspace_open"] = True
+        try:
+            yield [RepositoryVersion(uuid.uuid4(), "service", "abc123")]
+        finally:
+            assert observed.get("disconnected")
+            observed["workspace_open"] = False
 
     async def route(*args: Any, **kwargs: Any) -> TurnRoute:
         return TurnRoute(account.id, "prefix", "model", ReasoningEffort.LOW, ReasoningEffort.LOW)
@@ -293,16 +334,18 @@ async def test_generation_result_and_previous_draft(
             return SimpleNamespace(is_error=False, text="Новый ответ", session_id="new-session")
 
         async def disconnect(self) -> None:
-            pass
+            assert observed["workspace_open"]
+            observed["disconnected"] = True
 
     def options(**kwargs: Any) -> Any:
         observed["resume"] = kwargs["resume_session_id"]
+        observed["system"] = kwargs["additional_system_prompt"]
         return SimpleNamespace(tools=None, max_turns=None)
 
     monkeypatch.setattr(chat_generation, "redis_connection", redis_connection)
     monkeypatch.setattr(chat_generation, "llm_session_token", token)
     monkeypatch.setattr(chat_generation, "_heartbeat", heartbeat)
-    monkeypatch.setattr(chat_generation, "prepare_snapshot", snapshot)
+    monkeypatch.setattr(chat_generation, "prepare_chat_workspace", workspace)
     monkeypatch.setattr(chat_generation, "choose_chat_route", route)
     monkeypatch.setattr(chat_generation, "build_chat_cli_env", cli_env)
     monkeypatch.setattr(chat_generation, "publish_route", publish)
@@ -311,10 +354,21 @@ async def test_generation_result_and_previous_draft(
     monkeypatch.setattr(chat_generation, "build_claude_agent_options", options)
     monkeypatch.setattr(chat_generation, "chat_config_dir", lambda _: tmp_path)
     monkeypatch.setattr(chat_generation, "ensure_history_retention", lambda *args, **kwargs: None)
-    monkeypatch.setattr(chat_generation, "remove_snapshot", lambda *args: None)
     assert await chat_generation.execute_generation(chat.id, generation_id) is None
     await db_session.refresh(chat)
-    assert observed["resume"] == "old-session"
+    assert observed["resume"] == (None if reset_context or fresh_session else "old-session")
+    assert observed["workspace_open"] is False
+    expected_system = (
+        ("Новые стартовые правила чата" if overridden else prompt_text("system.chat"))
+        if reset_context or fresh_session
+        else "Правила исходной сессии"
+    )
+    assert observed["system"] == expected_system
+    assert expected_system not in observed["prompt"]
+    if not fails:
+        assert chat.session_system_prompt == expected_system
+    assert "Забытый контекст" not in observed["prompt"]
+    assert ("Последний вопрос" in observed["prompt"]) == reset_context
     assert observed["token_id"] == generation_id and observed["route_id"] == generation_id
     assert await redis_client.get(newer_reservation) is not None
     await redis_client.delete(newer_reservation)
@@ -334,7 +388,6 @@ async def test_generation_result_and_previous_draft(
         assert chat.draft == "Старый ответ"
         if not fails:
             assert row.content == "Новый ответ"
-            from services.chats import list_messages
 
             timeline = await list_messages(db_session, chat=chat)
             assert timeline[-2].id == generation_id
@@ -367,8 +420,6 @@ def test_generation_instruction_includes_context_with_optional_prompt(prompt: st
 async def test_lost_worker_marks_local_discussion_failed(
     db_session: AsyncSession, current_user: User, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from services.chats import create_chat, list_messages
-    from tasks import chat_generation as task
 
     created = await create_chat(db_session, user=current_user, title="Обсуждение")
     chat = await chat_generation.queue_generation(

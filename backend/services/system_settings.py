@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 from app_logging.config import get_logger
 from db.models.enums import NodeType, ScriptLanguage
 from db.models.settings import (
+    DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS,
+    DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS,
     DEFAULT_LLM_COMPACT_MIN_CONTEXT_CHARS,
     DEFAULT_LLM_WEEK_THRESHOLD_PCT,
     SYSTEM_SETTINGS_ROW_ID,
@@ -62,6 +64,8 @@ class SystemSettingsValues:
     llm_switch_threshold_week_pct: int
     # Раздел 19.7: короче этого контекст при смене аккаунта не сжимается.
     llm_compact_min_context_chars: int
+    chat_hidden_direct_retention_days: int = DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS
+    chat_hidden_thread_retention_days: int = DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +112,8 @@ async def update_system_settings(
     settings.default_max_retries = values.default_max_retries
     settings.default_retry_base_delay_seconds = values.default_retry_base_delay_seconds
     settings.app_logs_retention_days = values.app_logs_retention_days
+    settings.chat_hidden_direct_retention_days = values.chat_hidden_direct_retention_days
+    settings.chat_hidden_thread_retention_days = values.chat_hidden_thread_retention_days
     settings.day_start_time = values.day_start_time
     settings.llm_switch_threshold_week_pct = values.llm_switch_threshold_week_pct
     settings.llm_compact_min_context_chars = values.llm_compact_min_context_chars

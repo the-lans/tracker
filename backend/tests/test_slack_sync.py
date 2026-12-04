@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import httpx
@@ -16,6 +17,7 @@ from clients.slack import SlackClient, SlackError, SlackIdentity
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.users import User
 from services import slack_sync
+from services.slack_events import direct_history
 from tests.test_plan_mode import _non_closing_session_factory
 
 
@@ -378,3 +380,85 @@ class TestSyncResilience:
             )
             == "Новое сообщение"
         )
+
+
+class TestDirectHistoryWindow:
+    async def test_recent_replies_survive(
+        self,
+        db_session: AsyncSession,
+        current_user: User,
+    ) -> None:
+
+        now = datetime.now(UTC)
+        root_ts = f"{(now - timedelta(days=20)).timestamp():.6f}"
+        reply_ts = f"{(now - timedelta(days=1)).timestamp():.6f}"
+        cutoff = now - timedelta(days=15)
+        chat = Chat(
+            id=uuid.uuid4(),
+            user_id=current_user.id,
+            title="ЛС",
+            hidden=True,
+            slack_team_id="T1",
+            slack_channel_id="D1",
+            slack_thread_ts="",
+            history_cleared_at=cutoff,
+        )
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        db_session.add_all([chat, connection])
+        await db_session.flush()
+        row = ChatMessage(
+            chat_id=chat.id,
+            author="U2",
+            content="Вчерашний ответ",
+            slack_ts=reply_ts,
+            created_at=now - timedelta(days=1),
+        )
+        db_session.add(row)
+        await db_session.commit()
+        requests: list[tuple[str | None, str | None]] = []
+
+        class Slack:
+            async def direct_conversations(self) -> list[dict[str, Any]]:
+                return []
+
+            async def search_mentions(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                return []
+
+            async def messages(
+                self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
+            ) -> list[dict[str, Any]]:
+                requests.append((thread_ts, oldest))
+                root = {
+                    "ts": root_ts,
+                    "user": "U2",
+                    "text": "Старый корень",
+                    "reply_count": 1,
+                    "latest_reply": reply_ts,
+                }
+                if thread_ts:
+                    return [
+                        root,
+                        {
+                            "ts": reply_ts,
+                            "user": "U2",
+                            "text": "Вчерашний ответ",
+                            "thread_ts": root_ts,
+                        },
+                    ]
+                return [] if oldest else [root]
+
+        client = cast(SlackClient, Slack())
+        await slack_sync._sync_contents(db_session, client, connection, now)
+        await db_session.refresh(row)
+        assert not row.deleted and row.content == "Вчерашний ответ"
+        assert (
+            await db_session.scalar(
+                sa.select(ChatMessage.id).where(ChatMessage.slack_ts == root_ts)
+            )
+            is None
+        )
+        assert (root_ts, f"{cutoff.timestamp():.6f}") in requests
+        history = await direct_history(
+            client, "D1", oldest=f"{cutoff.timestamp():.6f}", include_older_threads=True
+        )
+        assert [item["ts"] for item in history] == [reply_ts]

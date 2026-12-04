@@ -23,7 +23,8 @@ from services.task_artifacts import resolve_user_files_root
 logger = get_logger("slack_events")
 
 _SLACK_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-_TIMESTAMP = re.compile(r"^\d{1,16}(?:\.\d{1,6})?$")
+SLACK_TIMESTAMP_PATTERN = r"^\d{1,16}(?:\.\d{1,6})?$"
+_TIMESTAMP = re.compile(SLACK_TIMESTAMP_PATTERN)
 MISSING_SLACK_CONTENT = "Сообщение недоступно в Slack"
 
 
@@ -55,18 +56,43 @@ class DirectHistory(list[dict[str, Any]]):
 
 
 async def direct_history(
-    client: SlackClient, channel: str, *, oldest: str | None = None
+    client: SlackClient,
+    channel: str,
+    *,
+    oldest: str | None = None,
+    include_older_threads: bool = False,
 ) -> DirectHistory:
     """История ЛС вместе с ответами внутри её тредов."""
+    # Slack фильтрует history по времени корня, а не последнего ответа.
+    # Для полной сверки ЛС читаем корни, но возвращаем только нужный период.
     messages = (
-        await client.messages(channel, oldest=oldest) if oldest else await client.messages(channel)
+        await client.messages(channel, oldest=oldest)
+        if oldest and not include_older_threads
+        else await client.messages(channel)
     )
-    result = DirectHistory(messages)
+    cutoff = _timestamp(oldest)
+    result = DirectHistory(
+        item
+        for item in messages
+        if cutoff is None or (_timestamp(item.get("ts")) or Decimal(0)) > cutoff
+    )
     for message in messages:
         ts, count = message.get("ts"), message.get("reply_count")
         if _timestamp(ts) is not None and isinstance(count, int) and count > 0:
+            last_reply = _timestamp(message.get("latest_reply"))
+            if cutoff is not None and last_reply is not None and last_reply <= cutoff:
+                continue
             try:
-                result.extend(await client.messages(channel, thread_ts=ts))
+                replies = (
+                    await client.messages(channel, thread_ts=ts, oldest=oldest)
+                    if oldest
+                    else await client.messages(channel, thread_ts=ts)
+                )
+                result.extend(
+                    item
+                    for item in replies
+                    if cutoff is None or (_timestamp(item.get("ts")) or Decimal(0)) > cutoff
+                )
             except SlackError as exc:
                 if not object_unavailable(exc):
                     raise
@@ -208,18 +234,17 @@ async def _save_message(
     return result is not None or reactions_changed
 
 
-async def _show_after_personal_mention(
-    db: AsyncSession,
+def _new_personal_mention_revision(
     *,
-    chat: Chat,
-    connection: SlackConnection,
     event: dict[str, Any],
     item: dict[str, Any],
-    previous_text: str | None,
-) -> None:
+    user_id: str,
+    hidden_at: datetime,
+    previous_text: str | None = None,
+) -> Decimal | None:
     text = item.get("text")
-    if not isinstance(text, str) or not _mentioned(text, connection.slack_user_id):
-        return
+    if not isinstance(text, str) or not _mentioned(text, user_id):
+        return None
     edited = item.get("edited")
     revision = (
         (
@@ -230,16 +255,36 @@ async def _show_after_personal_mention(
         if event.get("subtype") == "message_changed"
         else _timestamp(item.get("ts"))
     )
-    assert chat.hidden_at is not None
-    if revision is None or revision <= Decimal(str(chat.hidden_at.timestamp())):
-        return
+    if revision is None or revision <= Decimal(str(hidden_at.timestamp())):
+        return None
     if event.get("subtype") == "message_changed":
         previous = event.get("previous_message")
         previous_text = previous.get("text") if isinstance(previous, dict) else previous_text
-        if not isinstance(previous_text, str) or _mentioned(
-            previous_text, connection.slack_user_id
-        ):
-            return
+        if not isinstance(previous_text, str) or _mentioned(previous_text, user_id):
+            return None
+    return revision
+
+
+async def _show_after_personal_mention(
+    db: AsyncSession,
+    *,
+    chat: Chat,
+    connection: SlackConnection,
+    event: dict[str, Any],
+    item: dict[str, Any],
+    previous_text: str | None,
+) -> None:
+    assert chat.hidden_at is not None
+    revision = _new_personal_mention_revision(
+        event=event,
+        item=item,
+        user_id=connection.slack_user_id,
+        hidden_at=chat.hidden_at,
+        previous_text=previous_text,
+    )
+    if revision is None:
+        return
+    text = item.get("text")
     # A delayed edit cannot reveal a chat using content superseded by a newer revision or deletion.
     current = await db.execute(
         sa.select(ChatMessage.content, ChatMessage.slack_revision, ChatMessage.deleted).where(
@@ -370,6 +415,31 @@ async def process_event(
             if not direct
             else None
         )
+        restored_history = None
+        if expired_thread is not None and expired_thread.hidden_at is not None:
+            mention_revision = _new_personal_mention_revision(
+                event=event,
+                item=item,
+                user_id=connection.slack_user_id,
+                hidden_at=expired_thread.hidden_at,
+            )
+            if mention_revision is None:
+                return
+            restored_history = await client.messages(channel, thread_ts=thread_key)
+            current_found = False
+            for historic in restored_history:
+                if historic.get("ts") != ts:
+                    continue
+                current_found = True
+                current_text = historic.get("text")
+                if (
+                    not isinstance(current_text, str)
+                    or not _mentioned(current_text, connection.slack_user_id)
+                    or historic.get("deleted")
+                ):
+                    return
+            if not current_found:
+                return
         if (
             not direct
             and (not isinstance(text, str) or not _mentioned(text, connection.slack_user_id))
@@ -403,9 +473,13 @@ async def process_event(
             if expired_thread is not None:
                 await db.delete(expired_thread)
             history = (
-                await direct_history(client, channel)
-                if direct
-                else await client.messages(channel, thread_ts=thread_key)
+                restored_history
+                if restored_history is not None
+                else (
+                    await direct_history(client, channel)
+                    if direct
+                    else await client.messages(channel, thread_ts=thread_key)
+                )
             )
             for historic in sorted(history, key=lambda row: str(row.get("ts", ""))):
                 await _save_message(db, client, chat, historic, include_reactions=True)

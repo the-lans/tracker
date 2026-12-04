@@ -4,6 +4,7 @@ import { TextareaResizeHandle } from "@/components/common/inputs/TextareaResizeH
 import { cn } from "@/lib/utils";
 
 type ResizableTextareaProps = TextareaHTMLAttributes<HTMLTextAreaElement> & {
+  getGrowthBudget?: () => number;
   textOverlay?: ReactNode;
   resizeLabel?: string;
   resizePosition?: "top" | "bottom";
@@ -13,7 +14,7 @@ type ResizableTextareaProps = TextareaHTMLAttributes<HTMLTextAreaElement> & {
 
 /** Поле чата с общей ручкой изменения высоты мышью, касанием и клавиатурой. */
 export const ResizableTextarea = forwardRef<HTMLTextAreaElement, ResizableTextareaProps>(
-  ({ textOverlay, resizeLabel, resizePosition = "top", height: controlledHeight, onHeightChange, className, style, ...props }, ref) => {
+  ({ getGrowthBudget, textOverlay, resizeLabel, resizePosition = "top", height: controlledHeight, onHeightChange, className, style, ...props }, ref) => {
     const fieldRef = useRef<HTMLTextAreaElement>(null);
     const overlayRef = useRef<HTMLDivElement>(null);
     const [height, setHeight] = useState<number>();
@@ -32,7 +33,7 @@ export const ResizableTextarea = forwardRef<HTMLTextAreaElement, ResizableTextar
           style={{ ...style, height: controlledHeight ?? height ?? style?.height,
             ...(textOverlay ? { position: "relative", color: "transparent", caretColor: "var(--color-text)", backgroundColor: "transparent" } : {}),
           }} />
-        <TextareaResizeHandle fieldRef={fieldRef} onResize={(nextHeight) => { setHeight(nextHeight); onHeightChange?.(nextHeight); }}
+        <TextareaResizeHandle getGrowthBudget={getGrowthBudget} fieldRef={fieldRef} onResize={(nextHeight) => { setHeight(nextHeight); onHeightChange?.(nextHeight); }}
           label={resizeLabel} disabled={props.disabled} position={resizePosition} />
       </div>
     );

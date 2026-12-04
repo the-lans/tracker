@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, test } from "vitest";
-import { DateSeparator } from "@/components/tasks/DateSeparator";
+import { DateSeparator } from "@/components/common/feedback/DateSeparator";
 
 describe("DateSeparator", () => {
   test("показывает дату и не мешает счёту событий сессии", () => {

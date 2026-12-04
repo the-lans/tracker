@@ -1,9 +1,10 @@
+import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { CollapsibleText } from "@/components/tasks/CollapsibleText";
 import { AgentMessageText } from "@/components/tasks/AgentMessageText";
 import { AgentInline } from "@/components/tasks/AgentInline";
 import { linkParts } from "@/lib/agentMarkdown";
-import { formatDateTime, formatMessageTime } from "@/lib/utils";
+import { MessageTime } from "@/components/common/feedback/MessageTime";
 import { MESSAGE_KINDS, type MessageKind } from "@/components/tasks/messageKinds";
 import { USER_AVATAR_GRADIENT } from "@/styles/classes";
 
@@ -12,14 +13,6 @@ import { USER_AVATAR_GRADIENT } from "@/styles/classes";
  * ответ ещё генерируется (раздел 15.2). Реплики из `claude.ai/code` в ленту
  * не попадают: там сессия доступна только для просмотра (раздел 6.3).
  */
-
-function MessageTime({ value }: { value: string }) {
-  return (
-    <time dateTime={value} title={formatDateTime(value)} className="whitespace-nowrap text-caption text-text-3">
-      {formatMessageTime(value)}
-    </time>
-  );
-}
 
 export function MessageBubble({
   role,
@@ -35,7 +28,7 @@ export function MessageBubble({
   role: "user" | "llm";
   text: string;
   /** Пояснение над текстом: чем является реплика (например, вывод до остановки). */
-  caption?: string;
+  caption?: ReactNode;
   /** Когда реплика появилась — время в правом нижнем углу; нет — не показывается. */
   timestamp?: string | null;
   danger?: boolean;

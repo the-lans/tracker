@@ -27,7 +27,7 @@ export function ExpandableComposer({ label, triggerLabel, preview, icon, open, o
     </button>}
     <div id={id} ref={content} hidden={!open} className={open ? "flex min-h-0 flex-1 flex-col animate-in fade-in slide-in-from-bottom-1 duration-150 motion-reduce:animate-none" : undefined}>
       {children}
-      <div className="mt-1 flex shrink-0 flex-wrap items-center gap-3">
+      <div className="mt-2 flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 [&>button]:min-h-11 short:[&>button]:min-h-9">
       <button type="button" aria-label={`Свернуть поле «${label}»`} aria-expanded={true} aria-controls={id}
         onClick={() => { pendingFocus.current = "trigger"; onOpenChange(false); }}
         className="touch-hit inline-flex items-center gap-1 text-caption text-text-3 hover:text-text-2">

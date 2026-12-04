@@ -1,4 +1,5 @@
-"""Обёртка над Claude Agent SDK для одной сессии задачи (раздел 6 ТЗ).
+"""
+Обёртка над Claude Agent SDK для одной сессии задачи (раздел 6 ТЗ).
 
 Модель владения (план реализации, "Архитектурные решения", п. A): один
 экземпляр `ClaudeCodeSession` живёт в памяти РОВНО ОДНОГО долгоживущего
@@ -250,8 +251,10 @@ def build_claude_agent_options(
     cli_path: str | None = None,
     cli_env: Mapping[str, str] | None = None,
     prompt_texts: PromptTexts | None = None,
+    additional_system_prompt: str | None = None,
 ) -> ClaudeAgentOptions:
-    """Собирает `ClaudeAgentOptions` для сессии задачи (раздел 6.1, 19.5).
+    """
+    Собирает `ClaudeAgentOptions` для сессии задачи (раздел 6.1, 19.5).
 
     ``enable_remote_control`` обязан быть `True` ТОЛЬКО при первом
     `connect()` задачи (раздел 6.1/6.3, решение №1 плана реализации) —
@@ -265,6 +268,8 @@ def build_claude_agent_options(
     продолжает чужую историю в новой сессии, не меняя исходную, — так
     пересказывается история родительской задачи. ``add_dirs`` — каталоги вне
     ``cwd``, с которыми сессии можно работать: артефакты задачи (раздел 14.3).
+    ``additional_system_prompt`` добавляет инструкции конкретного вида сессии
+    к общему системному пресету, сохраняя инструкции подключённых инструментов.
     ``cli_path`` и ``cli_env`` — обёртка, запускающая CLI в контейнере сессии,
     и её настройки (раздел 19.3, `services/session_container.py`). Фоновые
     задачи и пробуждения CLI выключены всегда (`SEQUENTIAL_TURNS_ENV`), подпись
@@ -290,6 +295,18 @@ def build_claude_agent_options(
 
     load_twg = cli_path is not None and twg_enabled()
     diagnostics = agent_metrics.diagnostics_enabled()
+    system_parts = [
+        prompt_text(key, prompt_texts)
+        for key, enabled in (
+            ("system.knowledge", "tracker-knowledge" in mcp_servers),
+            ("system.twg", load_twg),
+            ("system.git", "tracker-git" in mcp_servers),
+            ("system.tests", "tracker-tests" in mcp_servers),
+        )
+        if enabled
+    ]
+    if additional_system_prompt:
+        system_parts.append(additional_system_prompt)
     return ClaudeAgentOptions(
         resume=resume_session_id,
         fork_session=fork_session,
@@ -299,21 +316,9 @@ def build_claude_agent_options(
         system_prompt={
             "type": "preset",
             "preset": "claude_code",
-            "append": "\n".join(
-                prompt_text(key, prompt_texts)
-                for key, enabled in (
-                    ("system.knowledge", "tracker-knowledge" in mcp_servers),
-                    ("system.twg", load_twg),
-                    ("system.git", "tracker-git" in mcp_servers),
-                    ("system.tests", "tracker-tests" in mcp_servers),
-                )
-                if enabled
-            ),
+            "append": "\n".join(system_parts),
         }
-        if any(
-            name in mcp_servers for name in ("tracker-knowledge", "tracker-tests", "tracker-git")
-        )
-        or load_twg
+        if system_parts
         else None,
         env={
             **(cli_env or {}),
@@ -371,7 +376,8 @@ def _text_delta_of(message: StreamEvent) -> str | None:
 
 
 class SessionTurnResult:
-    """Результат одного обращения к сессии — текст ответа плюс сырой `ResultMessage`.
+    """
+    Результат одного обращения к сессии — текст ответа плюс сырой `ResultMessage`.
 
     Классификация "временный сбой vs постоянный" (раздел 17.3) — решение
     вызывающего кода (`services/failure_classification.py`), а не этого
@@ -614,7 +620,9 @@ class ClaudeCodeSession:
             logger.info("session_turn_aborted")
 
     async def _interrupt_open_turn(self, *, drain_timeout_seconds: float) -> None:
-        """`interrupt()` и вычитка хвоста прерванного хода — под мьютексом вызывающего."""
+        """
+        `interrupt()` и вычитка хвоста прерванного хода — под мьютексом вызывающего.
+        """
         self._injectable = False
         # Не взятые влитые сообщения CLI иначе выполнил бы следующим ходом (раздел 7.3).
         await self._return_all_injections()
@@ -744,7 +752,9 @@ class ClaudeCodeSession:
             return
 
     async def _return_all_injections(self) -> None:
-        """Прерывание хода или падение CLI: не взятые сообщения возвращаются в очередь."""
+        """
+        Прерывание хода или падение CLI: не взятые сообщения возвращаются в очередь.
+        """
         pending = [message_id for message_id, taken in self._injections.items() if not taken]
         self._injections.clear()
         for message_id in pending:
@@ -759,9 +769,11 @@ class ClaudeCodeSession:
                     await self._injection_observer.taken(message_id)
 
     async def set_permission_mode(self, mode: SdkPermissionMode) -> None:
-        """Раздел 9.1/9.4: переключение режима разрешений посреди сессии
+        """
+        Раздел 9.1/9.4: переключение режима разрешений посреди сессии
         (`plan_prompt` включает ``plan`` перед отправкой промта; после
-        решения пользователя — режим, выбранный им, раздел 9.4)."""
+        решения пользователя — режим, выбранный им, раздел 9.4).
+        """
         async with self._lock:
             await self._client.set_permission_mode(mode)
             logger.info("session_permission_mode_changed", mode=mode)
@@ -774,7 +786,8 @@ class ClaudeCodeSession:
         node_type: NodeType | None = None,
         boundary: bool = True,
     ) -> SessionTurnResult:
-        """Отправляет промт, дожидается ответа целиком, возвращает итог одним объектом.
+        """
+        Отправляет промт, дожидается ответа целиком, возвращает итог одним объектом.
 
         Раздел 6.2: единственная точка обращения к сессии — под мьютексом
         от отправки до получения `ResultMessage`, чтобы никакой другой

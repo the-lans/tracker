@@ -1,4 +1,4 @@
-"""Зафиксированные копии кода для отдельного запроса чата."""
+"""Общие рабочие репозитории и шаблоны сессий чатов."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import shutil
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,12 +15,19 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app_logging.config import get_logger
-from db.models.repositories import Repository
+from db.models.chats import Chat
+from db.models.repositories import Repository, Template
+from services.chat_paths import (
+    project_root,
+    repositories_directory,
+    session_directory,
+)
+from services.chat_repository_lock import repository_files_lock
 from services.distributed_lock import wait_for_lock
 from services.errors import ConflictError, ExternalServiceError
 from services.git_ops import _credential_environment, _deploy_key_env, _run_git
 from services.repository_validation import validate_branch_name, validate_repository_name
-from services.task_workspace import resolve_repos_root
+from services.workspace_templates import load_repository_templates, write_template_files
 
 _GIT_TIMEOUT_SECONDS = 240
 _LOCK_TTL_SECONDS = 600
@@ -29,18 +36,10 @@ logger = get_logger("chat_workspace")
 
 
 @dataclass(frozen=True, slots=True)
-class RepositorySnapshot:
+class RepositoryVersion:
     repository_id: uuid.UUID
     name: str
     commit: str
-
-
-def project_root() -> Path:
-    return resolve_repos_root() / "chat-project"
-
-
-def snapshot_root(chat_id: uuid.UUID, run_id: uuid.UUID) -> Path:
-    return project_root() / "snapshots" / str(chat_id) / str(run_id)
 
 
 async def enabled_repositories(db: AsyncSession) -> list[Repository]:
@@ -122,56 +121,148 @@ async def _updated_cache(repository: Repository, redis: Redis) -> AsyncIterator[
         ) from exc
 
 
+def repository_path(repository: Repository) -> Path:
+    return repositories_directory() / validate_repository_name(repository.name)
+
+
+async def _working_revision(repository: Repository) -> str | None:
+    destination = repository_path(repository)
+    if not destination.is_dir():
+        return None
+    if destination.is_symlink():
+        raise ConflictError("Рабочий репозиторий не должен быть символьной ссылкой")
+    env = _credential_environment()
+    _, origin, _ = await _run_git("config", "--get", "remote.origin.url", cwd=destination, env=env)
+    if origin.strip() != str(project_root() / "cache" / f"{repository.id}.git"):
+        raise ConflictError(f"Рабочий каталог {repository.name} принадлежит другому репозиторию")
+    _, revision, _ = await _run_git("rev-parse", "HEAD", cwd=destination, env=env)
+    return revision.strip()
+
+
+async def _refresh_repository(repository: Repository, redis: Redis, *, wait: bool = False) -> bool:
+    async with _updated_cache(repository, redis) as (cache, commit):
+        async with repository_files_lock(
+            repository.id, exclusive=True, wait_seconds=_LOCK_WAIT_SECONDS if wait else 0
+        ) as locked:
+            if not locked:
+                logger.info("chat_repository_update_deferred", repository_id=str(repository.id))
+                return False
+            destination = repository_path(repository)
+            current = await _working_revision(repository)
+            if current == commit:
+                return True
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            env = _credential_environment()
+            if current is None:
+                temporary = destination.parent / f".{repository.id}-{uuid.uuid4()}.tmp"
+                try:
+                    await _run_git(
+                        "clone",
+                        "--no-hardlinks",
+                        "--no-checkout",
+                        "--",
+                        str(cache),
+                        str(temporary),
+                        cwd=destination.parent,
+                        env=env,
+                    )
+                    await _run_git("checkout", "--detach", commit, cwd=temporary, env=env)
+                    temporary.rename(destination)
+                finally:
+                    shutil.rmtree(temporary, ignore_errors=True)
+            else:
+                await _run_git(
+                    "fetch", "--no-tags", "--", str(cache), commit, cwd=destination, env=env
+                )
+                await _run_git("checkout", "--detach", commit, cwd=destination, env=env)
+            logger.info("chat_repository_updated", repository_id=str(repository.id), commit=commit)
+            return True
+
+
+def _restore_templates(chat_id: uuid.UUID, templates: list[Template]) -> None:
+    target = session_directory(chat_id)
+    target.mkdir(parents=True, exist_ok=True)
+    for template in templates:
+        written = write_template_files(target, template.files)
+        if written:
+            logger.info(
+                "chat_template_files_written",
+                chat_id=str(chat_id),
+                template_id=str(template.id),
+                files=written,
+            )
+
+
 async def refresh_enabled_repositories(db: AsyncSession, redis: Redis) -> None:
-    for repository in await enabled_repositories(db):
+    """
+    Обновляет общий код и восстанавливает шаблоны существующих неактивных сессий.
+    """
+    repositories = await enabled_repositories(db)
+    for repository in repositories:
         try:
-            async with _updated_cache(repository, redis):
-                pass
+            await _refresh_repository(repository, redis)
         except (ExternalServiceError, ConflictError) as exc:
             logger.warning(
                 "chat_repository_refresh_failed",
                 repository_id=str(repository.id),
                 error=exc.message,
             )
+    templates = await load_repository_templates(db, repositories)
+    if not templates:
+        return
+    chat_ids = list((await db.scalars(sa.select(Chat.id))).all())
+    for chat_id in chat_ids:
+        if not session_directory(chat_id).is_dir():
+            continue
+        chat = await db.scalar(
+            sa.select(Chat)
+            .where(
+                Chat.id == chat_id,
+                Chat.generation_status.not_in(("queued", "running", "awaiting_limit")),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if chat is None:
+            continue
+        _restore_templates(chat_id, templates)
+        await db.commit()
 
 
-async def prepare_snapshot(
-    db: AsyncSession, redis: Redis, *, chat_id: uuid.UUID, run_id: uuid.UUID
-) -> list[RepositorySnapshot]:
-    """Обновляет кеш и создаёт независимую копию каждого включённого репозитория.
-
-    Снимок не содержит общих ссылок на объекты кеша: дальнейший fetch и
-    обслуживание кеша не влияют на уже работающий запрос.
+@asynccontextmanager
+async def prepare_chat_workspace(
+    db: AsyncSession, redis: Redis, *, chat_id: uuid.UUID
+) -> AsyncIterator[list[RepositoryVersion]]:
     """
+    Готовит отсутствующий код, восстанавливает шаблоны и удерживает общее чтение.
+    """
+    started = asyncio.get_running_loop().time()
     repositories = await enabled_repositories(db)
-    target = snapshot_root(chat_id, run_id)
-    target.mkdir(parents=True, exist_ok=False)
-    result: list[RepositorySnapshot] = []
-    try:
-        for repository in repositories:
-            name = validate_repository_name(repository.name)
-            async with _updated_cache(repository, redis) as (cache, commit):
-                local_env = _credential_environment()
-                destination = target / name
-                await _run_git(
-                    "clone",
-                    "--no-hardlinks",
-                    "--no-checkout",
-                    "--",
-                    str(cache),
-                    str(destination),
-                    cwd=target,
-                    env=local_env,
+    for repository in repositories:
+        if not repository_path(repository).is_dir():
+            if not await _refresh_repository(repository, redis, wait=True):
+                raise ConflictError("Подготовка общего репозитория занята")
+    async with AsyncExitStack() as locks:
+        for repository in sorted(repositories, key=lambda item: item.id):
+            locked = await locks.enter_async_context(
+                repository_files_lock(
+                    repository.id,
+                    exclusive=False,
+                    wait_seconds=_LOCK_WAIT_SECONDS,
                 )
-                await _run_git("checkout", "--detach", commit, cwd=destination, env=local_env)
-                result.append(RepositorySnapshot(repository.id, name, commit))
-        return result
-    except (Exception, asyncio.CancelledError):
-        shutil.rmtree(target, ignore_errors=True)
-        raise
-
-
-def remove_snapshot(chat_id: uuid.UUID, run_id: uuid.UUID) -> None:
-    path = snapshot_root(chat_id, run_id)
-    if path.exists():
-        shutil.rmtree(path)
+            )
+            if not locked:
+                raise ConflictError("Общие репозитории обновляются; повторите запрос")
+        result = []
+        for repository in repositories:
+            commit = await _working_revision(repository)
+            if commit is None:
+                raise ConflictError(f"Репозиторий {repository.name} не подготовлен")
+            result.append(RepositoryVersion(repository.id, repository.name, commit))
+        _restore_templates(chat_id, await load_repository_templates(db, repositories))
+        logger.info(
+            "chat_workspace_ready",
+            chat_id=str(chat_id),
+            repositories=len(result),
+            duration_ms=int((asyncio.get_running_loop().time() - started) * 1000),
+        )
+        yield result

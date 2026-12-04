@@ -230,3 +230,35 @@ class TestEventRetention:
         await chat_retention.purge_old_chats(db_session, now=now)
         should_expire = age > 30 and status in ("done", "failed")
         assert (await db_session.get(SlackEvent, "retention") is None) == should_expire
+
+
+class TestSharedCodeRetention:
+    async def test_purging_chat_keeps_shared_repositories(
+        self,
+        *,
+        db_session: AsyncSession,
+        current_user: User,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path / "repos"))
+        monkeypatch.setenv("TRACKER_USER_FILES_ROOT", str(tmp_path / "files"))
+        monkeypatch.setenv("CLAUDE_SESSIONS_ROOT", str(tmp_path / "config"))
+        now = datetime.now(UTC)
+        chat = Chat(
+            id=uuid.uuid4(),
+            user_id=current_user.id,
+            title="Старый чат",
+            updated_at=now - timedelta(days=200),
+        )
+        db_session.add(chat)
+        await db_session.commit()
+        shared = tmp_path / "repos/chats/repositories/service"
+        shared.mkdir(parents=True)
+        (shared / "code.txt").write_text("общий код")
+        workspace = tmp_path / "repos/chats/sessions" / str(chat.id)
+        workspace.mkdir(parents=True)
+        (workspace / "linked-code").symlink_to(shared, target_is_directory=True)
+        await chat_retention.purge_old_chats(db_session, now=now)
+        assert not workspace.exists()
+        assert (shared / "code.txt").read_text() == "общий код"

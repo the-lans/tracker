@@ -155,3 +155,21 @@ describe("SystemSettingsPanel: минимум контекста для сжат
     expect(api.mutations()).toEqual([]);
   });
 });
+
+describe("SystemSettingsPanel: скрытые чаты", () => {
+  test("сохраняет сроки личных чатов и тредов", async ({ api }) => {
+    const { user } = await renderPanel(api);
+    fireEvent.change(screen.getByLabelText("История скрытых личных чатов, дн."), { target: { value: "7" } });
+    fireEvent.change(screen.getByLabelText("Удаление скрытых тредов через, дн."), { target: { value: "21" } });
+    await user.click(saveButton());
+    expect(api.mutations()).toEqual([{
+      method: "PUT", path: "/system-settings",
+      body: { ...SETTINGS, chat_hidden_direct_retention_days: 7, chat_hidden_thread_retention_days: 21 },
+    }]);
+  });
+  test.for(["", "0", "-1", "1.5", "3651"])("недопустимый срок %s запрещает сохранение", async (value, { api }) => {
+    await renderPanel(api);
+    fireEvent.change(screen.getByLabelText("История скрытых личных чатов, дн."), { target: { value } });
+    expect(saveButton()).toBeDisabled();
+  });
+});

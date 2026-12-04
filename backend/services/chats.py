@@ -12,6 +12,8 @@ from db.models.chats import Chat, ChatMessage
 from db.models.users import User
 from services.access import get_personal_or_404
 from services.errors import ConflictError, NotFoundError
+from services.system_settings import get_system_settings
+from services.tracker_day import day_bounds, day_of
 
 
 async def get_chat(db: AsyncSession, *, user: User, chat_id: uuid.UUID) -> Chat:
@@ -139,3 +141,59 @@ async def send_draft(db: AsyncSession, *, user: User, chat: Chat) -> ChatMessage
     await db.commit()
     await db.refresh(message)
     return message
+
+
+async def reset_context(db: AsyncSession, *, user: User, chat_id: uuid.UUID) -> Chat:
+    """Начинает новый контекст с начала текущего дня «Дейли», сохраняя историю."""
+    settings = await get_system_settings(db)
+    chat = await db.scalar(
+        sa.select(Chat)
+        .where(Chat.id == chat_id, Chat.user_id == user.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if chat is None:
+        raise NotFoundError("Чат не найден")
+    if chat.slack_team_id and chat.slack_thread_ts:
+        raise ConflictError("Сброс контекста доступен только в личной переписке")
+    if chat.generation_status in ("queued", "running", "awaiting_limit"):
+        raise ConflictError("Дождитесь завершения формирования ответа")
+    if chat.delivery_status in ("sending", "unknown"):
+        raise ConflictError("Сначала проверьте результат отправки")
+    await db.execute(
+        sa.update(Chat)
+        .where(Chat.id == chat.id)
+        .values(
+            context_started_at=day_bounds(
+                day_of(datetime.now(UTC), settings.day_start_time), settings.day_start_time
+            )[0],
+            session_id=None,
+            session_system_prompt=None,
+            llm_account_id=None,
+            generation_id=None,
+            generation_status="idle",
+            generation_error=None,
+            generation_prompt=None,
+            generation_input_encrypted=None,
+            generation_started_at=None,
+            generation_next_attempt_at=None,
+            repository_versions=[],
+        )
+    )
+    await db.commit()
+    await db.refresh(chat)
+    return chat
+
+
+def context_messages_query(chat: Chat) -> sa.Select[ChatMessage]:
+    """
+    История для модели; поздний импорт старых сообщений не возвращает старый контекст.
+    """
+    query = sa.select(ChatMessage).where(ChatMessage.chat_id == chat.id)
+    if chat.context_started_at is not None:
+        message_time = sa.case(
+            (ChatMessage.slack_ts.is_not(None), ChatMessage.created_at),
+            else_=ChatMessage.received_at,
+        )
+        query = query.where(message_time >= chat.context_started_at)
+    return query.order_by(ChatMessage.received_at, ChatMessage.id)

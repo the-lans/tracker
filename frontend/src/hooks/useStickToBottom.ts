@@ -89,5 +89,14 @@ export function useStickToBottom<T extends HTMLElement>(
     return () => observer.disconnect();
   }, [onContentChange]);
 
+  useEffect(() => {
+    const feed = ref.current;
+    if (!feed || typeof ResizeObserver === "undefined") return;
+    // Раскрытие редактора/клавиатура меняют viewport, но не высоту длинной истории.
+    const observer = new ResizeObserver(refreshPosition);
+    observer.observe(feed);
+    return () => observer.disconnect();
+  }, [refreshPosition]);
+
   return { ref, contentRef, onScroll, following, hasUnseen, awayFromBottom, scrollToBottom, refreshPosition };
 }

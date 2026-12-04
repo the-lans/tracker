@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ResizableTextarea } from "@/components/common/inputs/ResizableTextarea";
+import { FieldOverlay } from "@/components/common/inputs/FieldOverlay";
 import { PromptCommandMenu } from "@/components/common/inputs/PromptCommandMenu";
 import type { TaskCommand } from "@/hooks/useTaskCommands";
 import { api } from "@/lib/apiClient";
@@ -10,13 +11,14 @@ interface PromptVariable { name: string; description: string }
 
 type Props = Omit<ComponentProps<typeof ResizableTextarea>, "value" | "onChange"> & {
   chatId: string; value: string; onValueChange: (value: string) => void;
+  floatingExtras?: boolean;
   variablesOpen: boolean; onVariablesOpenChange: (open: boolean) => void;
 };
 
 export interface ChatPromptControls { preview: () => void }
 
 export const ChatPromptInput = forwardRef<ChatPromptControls, Props>(function ChatPromptInput(
-  { chatId, value, onValueChange, variablesOpen, onVariablesOpenChange, ...props }, controlsRef,
+  { chatId, value, onValueChange, variablesOpen, onVariablesOpenChange, floatingExtras = false, ...props }, controlsRef,
 ) {
   const field = useRef<HTMLTextAreaElement>(null);
   const revision = useRef(0);
@@ -34,7 +36,7 @@ export const ChatPromptInput = forwardRef<ChatPromptControls, Props>(function Ch
   const [previewInput, setPreviewInput] = useState(value);
   const shownPreview = previewInput === value ? previewText : null;
   const shownError = previewInput === value ? previewError : null;
-  const showCommands = value.trimStart().startsWith("/") && !/\s/.test(value.trimStart());
+  const showCommands = !variablesOpen && value.trimStart().startsWith("/") && !/\s/.test(value.trimStart());
   const prefix = value.trimStart().slice(1, 65);
   const commands = useQuery({
     queryKey: ["chat", chatId, "commands", prefix],
@@ -77,11 +79,14 @@ export const ChatPromptInput = forwardRef<ChatPromptControls, Props>(function Ch
       onError: error => { if (version === revision.current) setPreviewError(errorMessage(error, "Не удалось показать подстановку")); },
     });
   } }));
+  function extra(content: React.ReactNode) {
+    return floatingExtras ? <FieldOverlay anchor={field}>{content}</FieldOverlay> : content;
+  }
   return <div className="flex min-w-0 flex-col gap-2">
     {shownError && <p role="alert" className="text-small text-danger-text">{shownError}</p>}
-    {shownPreview !== null && <div className="max-h-60 overflow-auto whitespace-pre-wrap rounded-md bg-surface-2 p-3 text-small" aria-label="После подстановки">{shownPreview}</div>}
-    {showCommands && <PromptCommandMenu id="chat-command-options" commands={choices} selected={selected}
-      loading={commands.isFetching} error={commands.isError} onChoose={choose} />}
+    {shownPreview !== null && !variablesOpen && extra(<div className="max-h-60 overflow-auto whitespace-pre-wrap rounded-md bg-surface-2 p-3 text-small" aria-label="После подстановки">{shownPreview}</div>)}
+    {showCommands && extra(<PromptCommandMenu id="chat-command-options" commands={choices} selected={selected}
+      loading={commands.isFetching} error={commands.isError} onChoose={choose} />)}
     <ResizableTextarea {...props} ref={field} value={value}
       aria-autocomplete="list" aria-controls={showCommands ? "chat-command-options" : undefined}
       aria-activedescendant={showCommands && choices[selected] ? `chat-command-options-${selected}` : undefined}
@@ -93,12 +98,12 @@ export const ChatPromptInput = forwardRef<ChatPromptControls, Props>(function Ch
           event.preventDefault(); choose(choices[selected] ?? choices[0]!);
         } else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); change(value + " "); }
       }} />
-    {variablesOpen && <div className="flex flex-wrap gap-2 rounded-md bg-surface-2 p-2 text-small">
+    {variablesOpen && extra(<div className="flex flex-wrap gap-2 rounded-md bg-surface-2 p-2 text-small">
       {variableCatalog.isPending && <p role="status">Загрузка переменных…</p>}
       {variableCatalog.isError && <p role="alert">Не удалось загрузить переменные</p>}
-      {(variableCatalog.data ?? []).map(variable => <button key={variable.name} title={variable.description} type="button" className="touch-hit rounded border border-border px-2 py-1 font-mono"
+      {(variableCatalog.data ?? []).map(variable => <button key={variable.name} title={variable.description} type="button" className="touch-target min-w-0 max-w-full rounded border border-border px-2 py-1 text-left font-mono whitespace-normal [overflow-wrap:anywhere]"
         onClick={() => insert(variable.name)}>{`{{${variable.name}}}`}</button>)}
       <p className="w-full text-text-3">Поля задачи недоступны. Переменные можно использовать и в тексте промпта, и в аргументах команды. Пустые поля подставляются пустой строкой.</p>
-    </div>}
+    </div>)}
   </div>;
 });
