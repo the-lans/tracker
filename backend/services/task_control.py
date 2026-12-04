@@ -16,10 +16,12 @@ API не владеет сессией задачи — ею владеет до
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from collections.abc import Coroutine
 from enum import StrEnum
 from typing import TYPE_CHECKING
+
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from app_logging.config import get_logger
 from services.task_signal import publish_task_signal, wait_for_task_signal
@@ -36,6 +38,36 @@ _COMMAND_TTL_SECONDS = 24 * 60 * 60
 # Наблюдатель перепроверяет состояние не реже этого интервала, даже если
 # сигнал потерялся (опубликован между проверкой и подпиской).
 _STOP_POLL_SECONDS = 2.0
+_CONTROL_RETRY_DELAYS = (0.25, 0.5, 1.0)
+_CONTROL_IO_TIMEOUT_SECONDS = 3.0
+
+
+class TaskControlUnavailableError(RuntimeError):
+    """
+    Исчерпаны попытки связи с инфраструктурой управления задачей.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Инфраструктурный сбой Tracker: Redis недоступен, "
+            "контроль остановки задачи потерян. "
+            "Проверьте результат агента перед повторным запуском."
+        )
+
+
+async def _control_call[T](operation: Callable[[], Awaitable[T]], *, task_id: uuid.UUID) -> T:
+    for attempt in range(len(_CONTROL_RETRY_DELAYS) + 1):
+        try:
+            async with asyncio.timeout(_CONTROL_IO_TIMEOUT_SECONDS):
+                return await operation()
+        except (RedisConnectionError, RedisTimeoutError, TimeoutError) as exc:
+            logger.warning(
+                "task_control_redis_unavailable", task_id=str(task_id), attempt=attempt + 1
+            )
+            if attempt == len(_CONTROL_RETRY_DELAYS):
+                raise TaskControlUnavailableError() from exc
+            await asyncio.sleep(_CONTROL_RETRY_DELAYS[attempt])
+    raise AssertionError("Недостижимая ветка повторов Redis")
 
 
 class TaskControlCommand(StrEnum):
@@ -170,7 +202,13 @@ async def run_stoppable[T](
     Если остановка запрошена ещё до старта, выполнение не начинается вовсе
     и ``on_stop`` не вызывается — прерывать нечего.
     """
-    if await is_stop_requested():
+    try:
+        stopped = await _control_call(is_stop_requested, task_id=task_id)
+    except BaseException:
+        if isinstance(execution, Coroutine):
+            execution.close()
+        raise
+    if stopped:
         if isinstance(execution, Coroutine):
             execution.close()
         logger.info("execution_skipped_stop_requested", task_id=str(task_id))
@@ -178,28 +216,36 @@ async def run_stoppable[T](
     execution_task = asyncio.ensure_future(execution)
 
     async def watch() -> None:
-        while not await is_stop_requested():
-            await wait_for_task_signal(redis_client, task_id, timeout=_STOP_POLL_SECONDS)
+        async def wait_signal() -> bool:
+            return await wait_for_task_signal(redis_client, task_id, timeout=_STOP_POLL_SECONDS)
+
+        while not await _control_call(is_stop_requested, task_id=task_id):
+            await _control_call(wait_signal, task_id=task_id)
 
     watcher = asyncio.ensure_future(watch())
     try:
         await asyncio.wait({execution_task, watcher}, return_when=asyncio.FIRST_COMPLETED)
-    except BaseException:
+        if execution_task.done():
+            # Готовый ответ не зависит от состояния наблюдателя и его очистки.
+            return execution_task.result()
+        try:
+            watcher.result()
+        except Exception:
+            execution_task.cancel()
+            await asyncio.gather(execution_task, return_exceptions=True)
+            try:
+                await on_stop()
+            except Exception:
+                # Callback может упасть в SDK, БД или пользовательском обработчике;
+                # вторичная ошибка не должна скрыть потерю контроля остановки.
+                logger.exception("task_control_abort_failed", task_id=str(task_id))
+            raise
+        execution_task.cancel()
+        await asyncio.gather(execution_task, return_exceptions=True)
+        logger.info("execution_stopped_by_user", task_id=str(task_id))
+        await on_stop()
+        return None
+    finally:
         execution_task.cancel()
         watcher.cancel()
         await asyncio.gather(execution_task, watcher, return_exceptions=True)
-        raise
-
-    if execution_task.done():
-        watcher.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await watcher
-        return execution_task.result()
-
-    watcher.result()
-    execution_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await execution_task
-    logger.info("execution_stopped_by_user", task_id=str(task_id))
-    await on_stop()
-    return None

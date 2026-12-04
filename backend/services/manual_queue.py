@@ -337,8 +337,10 @@ def _activate_context(
 
 
 async def _run_stoppable_request(
-    execution: Awaitable[NodeExecutionOutcome],
     *,
+    execution: Awaitable[NodeExecutionOutcome],
+    db_session: AsyncSession,
+    node_log: NodeLog,
     request: TaskManualRequestQueue,
     node_type: NodeType | None,
     claude_session: ClaudeCodeSession,
@@ -356,10 +358,12 @@ async def _run_stoppable_request(
         return await guard.is_stop_requested()
 
     return await run_node_execution(
-        execution,
+        execution=execution,
         node_type=node_type,
         claude_session=claude_session,
         stop_guard=guard,
+        db_session=db_session,
+        node_log=node_log,
         is_stop_requested=stop_requested,
     )
 
@@ -426,7 +430,7 @@ async def _run_library_prompt(
     _activate_context(active_node_context, node_log=node_log, task=task, request_id=request.id)
 
     outcome = await _run_stoppable_request(
-        execute_node(
+        execution=execute_node(
             node,
             prompt=sent_prompt(prompt),
             claude_session=claude_session,
@@ -438,6 +442,8 @@ async def _run_library_prompt(
             script_env=script_env,
             script_args=tuple(snapshot.arguments) if snapshot else (),
         ),
+        db_session=db_session,
+        node_log=node_log,
         request=request,
         node_type=node.node_type,
         claude_session=claude_session,
@@ -507,11 +513,13 @@ async def _run_freeform_prompt(
     # реальный Node для диспетчеризации script/LLM), вызывается LLM-ветка
     # напрямую.
     outcome = await _run_stoppable_request(
-        execute_llm_node_with_timeout(
+        execution=execute_llm_node_with_timeout(
             claude_session,
             prompt.text,
             timeout_seconds=(await resolve_execution_settings(db_session)).timeout_seconds,
         ),
+        db_session=db_session,
+        node_log=node_log,
         request=request,
         node_type=None,
         claude_session=claude_session,

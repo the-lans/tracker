@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from app_logging.config import get_logger
 from db.models.enums import (
@@ -49,6 +51,7 @@ from services.maintenance import work_admission
 from services.node_history import accepted_plan_text
 from services.node_runs import SESSION_ERROR_MESSAGE
 from services.notifications import NotificationEvent, notify_task_event
+from services.task_control import TaskControlUnavailableError
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -652,7 +655,13 @@ async def close_turn_after_error(
         .values(
             status=NodeLogStatus.FAILED,
             finished_at=now,
-            error_message=SESSION_ERROR_MESSAGE,
+            error_message=(
+                str(TaskControlUnavailableError())
+                if isinstance(
+                    error, (TaskControlUnavailableError, RedisConnectionError, RedisTimeoutError)
+                )
+                else SESSION_ERROR_MESSAGE
+            ),
         ),
     )
     await db_session.execute(
@@ -684,7 +693,13 @@ async def close_turn_after_error(
         AppLog(
             level=AppLogLevel.ERROR,
             source="session_worker",
-            message=f"Сессия задачи завершилась с ошибкой: {error}",
+            message=(
+                f"Инфраструктурный сбой Tracker: {error}"
+                if isinstance(
+                    error, (TaskControlUnavailableError, RedisConnectionError, RedisTimeoutError)
+                )
+                else f"Сессия задачи завершилась с ошибкой: {error}"
+            ),
             context={"task_id": str(task_id), "error_type": type(error).__name__},
             task_id=task_id,
         ),
