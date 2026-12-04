@@ -416,7 +416,8 @@ Python 3.12+, Node.js 22+, Docker.
 ```bash
 # backend
 cd backend && python3.12 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -c requirements.txt -e ".[dev]"
+python -m pip check
 
 # frontend
 cd frontend && npm install
