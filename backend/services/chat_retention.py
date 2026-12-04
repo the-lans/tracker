@@ -16,6 +16,7 @@ from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackEvent, S
 from services.chat_generation import ACTIVE_GENERATION
 from services.chat_workspace import project_root
 from services.claude_config import resolve_sessions_root
+from services.slack_event_queue import SlackEventStatus
 from services.slack_events import chat_artifact_dir
 
 SNAPSHOT_RETENTION_DAYS = 2
@@ -121,11 +122,12 @@ async def purge_old_chats(db: AsyncSession, *, now: datetime) -> tuple[int, int]
                 _remove_directory(root)
                 artifacts_removed += 1
         await db.commit()
-    # Сырые обработанные события тоже содержат текст сообщений и не должны
-    # переживать срок хранения истории. Ожидающие события сохраняются.
+    # Завершённые и окончательно ошибочные события содержат текст сообщений:
+    # ручной повтор доступен только в пределах срока хранения истории.
+    # Ожидающие и обрабатываемые события сохраняются.
     await db.execute(
         sa.delete(SlackEvent).where(
-            SlackEvent.status == "done",
+            SlackEvent.status.in_((SlackEventStatus.DONE, SlackEventStatus.FAILED)),
             SlackEvent.created_at < now - timedelta(days=chat_days),
         )
     )

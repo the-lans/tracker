@@ -1,24 +1,30 @@
 """Личные секреты Slack и изоляция подключений одного workspace."""
 
 import json
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.slack import router as slack_router
 from clients.slack import SlackError, SlackIdentity
 from db.models.chats import SlackConnection, SlackEvent
 from db.models.users import User
+from services import slack_delivery
 from services.crypto import decrypt, encrypt
+from services.slack_errors import EXPECTED_SCOPES
 from tasks import slack
 from tests.test_plan_mode import _non_closing_session_factory
+from tests.test_slack_delivery import FakeClient, make_chat
 from tests.test_slack_events import signed
 
 
 @pytest.fixture
-def slack_identity(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def slack_identity(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> list[str]:
     seen: list[str] = []
 
     class Client:
@@ -35,10 +41,10 @@ def slack_identity(monkeypatch: pytest.MonkeyPatch) -> list[str]:
             }
 
         async def identity(self) -> SlackIdentity:
-            return SlackIdentity(team_id="T1", user_id="U1")
+            return SlackIdentity(team_id="T1", user_id="U1", scopes=getattr(request, "param", None))
 
     @asynccontextmanager
-    async def open_client(token: str):  # type: ignore[no-untyped-def]
+    async def open_client(token: str) -> AsyncIterator[Client]:
         seen.append(token)
         yield Client()
 
@@ -168,7 +174,7 @@ async def test_shared_secret_respects_personal_channel_access(
             return {"messages": []}
 
     @asynccontextmanager
-    async def open_client(token: str):  # type: ignore[no-untyped-def]
+    async def open_client(token: str) -> AsyncIterator[Client]:
         assert token == "own-token"
         yield Client()
 
@@ -239,9 +245,6 @@ async def test_delivery_uses_personal_token_instead_of_server_token(
     current_user: User,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from services import slack_delivery
-    from tests.test_slack_delivery import FakeClient, make_chat
-
     chat = await make_chat(db_session, current_user)
     connection = await db_session.get(SlackConnection, current_user.id)
     assert connection is not None
@@ -250,10 +253,84 @@ async def test_delivery_uses_personal_token_instead_of_server_token(
     monkeypatch.setenv("SLACK_USER_TOKEN", "wrong-server-token")
 
     @asynccontextmanager
-    async def open_client(token: str):  # type: ignore[no-untyped-def]
+    async def open_client(token: str) -> AsyncIterator[FakeClient]:
         assert token == "personal-token"
         yield FakeClient()
 
     monkeypatch.setattr(slack_delivery, "open_slack_client", open_client)
     message = await slack_delivery.send_slack_draft(db_session, user=current_user, chat_id=chat.id)
     assert message.content == "Ответ"
+
+
+class TestConnectionRecovery:
+    async def test_retry_ownership(
+        self, *, authed_client: AsyncClient, db_session: AsyncSession, current_user: User
+    ) -> None:
+        other = User(email="retry-other@example.com", role="user")
+        db_session.add(other)
+        await db_session.flush()
+        db_session.add(SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1"))
+        for key, owner, status in [
+            ("own", current_user.id, "failed"),
+            ("other", other.id, "failed"),
+            ("active", current_user.id, "processing"),
+            ("done", current_user.id, "done"),
+        ]:
+            db_session.add(
+                SlackEvent(
+                    event_id=key, team_id="T1", user_id=owner, payload={}, status=status, attempts=6
+                )
+            )
+        await db_session.commit()
+        response = await authed_client.get("/profile/slack")
+        assert response.json()["failed_events"] == 1
+        for _ in range(2):
+            response = await authed_client.post("/profile/slack/retry")
+            assert response.status_code == 200 and response.json()["failed_events"] == 0
+        for key, status in [
+            ("own", "queued"),
+            ("other", "failed"),
+            ("active", "processing"),
+            ("done", "done"),
+        ]:
+            event = await db_session.get(SlackEvent, key, populate_existing=True)
+            assert event is not None and event.status == status
+            assert event.attempts == (0 if key == "own" else 6)
+
+    @pytest.mark.parametrize("slack_identity", [None, (), ("users:read",)], indirect=True)
+    async def test_saved_scopes(
+        self, *, authed_client: AsyncClient, slack_identity: list[str]
+    ) -> None:
+        response = await authed_client.put(
+            "/profile/slack",
+            json={"slack_user_id": "U1", "token": "token", "signing_secret": "secret"},
+        )
+        assert response.status_code == 200
+        saved = response.json()
+        profile = (await authed_client.get("/profile/slack")).json()
+        assert profile["scopes_checked"] == saved["scopes_checked"]
+        assert profile["missing_scopes"] == saved["missing_scopes"]
+        if saved["scopes_checked"]:
+            assert set(saved["missing_scopes"]) in (
+                EXPECTED_SCOPES,
+                EXPECTED_SCOPES - {"users:read"},
+            )
+        else:
+            assert saved["missing_scopes"] == []
+
+    def test_openapi_contract(self) -> None:
+        app = FastAPI()
+        app.include_router(slack_router)
+        spec = app.openapi()
+        response = spec["components"]["schemas"]["SlackConnectionResponse"]["properties"]
+        assert {
+            "sync_warning",
+            "scopes_checked",
+            "missing_scopes",
+            "failed_events",
+        } <= response.keys()
+        retry = spec["paths"]["/profile/slack/retry"]["post"]
+        assert "requestBody" not in retry
+        assert retry["responses"]["200"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/SlackConnectionResponse",
+        }

@@ -11,10 +11,13 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app_logging.config import get_logger
 from clients.slack import SlackClient, SlackError
 from db.models.chats import Chat, ChatMessage, SlackConnection, SlackMetadata
 from services.slack_emoji import refresh_emoji_catalog
 from services.slack_urls import slack_image_url
+
+logger = get_logger("slack_metadata")
 
 _CACHE_TTL = timedelta(days=1)
 _RETRY_TTL = timedelta(minutes=5)
@@ -77,7 +80,13 @@ async def _lookup(
                     if isinstance(peer_value, str) and _USER_ID.fullmatch(peer_value)
                     else None
                 )
-    except (SlackError, TimeoutError):
+    except (SlackError, TimeoutError) as exc:
+        logger.warning(
+            "slack_cache_refresh_failed",
+            user_id=str(connection.user_id),
+            error_type=type(exc).__name__,
+            slack_code=exc.slack_code if isinstance(exc, SlackError) else None,
+        )
         expires = now + _RETRY_TTL
     await db.execute(
         insert(SlackMetadata)

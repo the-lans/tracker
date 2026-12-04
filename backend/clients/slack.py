@@ -11,11 +11,15 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from app_logging.config import get_logger
 from services.errors import ExternalServiceError
+
+logger = get_logger("slack_client")
 
 SLACK_API = "https://slack.com/api/"
 TIMEOUT_SECONDS = 20.0
 MAX_FILE_BYTES = 100 * 1024 * 1024
+_TRANSIENT_ERROR_CODES = frozenset({"fatal_error", "internal_error", "request_timeout"})
 
 
 class SlackError(ExternalServiceError):
@@ -38,6 +42,7 @@ class SlackSendUncertain(SlackError):
 class SlackIdentity:
     team_id: str
     user_id: str
+    scopes: tuple[str, ...] | None = None
 
 
 def _slack_file_url(url: str) -> bool:
@@ -59,6 +64,7 @@ class SlackClient:
     def __init__(self, *, token: str, http_client: httpx.AsyncClient) -> None:
         self._token = token
         self._client = http_client
+        self._scopes: tuple[str, ...] | None = None
 
     async def call(
         self, method: str, data: Mapping[str, Any], *, sending: bool = False
@@ -80,6 +86,9 @@ class SlackClient:
                         follow_redirects=False,
                     )
             except httpx.TransportError as exc:
+                logger.warning(
+                    "slack_api_transport_failed", method=method, error_type=type(exc).__name__
+                )
                 if sending:
                     raise SlackSendUncertain() from exc
                 raise SlackError("сервис недоступен", transient=True) from exc
@@ -98,6 +107,13 @@ class SlackClient:
             raise SlackSendUncertain()
         if response.status_code >= 400:
             raise SlackError(f"HTTP {response.status_code}", transient=response.status_code >= 500)
+        if method == "auth.test":
+            raw_scopes = response.headers.get("x-oauth-scopes")
+            self._scopes = (
+                tuple(s.strip() for s in raw_scopes.split(",") if s.strip())
+                if raw_scopes is not None
+                else None
+            )
         try:
             body = response.json()
         except ValueError as exc:
@@ -110,9 +126,19 @@ class SlackClient:
             raise SlackError("некорректный ответ", transient=True)
         if not body["ok"]:
             code = body.get("error")
-            if sending and code in {"fatal_error", "internal_error", "request_timeout"}:
+            logger.warning(
+                "slack_api_failed",
+                method=method,
+                slack_code=code if isinstance(code, str) else "unknown",
+                channel_id=data.get("channel"),
+                thread_ts=data.get("ts"),
+            )
+            transient = isinstance(code, str) and code in _TRANSIENT_ERROR_CODES
+            if sending and transient:
                 raise SlackSendUncertain()
-            raise SlackError(code if isinstance(code, str) else "неизвестная ошибка")
+            raise SlackError(
+                code if isinstance(code, str) else "неизвестная ошибка", transient=transient
+            )
         return body
 
     async def identity(self) -> SlackIdentity:
@@ -120,7 +146,7 @@ class SlackClient:
         team, user = data.get("team_id"), data.get("user_id")
         if not isinstance(team, str) or not isinstance(user, str):
             raise SlackError("неполный ответ auth.test")
-        return SlackIdentity(team_id=team, user_id=user)
+        return SlackIdentity(team_id=team, user_id=user, scopes=self._scopes)
 
     async def messages(
         self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from clients.slack import SlackClient, SlackError, SlackIdentity
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.users import User
 from services import slack_sync
@@ -95,3 +99,282 @@ async def test_sync_recovers_direct_messages_mentions_and_thread_edits(
     await slack_sync._sync_contents(db_session, client, connection, since)  # type: ignore[arg-type]
     await db_session.refresh(reply)
     assert not reply.deleted and reply.content == "Исправлено"
+
+
+class TestSyncResilience:
+    @pytest.mark.parametrize("code,transient", [("channel_not_found", False), ("timeout", True)])
+    async def test_unavailable_dialog(
+        self, *, db_session: AsyncSession, current_user: User, code: str, transient: bool
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        db_session.add(connection)
+        await db_session.commit()
+
+        class Slack:
+            async def direct_conversations(self) -> list[dict[str, Any]]:
+                return [{"id": "D1"}, {"id": "D2"}, {"id": "D3"}]
+
+            async def search_mentions(
+                self, user_id: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "channel": {"id": "C1"},
+                        "user": "U2",
+                        "ts": "104.000001",
+                        "text": "<@U1> вопрос",
+                    }
+                ]
+
+            async def messages(
+                self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
+            ) -> list[dict[str, Any]]:
+                if channel == "D2":
+                    raise SlackError(code, transient=transient)
+                return [{"ts": "104.000001", "user": "U2", "text": "<@U1> вопрос"}]
+
+        result = await slack_sync._sync_contents(
+            db_session, cast(SlackClient, Slack()), connection, datetime.fromtimestamp(0, UTC)
+        )
+        chats = list((await db_session.scalars(sa.select(Chat))).all())
+        assert {chat.slack_channel_id for chat in chats} == {"D1", "D3", "C1"}
+        assert result.transient == int(transient)
+        assert result.skipped == int(not transient)
+        assert result.warning
+
+    async def test_initial_thread_rollback(
+        self, *, db_session: AsyncSession, current_user: User
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        db_session.add(connection)
+        await db_session.commit()
+
+        class Slack:
+            async def direct_conversations(self) -> list[dict[str, Any]]:
+                return []
+
+            async def search_mentions(
+                self, user_id: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return [
+                    {
+                        "channel": {"id": "C1"},
+                        "user": "U2",
+                        "ts": "104.000001",
+                        "text": "<@U1> вопрос",
+                    }
+                ]
+
+            async def messages(
+                self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
+            ) -> list[dict[str, Any]]:
+                raise SlackError("thread_not_found")
+
+        result = await slack_sync._sync_contents(
+            db_session, cast(SlackClient, Slack()), connection, datetime.fromtimestamp(0, UTC)
+        )
+        assert result.skipped == 1
+        assert await db_session.scalar(sa.select(sa.func.count()).select_from(Chat)) == 0
+
+    @pytest.mark.parametrize("code", ["missing_scope", "invalid_auth"])
+    async def test_global_error(
+        self, *, db_session: AsyncSession, current_user: User, code: str
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        db_session.add(connection)
+        await db_session.commit()
+        with pytest.raises(SlackError):
+            async with slack_sync._sync_item(db_session, slack_sync.SyncResult(), connection, "D1"):
+                raise SlackError(code)
+
+    @pytest.mark.parametrize("transient", [False, True])
+    async def test_cursor_policy(
+        self,
+        *,
+        db_session: AsyncSession,
+        current_user: User,
+        monkeypatch: pytest.MonkeyPatch,
+        transient: bool,
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        db_session.add(connection)
+        await db_session.commit()
+        await db_session.refresh(connection)
+        before = connection.last_sync_at
+        monkeypatch.setenv("SLACK_USER_TOKEN", "test")
+        monkeypatch.setattr(
+            slack_sync, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+
+        class Client:
+            async def identity(self) -> SlackIdentity:
+                return SlackIdentity(team_id="T1", user_id="U1")
+
+        @asynccontextmanager
+        async def open_client(token: str) -> AsyncIterator[Client]:
+            yield Client()
+
+        result = slack_sync.SyncResult(
+            processed=2, skipped=0 if transient else 1, transient=int(transient)
+        )
+
+        async def contents(*args: Any) -> slack_sync.SyncResult:
+            return result
+
+        async def metadata(*args: Any, **kwargs: Any) -> None:
+            pass
+
+        monkeypatch.setattr(slack_sync, "open_slack_client", open_client)
+        monkeypatch.setattr(slack_sync, "_sync_contents", contents)
+        monkeypatch.setattr(slack_sync, "refresh_chat_metadata", metadata)
+        await slack_sync.sync_connection(current_user.id)
+        await db_session.refresh(connection)
+        assert (connection.last_sync_at == before) == transient
+        assert (
+            connection.sync_warning
+            and connection.sync_error is None
+            and connection.sync_started_at is None
+        )
+        result.skipped = result.transient = 0
+        await slack_sync.sync_connection(current_user.id)
+        await db_session.refresh(connection)
+        assert connection.sync_warning is None
+
+    async def test_incomplete_history(
+        self, *, db_session: AsyncSession, current_user: User
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        chat = Chat(
+            user_id=current_user.id,
+            title="История",
+            slack_team_id="T1",
+            slack_channel_id="C1",
+            slack_thread_ts="100.000001",
+        )
+        db_session.add_all([connection, chat])
+        await db_session.flush()
+        message = ChatMessage(
+            chat_id=chat.id, author="U2", content="Сохранённый ответ", slack_ts="100.000002"
+        )
+        db_session.add(message)
+        await db_session.commit()
+        message_id = message.id
+
+        class Slack:
+            async def direct_conversations(self) -> list[dict[str, Any]]:
+                return []
+
+            async def search_mentions(
+                self, user_id: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
+            async def messages(
+                self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
+            ) -> list[dict[str, Any]]:
+                raise SlackError("некорректный курсор страниц")
+
+        with pytest.raises(SlackError):
+            await slack_sync._sync_contents(
+                db_session, cast(SlackClient, Slack()), connection, datetime.fromtimestamp(0, UTC)
+            )
+        saved = await db_session.get(ChatMessage, message_id, populate_existing=True)
+        assert saved is not None and not saved.deleted and saved.content == "Сохранённый ответ"
+
+    async def test_unavailable_dm_thread(
+        self, *, db_session: AsyncSession, current_user: User
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        chat = Chat(
+            user_id=current_user.id,
+            title="ЛС",
+            slack_team_id="T1",
+            slack_channel_id="D1",
+            slack_thread_ts="",
+        )
+        db_session.add_all([connection, chat])
+        await db_session.flush()
+        saved = ChatMessage(
+            chat_id=chat.id, author="U2", content="Ответ в недоступном треде", slack_ts="100.000002"
+        )
+        db_session.add(saved)
+        await db_session.commit()
+        saved_id = saved.id
+
+        class Slack:
+            async def direct_conversations(self) -> list[dict[str, Any]]:
+                return [{"id": "D1"}]
+
+            async def search_mentions(
+                self, user_id: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
+            async def messages(
+                self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
+            ) -> list[dict[str, Any]]:
+                if thread_ts:
+                    raise SlackError("thread_not_found")
+                return [
+                    {"ts": "100.000001", "text": "Корень", "user": "U2", "reply_count": 1},
+                    {"ts": "101.000001", "text": "Новое сообщение", "user": "U2"},
+                ]
+
+        result = await slack_sync._sync_contents(
+            db_session, cast(SlackClient, Slack()), connection, datetime.fromtimestamp(0, UTC)
+        )
+        loaded = await db_session.get(ChatMessage, saved_id, populate_existing=True)
+        assert (
+            loaded is not None
+            and not loaded.deleted
+            and loaded.content == "Ответ в недоступном треде"
+        )
+        assert (
+            await db_session.scalar(
+                sa.select(ChatMessage.content).where(
+                    ChatMessage.chat_id == chat.id, ChatMessage.slack_ts == "101.000001"
+                )
+            )
+            == "Новое сообщение"
+        )
+        assert result.skipped > 0
+
+    @pytest.mark.parametrize("code", ["internal_error", "request_timeout"])
+    async def test_transient_body_error(
+        self, *, db_session: AsyncSession, current_user: User, code: str
+    ) -> None:
+        connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
+        db_session.add(connection)
+        await db_session.commit()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("conversations.list"):
+                body: dict[str, Any] = {"ok": True, "channels": [{"id": "D1"}, {"id": "D2"}]}
+            elif request.url.path.endswith("search.messages"):
+                body = {"ok": True, "messages": {"matches": [], "paging": {"pages": 1}}}
+            elif request.url.params.get("channel") == "D1":
+                body = {"ok": False, "error": code}
+            else:
+                body = {
+                    "ok": True,
+                    "messages": [{"ts": "100.000001", "user": "U2", "text": "Новое сообщение"}],
+                }
+            return httpx.Response(200, json=body)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            result = await slack_sync._sync_contents(
+                db_session,
+                SlackClient(token="token", http_client=http),
+                connection,
+                datetime.fromtimestamp(0, UTC),
+            )
+        assert result.transient == 1
+        assert result.skipped == 0
+        chat = await db_session.scalar(sa.select(Chat).where(Chat.slack_channel_id == "D2"))
+        assert chat is not None
+        assert (
+            await db_session.scalar(
+                sa.select(ChatMessage.content).where(ChatMessage.chat_id == chat.id)
+            )
+            == "Новое сообщение"
+        )
