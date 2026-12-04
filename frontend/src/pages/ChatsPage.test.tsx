@@ -309,7 +309,9 @@ test("поля изначально свёрнуты и сохраняют те�
   expect(screen.queryByRole("textbox", { name: "Промт для ответа" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Сформировать ответ" })).toBeNull();
   expect(screen.queryByRole("textbox", { name: "Черновик ответа" })).toBeNull();
-  expect(screen.getByRole("button", { name: "Открыть поле «Черновик ответа»" })).toHaveTextContent("Старый ответ");
+  await waitFor(() => expect(
+    screen.getByRole("button", { name: "Открыть поле «Черновик ответа»" }),
+  ).toHaveTextContent("Старый ответ"));
   await user.click(screen.getByRole("button", { name: "Открыть поле «Промт для ответа»" }));
   const field = screen.getByRole("textbox", { name: "Промт для ответа" });
   expect(field).toHaveFocus();
