@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
 
 from clients.slack import SlackClient, SlackError, SlackSendUncertain
+from services.slack_errors import EXPECTED_SCOPES
 
 
 async def test_thread_pagination_and_send() -> None:
@@ -71,3 +73,65 @@ async def test_file_size_is_bounded() -> None:
         client = SlackClient(token="secret", http_client=http)
         with pytest.raises(SlackError, match="размер"):
             await client.download("https://files.slack.com/file", max_bytes=4)
+
+
+class TestSlackCapabilities:
+    @pytest.mark.parametrize("scopes", [None, "", "users:read, chat:write"])
+    async def test_identity_scopes(self, *, scopes: str | None) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"ok": True, "team_id": "T1", "user_id": "U1"},
+                headers={} if scopes is None else {"x-oauth-scopes": scopes},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            identity = await SlackClient(token="token", http_client=http).identity()
+        assert identity.scopes == (
+            None if scopes is None else tuple(s.strip() for s in scopes.split(",") if s.strip())
+        )
+
+    def test_manifest_scopes(self) -> None:
+        text = (
+            (Path(__file__).parents[2] / "deploy/slack/app-manifest.yaml")
+            .read_text()
+            .split("settings:")[0]
+        )
+        scopes = {line.strip()[2:] for line in text.splitlines() if line.strip().startswith("- ")}
+        assert EXPECTED_SCOPES == scopes
+
+    @pytest.mark.parametrize("code", ["fatal_error", "internal_error", "request_timeout"])
+    @pytest.mark.parametrize("sending", [False, True])
+    async def test_uncertain_send(self, *, code: str, sending: bool) -> None:
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, json={"ok": False, "error": code})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = SlackClient(token="token", http_client=http)
+            with pytest.raises(SlackError) as error:
+                if sending:
+                    await client.send(channel="C1", thread_ts=None, text="Ответ")
+                else:
+                    await client.messages("C1")
+        if sending:
+            assert isinstance(error.value, SlackSendUncertain)
+            assert not error.value.is_transient
+        else:
+            assert error.value.is_transient
+            assert error.value.slack_code == code
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize("code", ["invalid_auth", "missing_scope", "channel_not_found"])
+    async def test_permanent_body_error(self, *, code: str) -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"ok": False, "error": code})
+            )
+        ) as http:
+            with pytest.raises(SlackError) as error:
+                await SlackClient(token="token", http_client=http).messages("C1")
+        assert error.value.slack_code == code
+        assert not error.value.is_transient

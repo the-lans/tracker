@@ -207,3 +207,26 @@ async def test_retention_removes_processed_events_but_keeps_pending(
     assert await db_session.get(SlackEvent, "old-done") is None
     assert await db_session.get(SlackEvent, "old-queued") is not None
     assert await db_session.get(SlackEvent, "new-done") is not None
+
+
+class TestEventRetention:
+    @pytest.mark.parametrize("age", [31, 29])
+    @pytest.mark.parametrize("status", ["done", "failed", "queued", "processing"])
+    async def test_terminal_event_expiry(
+        self, *, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, age: int, status: str
+    ) -> None:
+        now = datetime.now(UTC)
+        monkeypatch.setenv("CHAT_HISTORY_RETENTION_DAYS", "30")
+        db_session.add(
+            SlackEvent(
+                event_id="retention",
+                team_id="T1",
+                status=status,
+                payload={"event": {"text": "Содержимое переписки"}},
+                created_at=now - timedelta(days=age),
+            )
+        )
+        await db_session.commit()
+        await chat_retention.purge_old_chats(db_session, now=now)
+        should_expire = age > 30 and status in ("done", "failed")
+        assert (await db_session.get(SlackEvent, "retention") is None) == should_expire

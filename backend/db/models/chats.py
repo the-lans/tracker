@@ -111,6 +111,8 @@ class SlackConnection(Base):
     )
     sync_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     sync_error: Mapped[str | None] = mapped_column(sa.Text)
+    sync_warning: Mapped[str | None] = mapped_column(sa.Text)
+    granted_scopes: Mapped[list[str] | None] = mapped_column(JSONB)
 
 
 class ExpiredSlackThread(Base):
@@ -139,6 +141,7 @@ class SlackEvent(Base):
     attempts: Mapped[int] = mapped_column(sa.Integer, default=0, server_default="0")
     error: Mapped[str | None] = mapped_column(sa.Text)
     processing_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    next_retry_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         sa.DateTime(timezone=True), server_default=sa.func.now()
     )

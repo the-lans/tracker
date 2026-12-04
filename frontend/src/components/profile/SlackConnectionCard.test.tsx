@@ -43,3 +43,26 @@ test("показывает имя и аватар подключённого а�
   expect(await screen.findByText("Мой ник")).toBeVisible();
   expect(container.querySelector("img")).toHaveAttribute("src", "https://avatars.slack-edge.com/me.png");
 });
+
+
+test("показывает неполные права и предупреждение синхронизации, повторяет ошибки", async ({ api }) => {
+  api.respond("GET /profile/slack", {
+    ...connected, scopes_checked: true, missing_scopes: ["users:read", "reactions:read"],
+    sync_warning: "Недоступен один диалог", failed_events: 2,
+  });
+  api.respond("POST /profile/slack/retry", { ...connected, scopes_checked: true, failed_events: 0 });
+  const { user } = renderWithProviders(<SlackConnectionCard />);
+  expect(await screen.findByText("Недостаточно прав")).toBeVisible();
+  expect(screen.getByText(/Не хватает разрешений: users:read, reactions:read/)).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("Недоступен один диалог");
+  await user.click(screen.getByRole("button", { name: "Повторить обработку" }));
+  await expect.poll(() => screen.queryByText("Ошибочных событий: 2")).toBeNull();
+  expect(api.mutations()[0]?.path).toBe("/profile/slack/retry");
+});
+
+test("не выдаёт неизвестные права за проверенные", async ({ api }) => {
+  api.respond("GET /profile/slack", { ...connected, scopes_checked: false });
+  renderWithProviders(<SlackConnectionCard />);
+  expect(await screen.findByText("Права не проверены")).toBeVisible();
+  expect(screen.queryByText("Права проверены")).toBeNull();
+});

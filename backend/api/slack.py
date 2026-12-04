@@ -22,9 +22,11 @@ from clients.slack import open_slack_client
 from db.models.chats import SlackConnection, SlackEvent, SlackMetadata
 from db.models.users import User
 from db.session import get_session
+from services import slack_event_queue
 from services.crypto import encrypt
 from services.errors import ConflictError, ValidationError
 from services.slack_credentials import connection_secret, connection_token
+from services.slack_errors import EXPECTED_SCOPES
 from services.slack_metadata import refresh_own_profile
 
 logger = get_logger("slack_webhook")
@@ -61,6 +63,10 @@ class SlackConnectionResponse(BaseModel):
     slack_user_id: str | None = None
     sync_error: str | None = None
     personal_credentials: bool = False
+    sync_warning: str | None = None
+    scopes_checked: bool = False
+    missing_scopes: list[str] = Field(default_factory=list)
+    failed_events: int = 0
     display_name: str | None = None
     avatar_url: str | None = None
 
@@ -81,6 +87,12 @@ async def get_connection(db: Db, user: CurrentUser) -> SlackConnectionResponse:
         slack_user_id=connection.slack_user_id if connection else None,
         sync_error=connection.sync_error if connection else None,
         personal_credentials=bool(connection and connection.token_encrypted),
+        sync_warning=connection.sync_warning if connection else None,
+        scopes_checked=connection is not None and connection.granted_scopes is not None,
+        missing_scopes=sorted(EXPECTED_SCOPES - set(connection.granted_scopes))
+        if connection and connection.granted_scopes is not None
+        else [],
+        failed_events=await slack_event_queue.failed_event_count(db, user_id=user.id),
     )
 
 
@@ -129,6 +141,7 @@ async def save_connection(
     connection.token_encrypted = encrypt(token)
     connection.signing_secret_encrypted = encrypt(secret)
     connection.sync_error = None
+    connection.granted_scopes = list(identity.scopes) if identity.scopes is not None else None
     async with open_slack_client(token) as client:
         await refresh_own_profile(db, client, connection=connection)
     await db.commit()
@@ -138,6 +151,13 @@ async def save_connection(
         sync_slack_connection.delay(str(user.id))
     except Exception:
         logger.exception("slack_sync_enqueue_failed", user_id=str(user.id))
+    return await get_connection(db, user)
+
+
+@router.post("/profile/slack/retry", response_model=SlackConnectionResponse)
+async def retry_failed_events(db: Db, user: CurrentUser) -> SlackConnectionResponse:
+    await slack_event_queue.retry_failed_events(db, user_id=user.id)
+    # Долговечная очередь будет подхвачена существующим периодическим восстановлением.
     return await get_connection(db, user)
 
 

@@ -11,9 +11,12 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app_logging.config import get_logger
 from clients.slack import SlackClient, SlackError
 from db.models.chats import SlackConnection, SlackMetadata
 from services.slack_urls import slack_image_url
+
+logger = get_logger("slack_emoji")
 
 _NAME = re.compile(r"^[A-Za-z0-9_+\-]{1,128}$")
 _CACHE_TTL = timedelta(days=1)
@@ -68,7 +71,13 @@ async def refresh_emoji_catalog(
         catalog = response.get("emoji")
         if not isinstance(catalog, dict):
             raise SlackError("некорректный каталог emoji")
-    except (SlackError, TimeoutError):
+    except (SlackError, TimeoutError) as exc:
+        logger.warning(
+            "slack_cache_refresh_failed",
+            user_id=str(connection.user_id),
+            error_type=type(exc).__name__,
+            slack_code=exc.slack_code if isinstance(exc, SlackError) else None,
+        )
         # Сбой чтения не удаляет последний рабочий каталог и не ломает сообщения.
         expires = now + _RETRY_TTL
     else:

@@ -13,10 +13,14 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app_logging.config import get_logger
 from clients.slack import SlackClient, SlackError
 from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackConnection
+from services.slack_errors import object_unavailable
 from services.slack_reactions import process_reaction_event, save_reactions
 from services.task_artifacts import resolve_user_files_root
+
+logger = get_logger("slack_events")
 
 _SLACK_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _TIMESTAMP = re.compile(r"^\d{1,16}(?:\.\d{1,6})?$")
@@ -44,18 +48,36 @@ def chat_artifact_dir(chat_id: uuid.UUID) -> Path:
     return resolve_user_files_root() / "chats" / str(chat_id)
 
 
+class DirectHistory(list[dict[str, Any]]):
+    """История ЛС с признаком пропущенных, недоступных тредов."""
+
+    skipped_threads: int = 0
+
+
 async def direct_history(
     client: SlackClient, channel: str, *, oldest: str | None = None
-) -> list[dict[str, Any]]:
+) -> DirectHistory:
     """История ЛС вместе с ответами внутри её тредов."""
     messages = (
         await client.messages(channel, oldest=oldest) if oldest else await client.messages(channel)
     )
-    result = list(messages)
+    result = DirectHistory(messages)
     for message in messages:
         ts, count = message.get("ts"), message.get("reply_count")
         if _timestamp(ts) is not None and isinstance(count, int) and count > 0:
-            result.extend(await client.messages(channel, thread_ts=ts))
+            try:
+                result.extend(await client.messages(channel, thread_ts=ts))
+            except SlackError as exc:
+                if not object_unavailable(exc):
+                    raise
+                result.skipped_threads += 1
+                logger.warning(
+                    "slack_thread_skipped",
+                    channel_id=channel,
+                    thread_ts=ts,
+                    slack_code=exc.slack_code,
+                )
+
     return result
 
 
