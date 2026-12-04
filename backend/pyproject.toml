@@ -5,6 +5,8 @@ description = "AI-трекер задач — backend API и оркестрац�
 requires-python = ">=3.12"
 dependencies = [
     "fastapi==0.165.0",
+    # 1.46.0 нарушает контракт telemetry FastAPI; 1.46.1 восстановила совместимость.
+    "opentelemetry-api==1.46.1",
     "uvicorn[standard]==0.54.0",
     "sqlalchemy[asyncio]==2.1.9",
     "asyncpg==0.32.0",

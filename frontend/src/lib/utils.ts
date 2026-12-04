@@ -173,3 +173,10 @@ export function formatDuration(totalSeconds: number): string {
   const rest = seconds % SECONDS_PER_MINUTE;
   return rest > 0 ? `${minutes} мин ${rest} с` : `${minutes} мин`;
 }
+
+/** Календарный день по местному времени, общий для лент задач и переписок. */
+export function calendarDayKey(at: number): string | null {
+  if (!Number.isFinite(at)) return null;
+  const date = new Date(at);
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+}

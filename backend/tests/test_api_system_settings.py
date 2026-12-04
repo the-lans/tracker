@@ -26,6 +26,8 @@ _SETTINGS = {
     "day_start_time": "09:30:00",
     "llm_switch_threshold_week_pct": 90,
     "llm_compact_min_context_chars": 5000,
+    "chat_hidden_direct_retention_days": 10,
+    "chat_hidden_thread_retention_days": 20,
 }
 
 
@@ -60,6 +62,10 @@ class TestSystemSettings:
             ("llm_switch_threshold_week_pct", 0),
             ("llm_switch_threshold_week_pct", 101),
             ("llm_switch_threshold_week_pct", None),
+            ("chat_hidden_direct_retention_days", 0),
+            ("chat_hidden_direct_retention_days", 3651),
+            ("chat_hidden_thread_retention_days", 0),
+            ("chat_hidden_thread_retention_days", None),
             ("llm_compact_min_context_chars", -1),
             ("llm_compact_min_context_chars", 10_000_001),
             ("llm_compact_min_context_chars", None),
@@ -154,7 +160,9 @@ class TestExecutionPolicy:
 
 class TestIntegrations:
     async def test_only_jira(self, admin_client: AsyncClient) -> None:
-        """Доступ к GitLab API — в учётных данных Git: прежние поля не принимаются и не отдаются."""
+        """
+        Доступ к GitLab API — в учётных данных Git: прежние поля не принимаются и не отдаются.
+        """
         response = await admin_client.put(
             "/system-settings/integrations",
             json={"gitlab_url": "https://gitlab.example.com", "gitlab_token": "glpat-example"},

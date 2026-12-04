@@ -31,8 +31,9 @@ WORKDIR /app
 # нужен доступ к корневому alembic/ (script_location = ../alembic, см.
 # backend/alembic.ini) и repo-root scripts/ (seed_periodic_tasks.py,
 # запускается шагом 8 deploy/install.sh), которые лежат вне backend/.
-COPY backend/pyproject.toml backend/pyproject.toml
-RUN pip install --no-cache-dir ./backend
+COPY backend/pyproject.toml backend/requirements.txt backend/
+RUN pip install --no-cache-dir -c backend/requirements.txt ./backend \
+    && pip check
 # Claude Code CLI поставляется внутри claude-agent-sdk и в PATH не попадает.
 # Команда `claude` нужна администратору для входа в каталоге LLM-аккаунта:
 # docker compose exec -e CLAUDE_CONFIG_DIR=<каталог> worker claude auth login

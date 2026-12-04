@@ -2,6 +2,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { IntegerSettingField } from "@/components/common/inputs/IntegerSettingField";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useSystemSettings, useUpdateSystemSettings } from "@/hooks/useAdmin";
@@ -78,12 +79,19 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
   );
   const compactMin = parseIntegerInRange(compactMinDraft, 0, MAX_LLM_COMPACT_MIN_CONTEXT_CHARS);
 
+  const [directDaysDraft, setDirectDaysDraft] = useState(String(initial.chat_hidden_direct_retention_days));
+  const [threadDaysDraft, setThreadDaysDraft] = useState(String(initial.chat_hidden_thread_retention_days));
+  const directDays = parseIntegerInRange(directDaysDraft, 1, 3650);
+  const threadDays = parseIntegerInRange(threadDaysDraft, 1, 3650);
+
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!appLogsDays.valid || !weekThreshold.valid || !compactMin.valid) return;
+    if (!appLogsDays.valid || !weekThreshold.valid || !compactMin.valid || !directDays.valid || !threadDays.valid) return;
     update.mutate({
       ...values,
       app_logs_retention_days: appLogsDays.value,
+      chat_hidden_direct_retention_days: directDays.value,
+      chat_hidden_thread_retention_days: threadDays.value,
       llm_switch_threshold_week_pct: weekThreshold.value,
       llm_compact_min_context_chars: compactMin.value,
     }, {
@@ -152,6 +160,15 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
         week={{ draft: weekThresholdDraft, parsed: weekThreshold, onChange: setWeekThresholdDraft }}
         compact={{ draft: compactMinDraft, parsed: compactMin, onChange: setCompactMinDraft }}
       />
+      <SettingsFieldset legend="Чаты">
+        <IntegerSettingField id="chat_hidden_direct_retention_days" label="История скрытых личных чатов, дн."
+          draft={directDaysDraft} parsed={directDays} min={1} max={3650} onChange={setDirectDaysDraft}
+          hint="По умолчанию 15 дней. Старые сообщения и связанные файлы удаляются; контекст модели начинается заново." />
+        <IntegerSettingField id="chat_hidden_thread_retention_days" label="Удаление скрытых тредов через, дн."
+          draft={threadDaysDraft} parsed={threadDays} min={1} max={3650} onChange={setThreadDaysDraft}
+          hint="По умолчанию 30 дней с момента скрытия. При новом упоминании загрузится доступная история Slack. Локальные обсуждения, черновики и файлы не восстанавливаются." />
+        <p className="text-small text-text-3">Очистка выполняется ежедневно. Активная генерация и незавершённая отправка откладывают удаление.</p>
+      </SettingsFieldset>
       <AppLogsRetentionField draft={appLogsDraft} parsed={appLogsDays} onChange={setAppLogsDraft} />
       <div>
         <Button
@@ -161,7 +178,9 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
             nightWindowEmpty ||
             !appLogsDays.valid ||
             !weekThreshold.valid ||
-            !compactMin.valid
+            !compactMin.valid ||
+            !directDays.valid ||
+            !threadDays.valid
           }
         >
           Сохранить

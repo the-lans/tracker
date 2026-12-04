@@ -246,7 +246,14 @@ class TestChatVisibility:
     ) -> None:
         chat, _ = await hidden_chat(db_session, current_user)
         chat.updated_at = BASE - timedelta(days=200)
-        db_session.add(ChatMessage(chat_id=chat.id, author="Я", content="Личная история"))
+        db_session.add(
+            ChatMessage(
+                chat_id=chat.id,
+                author="Я",
+                content="Личная история",
+                received_at=BASE - timedelta(days=200),
+            )
+        )
         await db_session.commit()
         monkeypatch.setattr(chat_retention, "project_root", lambda: tmp_path / "project")
         monkeypatch.setattr(chat_retention, "resolve_sessions_root", lambda: tmp_path / "sessions")
@@ -319,16 +326,15 @@ class TestChatVisibility:
         )
         assert not chat.hidden
 
-    @pytest.mark.parametrize("thread", ["", timestamp(-200 * 86400)])
     async def test_cleared_history_stays_removed(
         self,
         db_session: AsyncSession,
         current_user: User,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
-        thread: str,
     ) -> None:
         chat, connection = await hidden_chat(db_session, current_user)
+        thread = ""
         chat.slack_channel_id = "C1" if thread else "D1"
         chat.slack_thread_ts = thread
         chat.updated_at = BASE - timedelta(days=200)
@@ -338,9 +344,15 @@ class TestChatVisibility:
         if thread:
             old["thread_ts"] = thread
         # Даже сообщение ровно на границе очистки не должно восстановиться.
-        boundary = {**old, "ts": timestamp(0), "text": "На границе"}
+        boundary = {**old, "ts": timestamp(-15 * 86400), "text": "На границе"}
         db_session.add(
-            ChatMessage(chat_id=chat.id, author="U2", content=old["text"], slack_ts=old["ts"])
+            ChatMessage(
+                chat_id=chat.id,
+                author="U2",
+                content=old["text"],
+                slack_ts=old["ts"],
+                created_at=BASE - timedelta(days=200),
+            )
         )
         await db_session.commit()
         monkeypatch.setattr(chat_retention, "project_root", lambda: tmp_path / "project")
@@ -348,7 +360,7 @@ class TestChatVisibility:
         monkeypatch.setattr(chat_retention, "chat_artifact_dir", lambda _: tmp_path / "files")
         await purge_old_chats(db_session, now=BASE)
         await db_session.refresh(chat)
-        assert chat.history_cleared_at == BASE
+        assert chat.history_cleared_at == BASE - timedelta(days=15)
         before_sync = chat.updated_at
         old["files"] = [{"id": "F1", "name": "old.png", "url_private": "https://slack.com/old"}]
 

@@ -17,6 +17,9 @@ from db.models.mixins import CreatedUpdatedAtMixin, UUIDPrimaryKeyMixin
 class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     __tablename__ = "chats"
     __table_args__ = (
+        sa.Index(
+            "ix_chats_hidden_retention", "hidden_at", "id", postgresql_where=sa.text("hidden")
+        ),
         sa.UniqueConstraint(
             "user_id",
             "slack_team_id",
@@ -32,12 +35,15 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     title: Mapped[str] = mapped_column(sa.String(200))
     hidden: Mapped[bool] = mapped_column(sa.Boolean, default=False, server_default=sa.false())
     hidden_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    # Зафиксированное начало дня «Дейли» на момент последнего сброса контекста.
+    context_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     history_cleared_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     draft: Mapped[str] = mapped_column(sa.Text, default="", server_default="")
     slack_team_id: Mapped[str | None] = mapped_column(sa.String(64))
     slack_channel_id: Mapped[str | None] = mapped_column(sa.String(64))
     slack_thread_ts: Mapped[str | None] = mapped_column(sa.String(32))
     slack_channel_type: Mapped[str | None] = mapped_column(sa.String(16))
+    session_system_prompt: Mapped[str | None] = mapped_column(sa.Text)
     session_id: Mapped[str | None] = mapped_column(sa.String(128))
     llm_account_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.ForeignKey("llm_accounts.id", ondelete="SET NULL")
@@ -119,6 +125,7 @@ class ExpiredSlackThread(Base):
     """Минимальная привязка треда после удаления локальной истории."""
 
     __tablename__ = "expired_slack_threads"
+    hidden_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     user_id: Mapped[uuid.UUID] = mapped_column(
         sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )

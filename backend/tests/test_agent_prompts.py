@@ -28,11 +28,21 @@ class TestPromptCatalog:
             assert rendered.strip()
         assert {entry.kind for entry in definitions().values()} == {"system", "message"}
 
+    def test_chat_system_prompt_language_and_credentials(self) -> None:
+        text = prompt_text("system.chat")
+        assert text.startswith("You are")
+        assert "./access_task.txt" in text
+        assert "Respond in Russian" in text
+        assert "Never reveal secrets" in text
+        translation = Path(__file__).parents[1] / "prompts" / "README.md"
+        assert "./access_task.txt" in translation.read_text()
+        assert "prompts/README.md" in definitions()["system.chat"].description
+
     async def test_defaults(self, admin_client: AsyncClient, db_session: AsyncSession) -> None:
         response = await admin_client.get("/agent-prompts")
         assert response.status_code == 200
         entries = response.json()
-        assert len(entries) == len(definitions()) == 14
+        assert len(entries) == len(definitions()) == 15
         assert all(not entry["overridden"] and entry["revision"] == 0 for entry in entries)
         assert await load_prompt_texts(db_session) == {
             key: entry.text for key, entry in definitions().items()
@@ -242,3 +252,23 @@ async def test_chat_reply_override_and_reset(
     assert _prompt("", [], [], await load_prompt_texts(db_session)).startswith(
         "Подготовь один точный ответ"
     )
+
+
+class TestChatSystemPrompt:
+    @pytest.mark.parametrize("git", [False, True])
+    def test_chat_instructions_are_system_instructions(self, *, git: bool) -> None:
+        options = build_claude_agent_options(
+            resume_session_id=None,
+            cwd="/tmp",
+            permission_mode="default",
+            mcp_servers={"tracker-git": {"command": "unused"}} if git else {},
+            claude_config_dir="/tmp",
+            enable_remote_control=False,
+            additional_system_prompt="Стартовые инструкции чата",
+            prompt_texts={"system.git": "Правила Git"},
+        )
+        assert isinstance(options.system_prompt, dict)
+        assert options.system_prompt.get("preset") == "claude_code"
+        assert options.system_prompt.get("append") == (
+            "Правила Git\nСтартовые инструкции чата" if git else "Стартовые инструкции чата"
+        )

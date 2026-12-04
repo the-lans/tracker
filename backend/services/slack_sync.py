@@ -1,4 +1,6 @@
-"""Повторное чтение привязанных обсуждений и восстановление пропущенных событий."""
+"""
+Повторное чтение привязанных обсуждений и восстановление пропущенных событий.
+"""
 
 from __future__ import annotations
 
@@ -156,7 +158,14 @@ async def _sync_contents(
             messages = (
                 await client.messages(chat.slack_channel_id, thread_ts=chat.slack_thread_ts)
                 if chat.slack_thread_ts
-                else await direct_history(client, chat.slack_channel_id)
+                else await direct_history(
+                    client,
+                    chat.slack_channel_id,
+                    include_older_threads=True,
+                    oldest=f"{chat.history_cleared_at.timestamp():.6f}"
+                    if chat.history_cleared_at
+                    else None,
+                )
             )
             skipped_threads = messages.skipped_threads if isinstance(messages, DirectHistory) else 0
             incomplete = skipped_threads > 0
@@ -194,7 +203,9 @@ async def _sync_contents(
 
 
 async def sync_connection(user_id: uuid.UUID) -> None:
-    """Защищает проход от параллельной доставки и сохраняет курсор только после успеха."""
+    """
+    Защищает проход от параллельной доставки и сохраняет курсор только после успеха.
+    """
     started = datetime.now(UTC)
     async with async_session_factory() as db:
         connection = await db.scalar(

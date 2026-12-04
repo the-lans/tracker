@@ -326,6 +326,8 @@ export function makeSystemSettings(overrides: Partial<SystemSettings> = {}): Sys
     night_window_start: "03:15:00",
     night_window_end: "07:00:00",
     app_logs_retention_days: 30,
+    chat_hidden_direct_retention_days: 15,
+    chat_hidden_thread_retention_days: 30,
     day_start_time: "08:00:00",
     llm_switch_threshold_week_pct: 98,
     llm_compact_min_context_chars: 12000,

@@ -390,3 +390,190 @@ test("после отправки не возвращает старый чер�
   release?.({ ...chat, draft: "" });
   await waitFor(() => expect(draft).toHaveValue(""));
 });
+
+test("сбрасывает контекст личного чата только после подтверждения, сохраняя историю", async ({ api }) => {
+  const personal = { ...chat, slack_thread_ts: "" };
+  api.respond("GET /chats", [personal]);
+  api.respond("GET /chats/c1", personal);
+  api.respond("GET /chats/c1/messages", [{ id: "m1", author: "U2", content: "Старая история", attachments: [] }]);
+  api.respond("GET /chats/c1/outputs", []);
+  const reset = { ...personal, context_started_at: "2026-12-03T21:00:00Z" };
+  api.respond("POST /chats/c1/reset-context", () => {
+    api.respond("GET /chats/c1", reset);
+    return reset;
+  });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await user.click(await screen.findByRole("button", { name: "Сбросить контекст" }));
+  expect(api.mutations()).toEqual([]);
+  expect(screen.getByRole("dialog")).toHaveTextContent("История переписки и черновик сохранятся");
+  await user.click(screen.getByRole("button", { name: "Начать заново" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual({ method: "POST", path: "/chats/c1/reset-context", body: undefined }));
+  expect(await screen.findByText(/Контекст с/)).toBeVisible();
+  expect(screen.getByText("Старая история")).toBeVisible();
+});
+
+test("не предлагает сброс контекста в треде канала", async ({ api }) => {
+  const channel = { ...chat, slack_thread_ts: "123.456" };
+  api.respond("GET /chats", [channel]);
+  api.respond("GET /chats/c1", channel);
+  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/outputs", []);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await screen.findByRole("heading", { name: "Обсуждение" });
+  expect(screen.queryByRole("button", { name: "Сбросить контекст" })).not.toBeInTheDocument();
+});
+
+test("блокирует сброс контекста во время генерации", async ({ api }) => {
+  const active = { ...chat, slack_thread_ts: "", generation_status: "running" };
+  api.respond("GET /chats", [active]);
+  api.respond("GET /chats/c1", active);
+  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/outputs", []);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  expect(await screen.findByRole("button", { name: "Сбросить контекст" })).toBeDisabled();
+});
+
+test("помещает кнопку в начало дня, сохраняя утренние сообщения до нажатия", async ({ api }) => {
+  const personal = { ...chat, slack_thread_ts: "", context_started_at: "2026-12-03T21:00:00Z" };
+  api.respond("GET /chats", [personal]);
+  api.respond("GET /chats/c1", personal);
+  api.respond("GET /chats/c1/messages", [
+    { id: "old", author: "U2", content: "До сброса", created_at: "2026-12-03T20:59:59Z", received_at: "2026-12-03T20:59:59Z", attachments: [] },
+    { id: "late", author: "U2", content: "После сброса", created_at: "2026-12-04T05:00:00Z", received_at: "2026-12-04T05:00:00Z", attachments: [] },
+  ]);
+  api.respond("GET /chats/c1/outputs", []);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  const feed = await screen.findByRole("region", { name: "История сообщений" });
+  const marker = within(feed).getByRole("group", { name: "Контекст переписки" });
+  const before = within(feed).getByText("До сброса");
+  const after = within(feed).getByText("После сброса");
+  expect(before.compareDocumentPosition(marker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(marker.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(within(marker).getByRole("button", { name: "Сбросить контекст" })).toBeVisible();
+});
+
+test("разделяет дни с сообщениями и показывает время справа от автора", async ({ api }) => {
+  const first = new Date(2026, 11, 1, 9, 10).toISOString();
+  const sameDay = new Date(2026, 11, 1, 10, 20).toISOString();
+  const nextDay = new Date(2026, 11, 3, 11, 30).toISOString();
+  api.respond("GET /chats", [chat]);
+  api.respond("GET /chats/c1", chat);
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages", [
+    { id: "m1", author: "U2", author_name: "Анна Иванова", content: "Первый вопрос", created_at: first, attachments: [] },
+    { id: "m2", author: "U3", author_name: "Илья", content: "Ответ", created_at: sameDay, attachments: [] },
+    { id: "m3", author: "U2", author_name: "Анна Иванова", content: "Следующий вопрос", created_at: nextDay, attachments: [] },
+  ]);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  const feed = await screen.findByRole("region", { name: "История сообщений" });
+  const separators = within(feed).getAllByRole("separator");
+  expect(separators).toHaveLength(2);
+  expect(separators[0]).toHaveTextContent("1 декабря");
+  expect(separators[1]).toHaveTextContent("3 декабря");
+  expect(within(feed).queryByText(/^2 декабря/)).not.toBeInTheDocument();
+  const author = within(feed).getAllByText("Анна Иванова")[0]!;
+  const header = author.parentElement!;
+  const time = within(header).getByText("09:10");
+  expect(time.tagName).toBe("TIME");
+  expect(time).toHaveAttribute("datetime", first);
+  expect(author.nextElementSibling).toBe(time);
+  expect(within(feed).getByText("10:20")).toBeVisible();
+  expect(within(feed).getByText("11:30")).toBeVisible();
+});
+
+test("после сброса перемещает кнопку из начала предыдущего дня перед первым сообщением сегодняшнего", async ({ api }) => {
+  const personal = { ...chat, slack_thread_ts: "", context_started_at: "2026-12-03T05:00:00Z" };
+  api.respond("GET /chats", [personal]);
+  api.respond("GET /chats/c1", personal);
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages", [
+    { id: "yesterday", author: "U2", content: "Вчерашняя переписка", created_at: "2026-12-04T04:00:00Z", attachments: [] },
+    { id: "morning", author: "U2", content: "Сегодняшний утренний вопрос", created_at: "2026-12-04T06:00:00Z", attachments: [] },
+  ]);
+  api.respond("POST /chats/c1/reset-context", () => {
+    const updated = { ...personal, context_started_at: "2026-12-04T05:00:00Z" };
+    api.respond("GET /chats/c1", updated);
+    return updated;
+  });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  const marker = await screen.findByRole("group", { name: "Контекст переписки" });
+  const yesterday = screen.getByText("Вчерашняя переписка");
+  const morning = screen.getByText("Сегодняшний утренний вопрос");
+  expect(marker.compareDocumentPosition(yesterday) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await user.click(within(marker).getByRole("button", { name: "Сбросить контекст" }));
+  await user.click(screen.getByRole("button", { name: "Начать заново" }));
+  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Контекст с 04.12.2026"));
+  const moved = screen.getByRole("group", { name: "Контекст переписки" });
+  expect(yesterday.compareDocumentPosition(moved) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(moved.compareDocumentPosition(morning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+test("возврат к списку и повторный выбор сохраняют введённый промпт и черновик", async ({ api }) => {
+  api.respond("GET /chats", [chat]);
+  api.respond("GET /chats/c1", chat);
+  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/outputs", []);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  const prompt = screen.getByRole("textbox", { name: "Промт для ответа" });
+  const draft = screen.getByRole("textbox", { name: "Черновик ответа" });
+  await user.type(prompt, "Несохранённый промпт");
+  await user.clear(draft);
+  await user.type(draft, "Несохранённый черновик");
+  await user.click(screen.getByRole("button", { name: "К списку чатов" }));
+  await user.click(screen.getByRole("button", { name: "Обсуждение" }));
+  expect(screen.getByRole("textbox", { name: "Промт для ответа" })).toHaveValue("Несохранённый промпт");
+  expect(screen.getByRole("textbox", { name: "Черновик ответа" })).toHaveValue("Несохранённый черновик");
+});
+
+test("на телефоне переменные закреплённого редактора открываются поверх чата, в полном экране — под полем", async ({ api }) => {
+  vi.stubGlobal("matchMedia", vi.fn().mockImplementation((query: string) => ({
+    matches: query === "(max-width: 767px)", media: query,
+    addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  })));
+  api.respond("GET /chats", [chat]);
+  api.respond("GET /chats/c1", chat);
+  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/prompt/variables", [{ name: "chat.title", description: "Название чата" }]);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await user.click(screen.getByRole("button", { name: "Открыть поле «Промт для ответа»" }));
+  await user.click(screen.getByRole("button", { name: "Переменные" }));
+  const variable = await screen.findByRole("button", { name: "{{chat.title}}" });
+  expect(screen.getByRole("region", { name: "Переписка" }).contains(variable)).toBe(false);
+  await user.click(variable);
+  expect(screen.getByRole("textbox", { name: "Промт для ответа" })).toHaveValue("{{chat.title}}");
+  await user.click(screen.getByRole("button", { name: "Развернуть ленту на весь экран" }));
+  await user.click(screen.getByRole("button", { name: "Переменные" }));
+  const inlineVariable = await screen.findByRole("button", { name: "{{chat.title}}" });
+  expect(screen.getByRole("region", { name: "Переписка" }).contains(inlineVariable)).toBe(true);
+});
+
+test("ошибки и файлы находятся в прокручиваемой истории, а не в закреплённых полях", async ({ api }) => {
+  vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+    matches: query === "(max-width: 767px)", media: query, onchange: null,
+    addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(),
+    removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+  })));
+  const failed = { ...chat, generation_status: "failed", generation_error: "Длинная ошибка. ".repeat(80) };
+  api.respond("GET /chats", [failed]);
+  api.respond("GET /chats/c1", failed);
+  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/outputs", Array.from({ length: 20 }, (_, i) => ({ path: `output/${i}.txt`, name: `${i}.txt` })));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  const history = screen.getByRole("region", { name: "История сообщений" });
+  expect(within(history).getByRole("alert")).toHaveTextContent("Длинная ошибка");
+  expect(await within(history).findByRole("link", { name: "19.txt" })).toBeVisible();
+  expect(history.contains(screen.getByRole("textbox", { name: "Промт для ответа" }))).toBe(false);
+  expect(history.contains(screen.getByRole("textbox", { name: "Черновик ответа" }))).toBe(false);
+});

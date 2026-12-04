@@ -1,3 +1,4 @@
+import { calendarDayKey } from "@/lib/utils";
 import { NodeLogStatus, NodeLogTriggerType, type NodeLog, type TaskSessionEvent } from "@/lib/types";
 
 /** Элемент ленты чата: запись ноды или событие сессии (раздел 15.2). */
@@ -109,12 +110,6 @@ export function mergeFeed(
 
 const rank = (item: FeedItem): number => (item.type === "log" ? 0 : 1);
 
-/** Календарный день по местному времени — ключ смены даты. */
-function dayKey(at: number): string {
-  const date = new Date(at);
-  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-}
-
 /**
  * Раздел 15.2: перед первым элементом и при каждой смене календарного дня в
  * ленте стоит строка с датой. Запись без времени начала (ещё не стартовала)
@@ -125,7 +120,7 @@ export function withDateSeparators(items: FeedItem[]): FeedEntry[] {
   let previousDay: string | null = null;
   for (const item of items) {
     if (item.at !== NO_TIME) {
-      const day = dayKey(item.at);
+      const day = calendarDayKey(item.at);
       if (day !== previousDay) entries.push({ type: "date", at: item.at });
       previousDay = day;
     }

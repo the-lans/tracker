@@ -17,6 +17,10 @@ from db.models.users import (
 
 # Единственная строка настроек инстанса.
 SYSTEM_SETTINGS_ROW_ID = 1
+MIN_CHAT_RETENTION_DAYS = 1
+MAX_CHAT_RETENTION_DAYS = 3650
+DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS = 15
+DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS = 30
 # Раздел 14.4: ночное окно по московскому времени.
 DEFAULT_NIGHT_WINDOW_START = time(3, 15)
 DEFAULT_NIGHT_WINDOW_END = time(7, 0)
@@ -52,6 +56,16 @@ class SystemSettings(Base):
 
     __tablename__ = "system_settings"
     __table_args__ = (
+        sa.CheckConstraint(
+            "chat_hidden_direct_retention_days BETWEEN "
+            f"{MIN_CHAT_RETENTION_DAYS} AND {MAX_CHAT_RETENTION_DAYS}",
+            name="ck_settings_chat_hidden_direct_days",
+        ),
+        sa.CheckConstraint(
+            "chat_hidden_thread_retention_days BETWEEN "
+            f"{MIN_CHAT_RETENTION_DAYS} AND {MAX_CHAT_RETENTION_DAYS}",
+            name="ck_settings_chat_hidden_thread_days",
+        ),
         sa.CheckConstraint(f"id = {SYSTEM_SETTINGS_ROW_ID}", name="ck_system_settings_single_row"),
         sa.CheckConstraint(
             "backup_retention_count BETWEEN "
@@ -71,6 +85,17 @@ class SystemSettings(Base):
             f"llm_compact_min_context_chars BETWEEN 0 AND {MAX_LLM_COMPACT_MIN_CONTEXT_CHARS}",
             name="ck_system_settings_llm_compact_min_context_chars",
         ),
+    )
+
+    chat_hidden_direct_retention_days: Mapped[int] = mapped_column(
+        sa.Integer,
+        default=DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS,
+        server_default=str(DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS),
+    )
+    chat_hidden_thread_retention_days: Mapped[int] = mapped_column(
+        sa.Integer,
+        default=DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS,
+        server_default=str(DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS),
     )
 
     id: Mapped[int] = mapped_column(sa.Integer, primary_key=True, default=SYSTEM_SETTINGS_ROW_ID)

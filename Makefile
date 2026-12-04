@@ -10,7 +10,7 @@ BACKEND_VENV_MARKER := $(BACKEND_VENV)/.installed
 FRONTEND_MODULES_MARKER := $(FRONTEND_DIR)/node_modules/.installed
 
 .PHONY: check check-backend check-frontend \
-	backend-lint backend-typecheck backend-test \
+	backend-lint backend-typecheck backend-test backend-lock backend-dependencies backend-versions \
 	frontend-lint frontend-typecheck frontend-test \
 	audit backend-audit frontend-audit \
 	clean
@@ -18,17 +18,29 @@ FRONTEND_MODULES_MARKER := $(FRONTEND_DIR)/node_modules/.installed
 check: check-backend check-frontend
 	@echo "OK: все проверки backend и frontend прошли."
 
-check-backend: backend-lint backend-typecheck backend-test
+check-backend: backend-dependencies backend-lint backend-typecheck backend-test
 
 check-frontend: frontend-lint frontend-typecheck frontend-test
 
 # --- backend ---
 
-$(BACKEND_VENV_MARKER): $(BACKEND_DIR)/pyproject.toml
+$(BACKEND_VENV_MARKER): $(BACKEND_DIR)/pyproject.toml $(BACKEND_DIR)/requirements.txt
 	$(PYTHON) -m venv $(BACKEND_VENV)
 	$(BACKEND_VENV)/bin/pip install --upgrade pip -q
-	$(BACKEND_VENV)/bin/pip install -e "$(BACKEND_DIR)[dev]" -q
+	$(BACKEND_VENV)/bin/pip install -c $(BACKEND_DIR)/requirements.txt -e "$(BACKEND_DIR)[dev]" -q
 	touch $(BACKEND_VENV_MARKER)
+
+# Один набор прямых и транзитивных зависимостей для локальной среды и CI.
+backend-dependencies: $(BACKEND_VENV_MARKER)
+	$(BACKEND_VENV)/bin/python -m pip check
+
+backend-versions: $(BACKEND_VENV_MARKER)
+	$(BACKEND_VENV)/bin/python -m pip freeze --exclude-editable
+
+# uv нужен только при явном обновлении lock-файла, а не для установки/CI.
+backend-lock:
+	uv pip compile $(BACKEND_DIR)/pyproject.toml --extra dev --universal --python-version 3.12 --upgrade \
+		--output-file $(BACKEND_DIR)/requirements.txt --custom-compile-command 'make backend-lock'
 
 # ../alembic/env.py и ../scripts/ — обычный код вне backend/, проверяется
 # вместе с ним. Остальное в alembic/ (versions/*.py) — сгенерированные Alembic

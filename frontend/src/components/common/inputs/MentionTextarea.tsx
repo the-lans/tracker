@@ -1,14 +1,16 @@
 import { useId, useLayoutEffect, useRef, useState, type ComponentProps } from "react";
+import { FieldOverlay } from "./FieldOverlay";
 import { ResizableTextarea } from "./ResizableTextarea";
 import { MessageText } from "@/components/common/feedback/MessageText";
 import { UserAvatar } from "@/components/common/avatar/UserAvatar";
 import { mentionEditor, type MentionUser } from "@/lib/mentionEditor";
 
 type Props = Omit<ComponentProps<typeof ResizableTextarea>, "value" | "onChange"> & {
+  floatingSuggestions?: boolean;
   value: string; onValueChange: (value: string) => void; users: MentionUser[]; ownUserId?: string;
 };
 
-export function MentionTextarea({ value, onValueChange, users, ownUserId, ...props }: Props) {
+export function MentionTextarea({ value, onValueChange, users, ownUserId, floatingSuggestions = false, ...props }: Props) {
   const field = useRef<HTMLTextAreaElement>(null);
   const pendingSelection = useRef<number | null>(null);
   useLayoutEffect(() => {
@@ -30,6 +32,9 @@ export function MentionTextarea({ value, onValueChange, users, ownUserId, ...pro
     onValueChange(editor.replace(start, caret, `<@${user.user_id}> `));
     setCaret(null);
   }
+  function suggestions(content: React.ReactNode) {
+    return floatingSuggestions ? <FieldOverlay anchor={field}>{content}</FieldOverlay> : content;
+  }
   return <div className="relative min-w-0">
     <ResizableTextarea {...props} ref={field} value={editor.text}
       textOverlay={value.includes("<@") ? <MessageText content={editor.text} parts={editor.parts} editing /> : undefined}
@@ -46,7 +51,7 @@ export function MentionTextarea({ value, onValueChange, users, ownUserId, ...pro
         }
         if (event.key === "Enter") { event.preventDefault(); choose(candidates[Math.min(active, candidates.length - 1)]!); }
       }} />
-    {candidates.length > 0 && <div id={listId} role="listbox" aria-label="Упомянуть пользователя"
+    {candidates.length > 0 && suggestions(<div id={listId} role="listbox" aria-label="Упомянуть пользователя"
       className="mt-1 max-h-40 overflow-y-auto rounded-md border border-border bg-surface p-1 shadow-lg">
       {candidates.map((user, index) => <button key={user.user_id} id={`${listId}-${index}`} type="button" role="option" aria-label={`${user.name} ${user.user_id}`}
         aria-selected={index === Math.min(active, candidates.length - 1)}
@@ -55,6 +60,6 @@ export function MentionTextarea({ value, onValueChange, users, ownUserId, ...pro
         <UserAvatar name={user.name} imageUrl={user.avatar_url} className="size-6 text-small" />
         <span className="min-w-0 break-words">{user.name}<span className="ml-2 text-small text-text-3">{user.user_id}</span></span>
       </button>)}
-    </div>}
+    </div>)}
   </div>;
 }

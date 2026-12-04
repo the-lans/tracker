@@ -1,5 +1,5 @@
 import { Eraser, Sparkles, type LucideIcon } from "lucide-react";
-import { FeedNotice } from "@/components/tasks/FeedNotice";
+import { FeedNotice } from "@/components/common/feedback/FeedNotice";
 import { TASK_SESSION_EVENT_LABEL } from "@/lib/labels";
 import { TaskSessionEventKind } from "@/lib/types";
 

@@ -1,5 +1,5 @@
 import { ArrowRightLeft } from "lucide-react";
-import { FeedNotice } from "@/components/tasks/FeedNotice";
+import { FeedNotice } from "@/components/common/feedback/FeedNotice";
 import { LLM_SWITCH_REASON_LABEL } from "@/lib/labels";
 import type { LlmSwitchReason } from "@/lib/types";
 

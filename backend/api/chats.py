@@ -52,6 +52,7 @@ class ChatResponse(BaseModel):
     title: str
     hidden: bool = False
     hidden_at: datetime | None = None
+    context_started_at: datetime | None = None
     draft: str
     created_at: datetime
     updated_at: datetime
@@ -94,6 +95,7 @@ class MessageResponse(BaseModel):
     local_error: str | None = None
     rendered_prompt: str | None = None
     created_at: datetime
+    received_at: datetime
     attachments: list[dict[str, str]]
     deleted: bool
     reactions: list[ReactionResponse] = Field(default_factory=list)
@@ -144,6 +146,11 @@ async def create_chat(body: CreateChat, db: Db, user: CurrentUser) -> Chat:
 @router.get("/{chat_id}", response_model=ChatResponse)
 async def get_chat(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> Chat:
     return await chats.get_chat(db, user=user, chat_id=chat_id)
+
+
+@router.post("/{chat_id}/reset-context", response_model=ChatResponse)
+async def reset_chat_context(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> Chat:
+    return await chats.reset_context(db, user=user, chat_id=chat_id)
 
 
 class ChatVisibilityRequest(BaseModel):

@@ -1029,6 +1029,8 @@ export interface ActiveCeleryTask {
 
 /** Раздел 15.5: значения по умолчанию для новых нод. */
 export interface SystemSettings {
+  chat_hidden_direct_retention_days: number;
+  chat_hidden_thread_retention_days: number;
   default_timeout_seconds: number;
   default_max_retries: number;
   default_retry_base_delay_seconds: number;

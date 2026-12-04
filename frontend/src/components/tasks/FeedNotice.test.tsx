@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import { Bell } from "lucide-react";
 import { describe, expect, test } from "vitest";
-import { FeedNotice } from "@/components/tasks/FeedNotice";
+import { FeedNotice } from "@/components/common/feedback/FeedNotice";
 
 describe("FeedNotice", () => {
   test("по умолчанию — служебное событие с текстом", () => {

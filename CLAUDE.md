@@ -48,6 +48,7 @@ check` / `npm ls`, чтобы поймать конфликт версий до 
 |---|---|
 | Python | 3.12* |
 | FastAPI (async) | 0.165.0 |
+| OpenTelemetry API | 1.46.1* (контракт логирования FastAPI; 1.46.0 несовместима) |
 | Uvicorn[standard] | 0.54.0* (ASGI-сервер, не назван в ТЗ напрямую) |
 | SQLAlchemy (async) | 2.1.9 |
 | asyncpg | 0.32.0* (асинхронный драйвер Postgres для SQLAlchemy async) |
@@ -504,11 +505,21 @@ Backend требует Python **3.12+** (создайте venv явно нужн
 ```bash
 # backend
 cd backend && python3.12 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -c requirements.txt -e ".[dev]"
+python -m pip check
 
 # frontend
 cd frontend && npm install
 ```
+
+Python-зависимости, включая транзитивные и dev, закреплены в `backend/requirements.txt`.
+Локальная установка и CI (`make check-backend`), а также backend-образ используют
+этот файл как constraints; production устанавливает только runtime из `pyproject.toml`.
+После изменения версий в `pyproject.toml` обновите lock-файл командой
+`make backend-lock` (нужен uv), переустановите окружение и выполните связанные
+проверки. `make backend-versions` показывает реально установленные версии;
+CI печатает их также при неуспешном прогоне. Не выдавайте проверку старого venv
+за проверку новой установки: для проверки обновлений используйте чистое окружение.
 
 ### Дев-сервер
 ```bash

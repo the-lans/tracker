@@ -1,0 +1,67 @@
+"""Монтирование общего кода и изоляция файлов сессий чатов."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+
+import pytest
+from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
+from claude_agent_sdk.types import ToolPermissionContext
+
+from services import docker_mounts
+from services.chat_generation import output_permission
+from services.chat_paths import repositories_directory, session_directory
+from services.chat_session_container import build_chat_cli_env
+from services.chat_workspace import RepositoryVersion
+from services.session_container import SESSION_DOCKER_SPEC_ENV
+
+
+class TestChatMounts:
+    async def test_only_selected_shared_repositories_are_mounted_readonly(
+        self, *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path / "repos"))
+        monkeypatch.setenv("TRACKER_USER_FILES_ROOT", str(tmp_path / "files"))
+        monkeypatch.setenv("CLAUDE_SESSIONS_ROOT", str(tmp_path / "config"))
+
+        async def host_mount(root: Path) -> None:
+            return None
+
+        monkeypatch.setattr(docker_mounts, "resolve_root_mount", host_mount)
+        chat_id = uuid.uuid4()
+        shared = repositories_directory()
+        (shared / "service").mkdir(parents=True)
+        (shared / "other").mkdir()
+        workspace = session_directory(chat_id)
+        workspace.mkdir(parents=True)
+        (workspace / "access_task.txt").write_text("test-only-credential")
+        env, cwd, incoming, output = await build_chat_cli_env(
+            chat_id=chat_id,
+            repositories=[RepositoryVersion(uuid.uuid4(), "service", "abc123")],
+            session_token="test-only-token",
+        )
+        args = json.loads(env[SESSION_DOCKER_SPEC_ENV])["docker_args"]
+        mounts = [args[i + 1] for i, value in enumerate(args) if value == "--mount"]
+        code = next(value for value in mounts if f"dst={cwd}/repositories/service" in value)
+        assert code.endswith(",readonly")
+        assert str((shared / "service").resolve()) in code
+        assert all("/repositories/other" not in value for value in mounts)
+        assert any(f"dst={cwd},readonly" in value for value in mounts)
+        assert any(f"dst={output}" in value and not value.endswith(",readonly") for value in mounts)
+        assert (workspace / "incoming").resolve() == incoming.resolve()
+        assert (workspace / "output").resolve() == output.resolve()
+        assert "test-only-credential" not in env[SESSION_DOCKER_SPEC_ENV]
+
+        callback = output_permission(output, cwd, workspace=workspace)
+        allowed = await callback(
+            "Write", {"file_path": str(cwd / "output/result.txt")}, ToolPermissionContext()
+        )
+        denied = await callback(
+            "Write",
+            {"file_path": str(cwd / "repositories/service/code.txt")},
+            ToolPermissionContext(),
+        )
+        assert isinstance(allowed, PermissionResultAllow)
+        assert isinstance(denied, PermissionResultDeny)

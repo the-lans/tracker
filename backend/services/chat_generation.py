@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -23,9 +24,11 @@ from db.session import async_session_factory
 from prompts.catalog import PromptTexts, prompt_text
 from services.agent_prompts import load_prompt_texts
 from services.chat_llm import choose_chat_route
+from services.chat_paths import chat_workdir, session_directory
 from services.chat_prompts import render_chat_prompt
 from services.chat_session_container import build_chat_cli_env, chat_config_dir
-from services.chat_workspace import prepare_snapshot, remove_snapshot, snapshot_root
+from services.chat_workspace import prepare_chat_workspace
+from services.chats import context_messages_query
 from services.ci_turn_gate import CI_KEY_TTL_SECONDS, reservation_key
 from services.claude_config import ensure_history_retention, history_retention_days
 from services.crypto import decrypt, encrypt
@@ -129,7 +132,15 @@ def _prompt(
     )
 
 
-def output_permission(output: Path, cwd: Path):  # type: ignore[no-untyped-def]
+def output_permission(
+    output: Path,
+    cwd: Path,
+    *,
+    workspace: Path | None = None,
+) -> Callable[
+    [str, dict[str, Any], ToolPermissionContext],
+    Awaitable[PermissionResultAllow | PermissionResultDeny],
+]:
     async def can_use_tool(
         tool_name: str, tool_input: dict[str, Any], _context: ToolPermissionContext
     ) -> PermissionResultAllow | PermissionResultDeny:
@@ -141,6 +152,8 @@ def output_permission(output: Path, cwd: Path):  # type: ignore[no-untyped-def]
                 candidate = Path(raw)
                 if not candidate.is_absolute():
                     candidate = cwd / candidate
+                if workspace is not None and candidate.is_relative_to(cwd):
+                    candidate = workspace / candidate.relative_to(cwd)
                 try:
                     candidate.resolve().relative_to(output.resolve())
                 except (ValueError, OSError):
@@ -176,7 +189,9 @@ async def _heartbeat(chat_id: uuid.UUID, generation_id: uuid.UUID, user_id: uuid
 
 
 async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> datetime | None:
-    """Возвращает время повтора только если этот исполнитель перевёл чат в ожидание."""
+    """
+    Возвращает время повтора только если этот исполнитель перевёл чат в ожидание.
+    """
     now = datetime.now(UTC)
     async with async_session_factory() as db:
         async with work_admission():
@@ -225,13 +240,16 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
         )
     display_prompt = claimed.generation_prompt or ""
     heartbeat = asyncio.create_task(_heartbeat(chat_id, generation_id, user_id))
+    workspace_resources = contextlib.AsyncExitStack()
     route = None
     session = None
     turn: asyncio.Task[Any] | None = None
     try:
         async with asyncio.timeout(GENERATION_TIMEOUT_SECONDS), redis_connection() as redis:
             async with async_session_factory() as db:
-                versions = await prepare_snapshot(db, redis, chat_id=chat_id, run_id=generation_id)
+                versions = await workspace_resources.enter_async_context(
+                    prepare_chat_workspace(db, redis, chat_id=chat_id)
+                )
                 user = await db.get(User, user_id)
                 if user is None:
                     raise NotFoundError("Владелец чата не найден")
@@ -245,9 +263,8 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                 rows = list(
                     (
                         await db.scalars(
-                            sa.select(ChatMessage)
+                            context_messages_query(claimed)
                             .where(
-                                ChatMessage.chat_id == chat_id,
                                 *(
                                     [
                                         ChatMessage.received_at <= cutoff,
@@ -266,10 +283,16 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                         "repository_id": str(item.repository_id),
                         "name": item.name,
                         "commit": item.commit,
+                        "path": str(chat_workdir(chat_id) / "repositories" / item.name),
                     }
                     for item in versions
                 ]
                 texts = await load_prompt_texts(db)
+                system_prompt = (
+                    claimed.session_system_prompt
+                    if previous_session and claimed.session_system_prompt is not None
+                    else prompt_text("system.chat", texts)
+                )
                 request = _prompt(prompt, rows, records, texts, discussion=is_discussion)
                 display_request = _prompt(
                     display_prompt, rows, records, texts, discussion=is_discussion
@@ -278,19 +301,23 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                 await publish_route(redis, generation_id, route)
                 cli_env, cwd, incoming, output = await build_chat_cli_env(
                     chat_id=chat_id,
-                    snapshot=snapshot_root(chat_id, generation_id),
+                    repositories=versions,
                     session_token=token,
                 )
                 config = chat_config_dir(chat_id)
                 ensure_history_retention(str(config), days=history_retention_days())
                 options = build_claude_agent_options(
                     resume_session_id=previous_session,
+                    additional_system_prompt=system_prompt,
+                    prompt_texts=texts,
                     cwd=str(cwd),
                     permission_mode="default",
                     mcp_servers={},
                     claude_config_dir=str(config),
                     enable_remote_control=False,
-                    can_use_tool=output_permission(output, cwd),
+                    can_use_tool=output_permission(
+                        output, cwd, workspace=session_directory(chat_id)
+                    ),
                     add_dirs=[str(incoming), str(output)],
                     cli_path=str(SESSION_CLI_PATH),
                     cli_env=cli_env,
@@ -361,6 +388,7 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                         .values(
                             **({} if is_discussion else {"draft": result.text}),
                             session_id=result.session_id,
+                            session_system_prompt=system_prompt,
                             llm_account_id=route.account_id,
                             generation_status="idle",
                             generation_error=None,
@@ -446,10 +474,10 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
         if session is not None:
             with contextlib.suppress(Exception):
                 await session.disconnect()
+        await workspace_resources.aclose()
         heartbeat.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await heartbeat
         async with redis_connection() as redis:
             await redis.delete(reservation_key(user_id, generation_id))
-        remove_snapshot(chat_id, generation_id)
     return None

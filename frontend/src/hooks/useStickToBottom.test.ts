@@ -1,4 +1,5 @@
-import { act, renderHook } from "@testing-library/react";
+import { createElement } from "react";
+import { act, render, fireEvent, renderHook } from "@testing-library/react";
 import { describe, expect, test, vi } from "vitest";
 import { JUMP_BUTTON_PX, NEAR_BOTTOM_PX, useStickToBottom } from "@/hooks/useStickToBottom";
 
@@ -201,4 +202,41 @@ test("увеличение высоты до ResizeObserver не отключа�
   feed.resizeBeforeObserver(SCROLL_HEIGHT + 500);
   expect(feed.following).toBe(true);
   expect(feed.scrollTo).toHaveBeenLastCalledWith({ top: SCROLL_HEIGHT + 500 });
+});
+
+
+test.each([true, false])("изменение высоты viewport сохраняет режим следования: %s", (following) => {
+  const callbacks = new Map<Element, ResizeObserverCallback>();
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(private callback: ResizeObserverCallback) {}
+    observe(element: Element) { callbacks.set(element, this.callback); }
+    disconnect() {}
+  });
+  function Feed() {
+    const state = useStickToBottom<HTMLDivElement>(0);
+    return createElement("div", { ref: state.ref, onScroll: state.onScroll, "data-testid": "feed" },
+      createElement("div", { ref: state.contentRef }));
+  }
+  const view = render(createElement(Feed));
+  try {
+    const feed = view.getByTestId("feed");
+    const metrics = { height: 600, top: 1400 };
+    Object.defineProperties(feed, {
+      scrollHeight: { get: () => 2000 }, clientHeight: { get: () => metrics.height },
+      scrollTop: { get: () => metrics.top },
+    });
+    const scrollTo = vi.fn();
+    feed.scrollTo = scrollTo;
+    act(() => callbacks.get(feed)!([], {} as ResizeObserver));
+    metrics.top = following ? 1400 : 500;
+    act(() => fireEvent.scroll(feed));
+    scrollTo.mockClear();
+    metrics.height = 300;
+    act(() => callbacks.get(feed)!([], {} as ResizeObserver));
+    if (following) expect(scrollTo).toHaveBeenLastCalledWith({ top: 2000 });
+    else expect(scrollTo).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    vi.unstubAllGlobals();
+  }
 });

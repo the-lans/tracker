@@ -4,17 +4,20 @@ import { cn } from "@/lib/utils";
 
 export const TEXTAREA_MIN_HEIGHT = 64;
 
-export function TextareaResizeHandle({ fieldRef, onResize, label = "Изменить высоту поля ввода", disabled, position = "top" }: {
+export function TextareaResizeHandle({ fieldRef, onResize, label = "Изменить высоту поля ввода", disabled, position = "top", getGrowthBudget }: {
   fieldRef: RefObject<HTMLTextAreaElement | null>;
   onResize: (height: number) => void;
   label?: string;
   disabled?: boolean;
   position?: "top" | "bottom";
+  getGrowthBudget?: () => number;
 }) {
   const drag = useRef<{ pointerId: number; y: number; height: number; position: "top" | "bottom" } | null>(null);
 
   function resize(height: number) {
-    onResize(Math.max(TEXTAREA_MIN_HEIGHT, Math.min(height, Math.max(TEXTAREA_MIN_HEIGHT, window.innerHeight * 0.55))));
+    const current = fieldRef.current?.getBoundingClientRect().height ?? TEXTAREA_MIN_HEIGHT;
+    const available = getGrowthBudget ? current + Math.max(0, getGrowthBudget()) : Infinity;
+    onResize(Math.max(TEXTAREA_MIN_HEIGHT, Math.min(height, available, Math.max(TEXTAREA_MIN_HEIGHT, window.innerHeight * 0.55))));
   }
 
   return (
