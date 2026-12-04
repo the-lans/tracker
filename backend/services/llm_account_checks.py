@@ -26,11 +26,12 @@ from db.models.enums import LlmAccountStatus
 from db.models.llm import LlmAccount
 from services.errors import ExternalServiceError
 from services.llm_account_login import cancel_expired_logins
-from services.llm_accounts import account_models, restore_expired_rate_limits, set_account_enabled
+from services.llm_accounts import account_models, restore_expired_rate_limits
 from services.llm_providers import get_provider
 from services.llm_usage import (
     USAGE_LOGIN_REQUIRED_MESSAGE,
     USAGE_PROXY_UNAVAILABLE_MESSAGE,
+    managed_limit_write,
     record_usage_failure,
     refresh_account_usage,
     turns_since_usage_check,
@@ -89,7 +90,13 @@ async def _signed_in_accounts(db_session: AsyncSession) -> list[LlmAccount]:
     stmt = (
         sa.select(LlmAccount)
         .where(
-            LlmAccount.status.in_(_SIGNED_IN_STATUSES),
+            sa.or_(
+                LlmAccount.status.in_(_SIGNED_IN_STATUSES),
+                sa.and_(
+                    LlmAccount.status == LlmAccountStatus.DISABLED,
+                    LlmAccount.disabled_reason.is_not(None),
+                ),
+            ),
             LlmAccount.cliproxy_credential.is_not(None),
         )
         .order_by(LlmAccount.created_at, LlmAccount.id)
@@ -122,14 +129,11 @@ async def _disable_missing_model(
         if locked.default_model != model or locked.cliproxy_credential != credential:
             return False
         reason = f"Модель {model} недоступна для этой учётной записи"
-        await set_account_enabled(
-            db_session=db_session,
-            cliproxy=cliproxy,
-            account=locked,
-            enabled=False,
-            now=now,
-            disabled_reason=reason,
-        )
+        # Статус и причина — сохранённое намерение; маршрут закрыт до сетевого вызова.
+        async with managed_limit_write(db_session):
+            locked.status = LlmAccountStatus.DISABLED
+            locked.disabled_reason = reason
+        await db_session.commit()
     except ExternalServiceError as exc:
         logger.warning(
             "llm_model_availability_check_failed", account_id=str(account.id), error=exc.message
@@ -137,6 +141,40 @@ async def _disable_missing_model(
         return False
     logger.warning("llm_account_model_unavailable", account_id=str(account.id), model=model)
     return True
+
+
+async def _sync_automatic_disable(
+    *,
+    db_session: AsyncSession,
+    cliproxy: CliproxyManagementClient,
+    account: LlmAccount,
+    credential: Credential | None,
+) -> None:
+    if credential is None:
+        return
+    locked = await db_session.scalar(
+        sa.select(LlmAccount)
+        .where(LlmAccount.id == account.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    try:
+        if (
+            locked is None
+            or locked.status is not LlmAccountStatus.DISABLED
+            or not locked.disabled_reason
+            or locked.cliproxy_credential != credential.name
+        ):
+            return
+        if not credential.disabled:
+            await cliproxy.set_credential_disabled(credential.name, disabled=True)
+    except ExternalServiceError as exc:
+        # Намерение остаётся в БД; следующий проход повторит синхронизацию.
+        logger.warning(
+            "llm_account_disable_sync_failed", account_id=str(account.id), error=exc.message
+        )
+    finally:
+        await db_session.commit()
 
 
 async def _check_account(
@@ -148,6 +186,14 @@ async def _check_account(
     now: datetime,
     result: AccountsCheckResult,
 ) -> None:
+    if account.status is LlmAccountStatus.DISABLED and account.disabled_reason:
+        await _sync_automatic_disable(
+            db_session=db_session,
+            cliproxy=cliproxy,
+            account=account,
+            credential=credential,
+        )
+        return
     if credential is None or credential.requires_sign_in:
         if await record_usage_failure(
             db_session=db_session,
@@ -160,16 +206,20 @@ async def _check_account(
             result.login_required.append(account.id)
         return
     if credential.disabled:
-        await set_account_enabled(
-            db_session=db_session, cliproxy=cliproxy, account=account, enabled=False, now=now
-        )
-        result.disabled.append(account.id)
+        # Снимок мог устареть после ручного включения. По нему не меняем статус;
+        # каталог выключенной учётки также не подтверждает отсутствие модели.
         return
     if await _disable_missing_model(
         db_session=db_session, cliproxy=cliproxy, account=account, now=now
     ):
-        if account.disabled_reason:
+        if account.status is LlmAccountStatus.DISABLED and account.disabled_reason:
             result.disabled.append(account.id)
+            await _sync_automatic_disable(
+                db_session=db_session,
+                cliproxy=cliproxy,
+                account=account,
+                credential=credential,
+            )
         return
     snapshot = await refresh_account_usage(
         cliproxy=cliproxy,

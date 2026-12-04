@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -13,15 +14,23 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import sqlalchemy as sa
 
+from clients.cliproxy import CliproxyManagementClient
 from db.models.enums import LlmAccountStatus
 from db.models.llm import LlmAccount
+from services.account_router import TaskAccountRouter
 from services.errors import ExternalServiceError
-from services.llm_account_checks import check_llm_accounts, require_login
+from services.llm_account_checks import (
+    AccountsCheckResult,
+    _check_account,
+    _sync_automatic_disable,
+    check_llm_accounts,
+    require_login,
+)
 from services.llm_account_login import start_login
 from services.llm_accounts import set_account_enabled
 from services.notifications import NotificationEvent
 from tests.cliproxy_support import FakeCliproxy
-from tests.factories import make_llm_account, make_user
+from tests.factories import make_llm_account, make_task, make_user
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -412,7 +421,7 @@ class TestModelAvailability:
         result = await _check(db_session, redis_client, fake_cliproxy)
         assert result.disabled == [] and account.status is LlmAccountStatus.ACTIVE
 
-    async def test_proxy_disabled_not_misclassified_as_missing_model(
+    async def test_disabled_proxy_snapshot_is_read_only(
         self,
         db_session: AsyncSession,
         redis_client: Redis,
@@ -423,5 +432,161 @@ class TestModelAvailability:
         fake_cliproxy.credentials[account.cliproxy_credential].disabled = True
         fake_cliproxy.credentials[account.cliproxy_credential].models = []
         result = await _check(db_session, redis_client, fake_cliproxy)
-        assert result.disabled == [account.id] and account.disabled_reason is None
+        assert result.disabled == [] and account.disabled_reason is None
+        assert account.status is LlmAccountStatus.ACTIVE
+        assert ("GET", "/credentials/models") not in fake_cliproxy.requests
+        assert ("PATCH", "/credentials/status") not in fake_cliproxy.requests
+
+    async def test_stale_snapshot_keeps_manual_enable(
+        self,
+        db_session: AsyncSession,
+        fake_cliproxy: FakeCliproxy,
+    ) -> None:
+        account = await _account(db_session, fake_cliproxy)
+        assert account.cliproxy_credential is not None
+        client = fake_cliproxy.client()
+        current = (await client.list_credentials())[0]
+        old_snapshot = replace(current, disabled=True)
+        result = AccountsCheckResult()
+        await _check_account(
+            db_session=db_session,
+            cliproxy=client,
+            account=account,
+            credential=old_snapshot,
+            now=_NOW,
+            result=result,
+        )
+        await db_session.refresh(account)
+        assert account.status is LlmAccountStatus.ACTIVE
+        assert not fake_cliproxy.credentials[account.cliproxy_credential].disabled
+        assert result.disabled == []
+        assert ("PATCH", "/credentials/status") not in fake_cliproxy.requests
+
+    @pytest.mark.parametrize("proxy_disabled", [True, False])
+    async def test_disable_error_keeps_checking_others(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        monkeypatch: pytest.MonkeyPatch,
+        proxy_disabled: bool,
+    ) -> None:
+        first = await _account(db_session, fake_cliproxy)
+        second = await _account(db_session, fake_cliproxy)
+        assert first.cliproxy_credential is not None
+        first.created_at = _NOW - timedelta(hours=1)
+        second.created_at = _NOW
+        await db_session.commit()
+        fake_cliproxy.credentials[first.cliproxy_credential].disabled = proxy_disabled
+        fake_cliproxy.credentials[first.cliproxy_credential].models = []
+        fake_cliproxy.api_responses[_ANTHROPIC_USAGE] = _anthropic_usage(5)
+        calls: list[str] = []
+
+        async def fail_disable(
+            _self: CliproxyManagementClient,
+            credential: str,
+            *,
+            disabled: bool,
+        ) -> None:
+            calls.append(credential)
+            raise ExternalServiceError("Временный сбой отключения", is_transient=True)
+
+        async def cancel(*args: Any, **kwargs: Any) -> int:
+            return 3
+
+        monkeypatch.setattr(CliproxyManagementClient, "set_credential_disabled", fail_disable)
+        monkeypatch.setattr("services.llm_account_checks.cancel_expired_logins", cancel)
+        result = await _check(db_session, redis_client, fake_cliproxy)
+        assert second.id in result.polled
+        assert result.cancelled_logins == 3
+        assert result.disabled == ([] if proxy_disabled else [first.id])
+        assert calls == ([] if proxy_disabled else [first.cliproxy_credential])
+        expected = LlmAccountStatus.ACTIVE if proxy_disabled else LlmAccountStatus.DISABLED
+        assert first.status is expected
+
+    @pytest.mark.parametrize("applied_before_error", [True, False])
+    async def test_disable_retry_keeps_account_out_of_routes(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        monkeypatch: pytest.MonkeyPatch,
+        applied_before_error: bool,
+    ) -> None:
+        account = await _account(db_session, fake_cliproxy)
+        assert account.cliproxy_credential is not None
+        fallback = await make_llm_account(
+            db_session,
+            owner_id=account.created_by,
+            credential="fallback",
+            default_model="claude-opus-5-5",
+        )
+        fake_cliproxy.add_credential("fallback")
+        fake_cliproxy.credentials[account.cliproxy_credential].models = []
+        fake_cliproxy.api_responses[_ANTHROPIC_USAGE] = _anthropic_usage(5)
+        original = CliproxyManagementClient.set_credential_disabled
+        calls: list[str] = []
+
+        async def uncertain(
+            client: CliproxyManagementClient,
+            credential: str,
+            *,
+            disabled: bool,
+        ) -> None:
+            calls.append(credential)
+            if len(calls) == 1:
+                if applied_before_error:
+                    await original(client, credential, disabled=disabled)
+                raise ExternalServiceError("Ответ отключения потерян", is_transient=True)
+            await original(client, credential, disabled=disabled)
+
+        monkeypatch.setattr(CliproxyManagementClient, "set_credential_disabled", uncertain)
+        first = await _check(db_session, redis_client, fake_cliproxy)
+        assert first.disabled == [account.id]
+        assert account.status is LlmAccountStatus.DISABLED and account.disabled_reason
+        task = await make_task(db_session, created_by=account.created_by, llm_account_id=account.id)
+        await db_session.commit()
+        router = TaskAccountRouter(
+            db_session=db_session,
+            redis_client=redis_client,
+            task=task,
+            cliproxy=fake_cliproxy.client(),
+            clock=lambda: _NOW,
+        )
+        assert (await router.route(effort=None, node_type=None)).account_id == fallback.id
+        second = await _check(db_session, redis_client, fake_cliproxy)
+        assert second.disabled == []
+        assert fake_cliproxy.credentials[account.cliproxy_credential].disabled
+        assert len(calls) == (1 if applied_before_error else 2)
         assert account.status is LlmAccountStatus.DISABLED
+
+    async def test_pending_sync_does_not_undo_manual_enable(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+    ) -> None:
+        account = await _account(db_session, fake_cliproxy)
+        assert account.cliproxy_credential is not None
+        fake_cliproxy.credentials[account.cliproxy_credential].models = []
+        await _check(db_session, redis_client, fake_cliproxy)
+        client = fake_cliproxy.client()
+        snapshot = replace((await client.list_credentials())[0], disabled=False)
+        await set_account_enabled(
+            db_session=db_session,
+            cliproxy=client,
+            account=account,
+            enabled=True,
+            now=_NOW,
+        )
+        calls_before = fake_cliproxy.requests.count(("PATCH", "/credentials/status"))
+        await _sync_automatic_disable(
+            db_session=db_session,
+            cliproxy=client,
+            account=account,
+            credential=snapshot,
+        )
+        await db_session.refresh(account)
+        assert account.status is LlmAccountStatus.ACTIVE and account.disabled_reason is None
+        assert not fake_cliproxy.credentials[account.cliproxy_credential].disabled
+        assert fake_cliproxy.requests.count(("PATCH", "/credentials/status")) == calls_before

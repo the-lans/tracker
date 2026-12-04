@@ -239,7 +239,20 @@ async def set_account_enabled(
     Раздел 19.7: выключенный в трекере аккаунт выключается и в прокси — сначала
     прокси, чтобы при его недоступности (502) статусы не разошлись.
     """
+    # Общая блокировка с фоновой синхронизацией: ручное включение не теряется.
+    await db_session.flush()
+    await db_session.refresh(
+        account,
+        attribute_names=[
+            "status",
+            "disabled_reason",
+            "cliproxy_credential",
+            "rate_limit_resets_at",
+        ],
+        with_for_update=True,
+    )
     if (account.status is not LlmAccountStatus.DISABLED) == enabled:
+        await db_session.commit()
         return
     if account.cliproxy_credential is not None:
         await cliproxy.set_credential_disabled(account.cliproxy_credential, disabled=not enabled)
