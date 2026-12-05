@@ -72,6 +72,7 @@ async def update_periodic_task(
         crontab_expression=body.crontab_expression,
         is_enabled=body.is_enabled,
         updated_by=admin.id,
+        image_retention_days=body.image_retention_days,
     )
 
 

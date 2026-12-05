@@ -17,6 +17,7 @@ from db.models.enums import (
     ReasoningEffort,
     UserRole,
 )
+from db.models.periodic import MAX_IMAGE_RETENTION_DAYS
 from db.models.users import (
     MAX_CI_AGENT_MODEL_CHARS,
     MAX_MAX_PARALLEL_TASKS,
@@ -183,6 +184,8 @@ class PeriodicTaskResponse(BaseModel):
     last_run_at: datetime | None
     last_run_status: PeriodicRunStatus | None
     next_run_at: datetime | None
+    image_retention_days: int
+    last_result: str | None
 
 
 class PeriodicTaskUpdateRequest(BaseModel):
@@ -194,6 +197,7 @@ class PeriodicTaskUpdateRequest(BaseModel):
     interval_seconds: int | None = Field(default=None, ge=1)
     crontab_expression: str | None = None
     is_enabled: bool | None = None
+    image_retention_days: int | None = Field(default=None, ge=1, le=MAX_IMAGE_RETENTION_DAYS)
 
 
 class CiAgentModelUpdateRequest(BaseModel):

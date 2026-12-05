@@ -141,3 +141,13 @@ class TestCalendarSync:
             PeriodicScheduleType.INTERVAL,
             "tasks.periodic.sync_google_calendars",
         )
+
+
+class TestImageCleanupSeed:
+    async def test_daily_default(self, seed: ModuleType) -> None:
+        await seed._seed()
+        row = (await _seeded_rows(["purge_unused_docker_images"]))[0]
+        assert row.interval_seconds == 86400
+        assert row.is_enabled
+        assert row.image_retention_days == 7
+        assert row.task_path == "tasks.periodic.purge_unused_docker_images"

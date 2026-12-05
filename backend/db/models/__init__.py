@@ -25,6 +25,7 @@ from db.models.daily import (
     GoogleCalendarConnection,
     TaskDayMark,
 )
+from db.models.docker_images import DockerImageState
 from db.models.env_vars import EnvVariable, TaskEnvVariable
 from db.models.events import Event
 from db.models.knowledge import KnowledgeEntry, KnowledgeSection, KnowledgeVersion
@@ -44,6 +45,7 @@ from db.models.twg import TwgConnection
 from db.models.users import AllowedEmail, User
 
 __all__ = [
+    "DockerImageState",
     "AgentPromptOverride",
     "Chat",
     "ChatMessage",
