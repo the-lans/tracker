@@ -125,7 +125,8 @@ export function TaskLogsPanel({ taskId, header }: { taskId: string; header: Reac
       </div>
       {selected && (
         <NodeOutputSheet
-          log={selected}
+        taskId={taskId}
+          log={(logs ?? []).find((log) => log.id === selected.id) ?? selected}
           title={titleOf(selected)}
           open
           onOpenChange={(open) => !open && setSelected(null)}

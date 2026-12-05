@@ -105,3 +105,21 @@ class TestTurnRoute:
         mark_node_log_stopped(node_log, node_type=node_type, claude_session=session)
 
         assert node_log.llm_account_id == (_ROUTE.account_id if recorded else None)
+
+
+class TestFinalOutput:
+    @pytest.mark.parametrize("final_result", [None, "Финальный ответ", ""])
+    def test_decision_offset(self, final_result: str | None) -> None:
+        node_log = NodeLog(
+            task_id=uuid.uuid4(),
+            trigger_type=NodeLogTriggerType.FREEFORM_MANUAL,
+            decision_output_offset=500,
+        )
+        apply_node_outcome(
+            node_log,
+            NodeExecutionOutcome(
+                success=True, llm_output_text="Финальный ответ", result_payload=final_result
+            ),
+        )
+        # Без result SDK сохраняется прежний контракт со склейкой текста и старым смещением.
+        assert node_log.decision_output_offset == (500 if final_result is None else 0)

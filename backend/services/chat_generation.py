@@ -1,4 +1,6 @@
-"""Очередь и изолированная LLM-сессия для подготовки ответа в чате."""
+"""
+Очередь и изолированная LLM-сессия для подготовки ответа в чате.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from typing import Any, Literal
 import sqlalchemy as sa
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny, RateLimitInfo
 from claude_agent_sdk.types import ToolPermissionContext
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app_logging.config import get_logger
@@ -22,6 +25,7 @@ from db.models.chats import Chat, ChatMessage
 from db.models.users import User
 from db.session import async_session_factory
 from prompts.catalog import PromptTexts, prompt_text
+from services.account_router import RATE_LIMIT
 from services.agent_prompts import load_prompt_texts
 from services.chat_llm import choose_chat_route
 from services.chat_paths import chat_workdir, session_directory
@@ -33,10 +37,11 @@ from services.ci_turn_gate import CI_KEY_TTL_SECONDS, reservation_key
 from services.claude_config import ensure_history_retention, history_retention_days
 from services.crypto import decrypt, encrypt
 from services.errors import ConflictError, ExternalServiceError, NotFoundError, ValidationError
+from services.failure_classification import AUTHENTICATION_FAILED
 from services.llm_account_checks import require_login
 from services.llm_account_choice import LlmLimitWaitError
 from services.llm_accounts import mark_account_rate_limited
-from services.llm_routing import llm_session_token, publish_route
+from services.llm_routing import TurnRoute, llm_session_token, publish_route
 from services.maintenance import ensure_not_in_maintenance, work_admission
 from services.redis_connection import redis_connection
 from services.session_container import SESSION_CLI_PATH
@@ -46,6 +51,9 @@ ACTIVE_GENERATION = ("queued", "running", "awaiting_limit")
 HEARTBEAT_SECONDS = 20
 GENERATION_TIMEOUT_SECONDS = 1800
 LIMIT_RECHECK_SECONDS = 60
+ACCOUNT_ROUTE_ERRORS = frozenset({RATE_LIMIT, AUTHENTICATION_FAILED})
+NO_BACKUP_ACCOUNT_MESSAGE = "Нет другого доступного LLM-аккаунта для продолжения"
+ACCOUNT_SWITCHED_EVENT = "chat_generation_account_switched"
 
 
 async def queue_generation(
@@ -186,6 +194,30 @@ async def _heartbeat(chat_id: uuid.UUID, generation_id: uuid.UUID, user_id: uuid
                     raise RuntimeError("Сессия чата больше не принадлежит этому воркеру")
             await redis.expire(reservation_key(user_id, generation_id), CI_KEY_TTL_SECONDS)
             await asyncio.sleep(HEARTBEAT_SECONDS)
+
+
+async def _switch_account(
+    *,
+    redis: Redis,
+    user_id: uuid.UUID,
+    generation_id: uuid.UUID,
+    rejected_accounts: set[uuid.UUID],
+) -> TurnRoute:
+    async with async_session_factory() as db:
+        user = await db.get(User, user_id)
+        if user is None:
+            raise NotFoundError("Владелец чата не найден")
+        route = await choose_chat_route(
+            db,
+            redis,
+            user=user,
+            generation_id=generation_id,
+            previous_id=None,
+        )
+    if route.account_id in rejected_accounts:
+        raise ValidationError(NO_BACKUP_ACCOUNT_MESSAGE)
+    await publish_route(redis, generation_id, route)
+    return route
 
 
 async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> datetime | None:
@@ -350,33 +382,50 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     async with async_session_factory() as db:
                         await mark_account_rate_limited(db, route.account_id, resets_at=reset)
 
-                session = ClaudeCodeSession(
-                    TrackerSdkClient(options=options), on_rate_limit=rate_limit
-                )
-                if heartbeat.done():
-                    heartbeat.result()
-                await session.connect()
-                turn = asyncio.create_task(session.send_and_collect_text(request))
-                finished, _ = await asyncio.wait(
-                    (turn, heartbeat), return_when=asyncio.FIRST_COMPLETED
-                )
-                if heartbeat in finished:
-                    turn.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await turn
-                    heartbeat.result()
-                    raise RuntimeError("Потерян контроль сессии чата")
-                result = await turn
-                if result.is_error or not result.text.strip():
-                    if result.assistant_error in ("rate_limit", "authentication_failed"):
-                        async with async_session_factory() as db:
-                            if result.assistant_error == "authentication_failed":
-                                await require_login(db, route.account_id)
-                            else:
-                                await mark_account_rate_limited(
-                                    db, route.account_id, resets_at=None
-                                )
-                    raise RuntimeError("Агент не сформировал ответ")
+                rejected_accounts: set[uuid.UUID] = set()
+                while True:
+                    session = ClaudeCodeSession(
+                        TrackerSdkClient(options=options), on_rate_limit=rate_limit
+                    )
+                    if heartbeat.done():
+                        heartbeat.result()
+                    await session.connect()
+                    turn = asyncio.create_task(session.send_and_collect_text(request))
+                    finished, _ = await asyncio.wait(
+                        (turn, heartbeat), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if heartbeat in finished:
+                        turn.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await turn
+                        heartbeat.result()
+                        raise RuntimeError("Потерян контроль сессии чата")
+                    result = await turn
+                    if not result.is_error and result.text.strip():
+                        break
+                    if result.assistant_error not in ACCOUNT_ROUTE_ERRORS:
+                        raise RuntimeError("Агент не сформировал ответ")
+                    rejected_accounts.add(route.account_id)
+                    async with async_session_factory() as db:
+                        if result.assistant_error == AUTHENTICATION_FAILED:
+                            await require_login(db, route.account_id)
+                        else:
+                            await mark_account_rate_limited(db, route.account_id, resets_at=None)
+                    # Сначала закрываем старый CLI, затем меняем маршрут его токена.
+                    await session.disconnect()
+                    session = None
+                    route = await _switch_account(
+                        redis=redis,
+                        user_id=user_id,
+                        generation_id=generation_id,
+                        rejected_accounts=rejected_accounts,
+                    )
+                    logger.info(
+                        ACCOUNT_SWITCHED_EVENT,
+                        chat_id=str(chat_id),
+                        generation_id=str(generation_id),
+                        account_id=str(route.account_id),
+                    )
                 async with async_session_factory() as db:
                     completed = await db.scalar(
                         sa.update(Chat)

@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Maximize2 } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Maximize2, RotateCcw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { MessageTime } from "@/components/common/feedback/MessageTime";
 import { MessageBubble } from "@/components/common/feedback/MessageBubble";
@@ -10,7 +11,7 @@ export interface DiscussionMessage {
   local_status?: string | null; local_error?: string | null; rendered_prompt?: string | null;
 }
 
-export function LocalDiscussion({ message }: { message: DiscussionMessage }) {
+export function LocalDiscussion({ message, onRetry, retryDisabled = false }: { message: DiscussionMessage; onRetry?: () => void; retryDisabled?: boolean }) {
   const [open, setOpen] = useState(false);
   const pending = ["queued", "running", "awaiting_limit"].includes(message.local_status ?? "");
   const sections: OutputSection[] = [{title: "Промт", text: message.local_prompt ?? "", view: "plain"}];
@@ -28,6 +29,11 @@ export function LocalDiscussion({ message }: { message: DiscussionMessage }) {
       caption={message.local_status === "awaiting_limit" ? "Ожидание лимита" : undefined} />}
     {message.content && <MessageBubble role="llm" text={message.content} />}
     {message.local_error && <MessageBubble role="llm" text={message.local_error} danger />}
+    {message.local_status === "failed" && message.local_prompt?.trim() && onRetry && <div>
+      <Button size="compact" variant="secondary" disabled={retryDisabled} onClick={onRetry}>
+        <RotateCcw aria-hidden="true" /> Повторить запрос
+      </Button>
+    </div>}
     <ConversationOutputSheet sections={sections} title="Локальное обсуждение" filename={`chat-discussion-${message.id}.md`}
       open={open} onOpenChange={setOpen} />
   </div>;

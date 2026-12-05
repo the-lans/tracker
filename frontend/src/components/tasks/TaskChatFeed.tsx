@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import { MessagesSquare } from "lucide-react";
 import { EmptyState } from "@/components/common/feedback/EmptyState";
+import { FailureRecoveryButton } from "@/components/tasks/FailureRecoveryButton";
 import { NodeLogEntry } from "@/components/tasks/NodeLogEntry";
 import { DateSeparator } from "@/components/common/feedback/DateSeparator";
 import { ScrollToBottomButton } from "@/components/common/navigation/ScrollToBottomButton";
@@ -143,6 +144,10 @@ export function TaskChatFeed({
                 />
               );
             })}
+            {taskStatus === TaskStatus.FAILED && <div className="flex min-w-0 flex-col gap-2" aria-label="Продолжение после ошибки">
+              <p className="text-small text-text-3">После устранения причины повторите текущую ноду. «Продолжить дальше» пропустит её.</p>
+              <FailureRecoveryButton taskId={taskId} />
+            </div>}
           </div>
         </div>
         {(awayFromBottom || hasUnseen) && (

@@ -1,4 +1,5 @@
 import { ConversationOutputSheet, type OutputSection } from "@/components/common/dialogs/ConversationOutputSheet";
+import { AgentActivity } from "@/components/tasks/AgentActivity";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { NODE_LOG_STATUS_LABEL, NODE_LOG_STATUS_TONE, NODE_LOG_TRIGGER_LABEL } from "@/lib/labels";
 import { formatDateTime } from "@/lib/utils";
@@ -23,14 +24,16 @@ function sectionsOf(log: NodeLog): OutputSection[] {
     .map(([title, text, view]) => ({ title, text, view }));
 }
 
-export function NodeOutputSheet({log, title, open, onOpenChange}: {
-  log: NodeLog; title: string; open: boolean; onOpenChange: (open: boolean) => void;
+export function NodeOutputSheet({taskId, log, title, open, onOpenChange}: {
+  taskId: string; log: NodeLog; title: string; open: boolean; onOpenChange: (open: boolean) => void;
 }) {
   return <ConversationOutputSheet sections={sectionsOf(log)} title={title}
-    filename={`node-log-${log.id}.md`} open={open} onOpenChange={onOpenChange}
+    filename={`node-log-${log.id}.md`} childrenAfterSections={log.rendered_prompt ? 1 : 0} open={open} onOpenChange={onOpenChange}
     metadata={<div className="mt-1 flex flex-wrap items-center gap-2 text-meta text-text-3">
       <StatusBadge status={log.status} labels={NODE_LOG_STATUS_LABEL} tones={NODE_LOG_STATUS_TONE} />
       <span>{NODE_LOG_TRIGGER_LABEL[log.trigger_type]}</span><span>попытка {log.attempt_number}</span>
       <span>{formatDateTime(log.started_at)}</span>
-    </div>} />;
+    </div>}>
+    {open && <AgentActivity key={log.id} taskId={taskId} nodeLogId={log.id} status={log.status} history />}
+  </ConversationOutputSheet>;
 }

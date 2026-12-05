@@ -60,10 +60,9 @@ def mark_node_log_stopped(
     Остановка пользователем. Раздел 6.4: полученная до остановки часть
     ответа агента не теряется; у скрипта ответа агента нет.
     """
-    # Callback принятия мог завершить ноду до прерывания хода CLI.
-    if node_log.status is not NodeLogStatus.SUCCESS:
-        node_log.finished_at = datetime.now(UTC)
-        node_log.status = NodeLogStatus.STOPPED
+    node_log.finished_at = datetime.now(UTC)
+    node_log.status = NodeLogStatus.STOPPED
+    record_activity_expected(node_log, claude_session)
     if node_type is not NodeType.SCRIPT:
         node_log.llm_output_text = claude_session.take_partial_turn_text()
         record_turn_route(node_log, claude_session.turn_route)
@@ -74,19 +73,29 @@ def apply_node_outcome(
     outcome: NodeExecutionOutcome,
     *,
     success: bool | None = None,
+    claude_session: ClaudeCodeSession | None = None,
 ) -> None:
     """
     Итог выполнения; ``success`` — когда успех определяется не только ходом
     агента (например, конфликт ребейза должен быть ещё и разобран).
     """
+    record_activity_expected(node_log, claude_session)
     succeeded = outcome.success if success is None else success
     if succeeded and node_log.plan_execution is not None:
         node_log.plan_execution = {**node_log.plan_execution, "phase": PLAN_COMPLETE}
         node_log.pending_plan_text = node_log.plan_execution.get("plan")
     node_log.finished_at = datetime.now(UTC)
     node_log.llm_output_text = outcome.llm_output_text
+    if outcome.result_payload is not None and node_log.decision_output_offset is not None:
+        # result SDK содержит только итог, старое смещение относилось ко всему потоку.
+        node_log.decision_output_offset = 0
     node_log.script_stdout = outcome.script_stdout
     node_log.script_exit_code = outcome.script_exit_code
     node_log.error_message = None if succeeded else outcome.error_message
     node_log.status = NodeLogStatus.SUCCESS if succeeded else NodeLogStatus.FAILED
     record_turn_route(node_log, outcome.route)
+
+
+def record_activity_expected(node_log: NodeLog, session: ClaudeCodeSession | None) -> None:
+    if session is not None:
+        node_log.activity_expected_events = session.activity_expected_events(node_log.id)

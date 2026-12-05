@@ -59,7 +59,7 @@ export function DecisionWidget({ taskId, log }: { taskId: string; log: NodeLog }
       )}
 
       {options.length > 0 ? (
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-start gap-2">
           {options.map((option, index) => (
             <button
               key={option.id}
@@ -67,7 +67,7 @@ export function DecisionWidget({ taskId, log }: { taskId: string; log: NodeLog }
               disabled={submitDecision.isPending}
               onClick={() => submit(option.id, comment)}
               className={cn(
-                "touch-target rounded-xl border-[1.5px] border-border bg-surface px-4 py-3 text-left text-body-lg font-bold text-text disabled:opacity-50 short:py-1.5",
+                "touch-hit min-h-8 max-w-full rounded-md border border-border bg-surface px-2 py-1 text-left text-small font-semibold text-text [overflow-wrap:anywhere] disabled:opacity-50",
                 index === 0 && "border-accent bg-accent-tint text-accent-hov",
               )}
             >
@@ -81,13 +81,14 @@ export function DecisionWidget({ taskId, log }: { taskId: string; log: NodeLog }
                 : "Комментарий к варианту или свой ответ…"
             }
             rows={2}
+            className="basis-full"
             value={comment}
             onChange={(event) => setComment(event.target.value)}
           />
           {!isPlan && (
             <div>
               <Button
-                size="sm"
+                size="compact"
                 variant="secondary"
                 disabled={!comment.trim() || submitDecision.isPending}
                 onClick={() => submit(CUSTOM_ANSWER_OPTION, comment.trim())}

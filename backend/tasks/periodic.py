@@ -34,6 +34,7 @@ from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.session import async_session_factory, engine
 from services import gitlab_sync, maintenance_tasks, users
+from services.agent_activity import CLEANUP_BATCH, cleanup_activity
 from services.app_log_retention import purge_old_app_logs as purge_old_app_logs_pass
 from services.autostart import run_scheduled_autostart_check
 from services.backup.jobs import backup_job, verify_job
@@ -86,6 +87,8 @@ if TYPE_CHECKING:
 IMAGE_CLEANUP_RUN_LOCK = 0x494D4147455255
 
 logger = get_logger("tasks.periodic")
+ACTIVITY_CLEANUP_TASK = "cleanup_agent_activity"
+ACTIVITY_CLEANUP_MAX_BATCHES = 100
 
 _OWN_EVENT_TASKS = frozenset({BACKUP_TO_S3, VERIFY_S3_BACKUP})
 
@@ -627,3 +630,15 @@ async def _run_image_cleanup() -> None:
 @celery_app.task(name=CLEANUP_TASK)
 def purge_unused_docker_images() -> None:
     run_with_fresh_pool(_run_image_cleanup())
+
+
+@celery_app.task(name=ACTIVITY_CLEANUP_TASK)
+def cleanup_agent_activity() -> None:
+
+    async def body(db_session: AsyncSession) -> None:
+        # Каждая партия — отдельная короткая транзакция, без долгого удержания бюджета.
+        for _ in range(ACTIVITY_CLEANUP_MAX_BATCHES):
+            if await cleanup_activity(db_session) < CLEANUP_BATCH:
+                break
+
+    _run_periodic(ACTIVITY_CLEANUP_TASK, body)

@@ -181,6 +181,7 @@ async def run_node_execution(
                 route=claude_session.turn_route if node_type is not NodeType.SCRIPT else None,
                 error_message=str(exc),
             ),
+            claude_session=claude_session,
         )
         await db_session.commit()
         raise
@@ -400,7 +401,7 @@ async def _run_pipeline_attempt(
         await db_session.commit()
         return node_log, None
     await db_session.refresh(node_log)
-    apply_node_outcome(node_log, outcome)
+    apply_node_outcome(node_log, outcome, claude_session=claude_session)
     await db_session.commit()
     await record_sdk_failure(outcome, task_id=task.id, node_id=node.id, source=_LOG_SOURCE)
     return node_log, outcome

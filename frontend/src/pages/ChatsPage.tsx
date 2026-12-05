@@ -61,8 +61,10 @@ interface OutputFile { path: string; name: string }
 const ACTIVE = ["queued", "running", "awaiting_limit"];
 const textareaClass = "min-h-28 w-full rounded-md border border-border bg-surface p-3 text-text disabled:opacity-60";
 
-function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, contextStartedAt, contextAction, info, children }: {
+function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, contextStartedAt, contextAction, info, children, onRetryDiscussion, retryDisabled }: {
   chatId: string;
+  onRetryDiscussion: (prompt: string) => void;
+  retryDisabled: boolean;
   fullscreen: boolean;
   messages: Message[] | undefined;
   contextStartedAt?: string | null;
@@ -114,7 +116,7 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
               && <DateSeparator at={Date.parse(message.created_at)} className="py-3" />}
             {index === markerIndex && contextAction}
             {message.local_prompt !== undefined && message.local_prompt !== null ? (
-            <div key={message.id} className="min-w-0 py-3"><LocalDiscussion message={message} /></div>
+            <div key={message.id} className="min-w-0 py-3"><LocalDiscussion message={message} onRetry={() => onRetryDiscussion(message.local_prompt ?? "")} retryDisabled={retryDisabled} /></div>
           ) : (
             <div key={message.id} className="min-w-0 py-3 first:pt-0">
               <div className="mb-2 flex min-w-0 items-center gap-2.5">
@@ -250,8 +252,8 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
     onError: toastError("Не удалось начать генерацию"),
   });
   const discuss = useMutation({
-    mutationFn: () => api.post<Chat>(`/chats/${chatId}/generate`, { prompt, mode: "discussion" }),
-    onSuccess: (updated) => { setPrompt(""); setPromptOpen(false); queryClient.setQueryData(["chat", chatId], updated); refresh(); },
+    mutationFn: ({ text }: { text: string; clearPrompt?: boolean }) => api.post<Chat>(`/chats/${chatId}/generate`, { prompt: text, mode: "discussion" }),
+    onSuccess: (updated, { text, clearPrompt }) => { if (clearPrompt && prompt === text) { setPrompt(""); setPromptOpen(false); } queryClient.setQueryData(["chat", chatId], updated); refresh(); },
     onError: toastError("Не удалось отправить промпт в локальное обсуждение"),
   });
   const send = useMutation({
@@ -293,12 +295,15 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         <h3 className="font-semibold">Файлы ответа</h3>
         {outputs.data.map((file) => <p key={file.path} className="break-all"><a className="text-accent underline" href={`/api/chats/${chatId}/files?path=${encodeURIComponent(file.path)}`} download>{file.name}</a></p>)}
       </div>}
+      {chat.data.generation_status === "awaiting_limit" && <p role="status">
+        Ожидание доступного лимита LLM. Запрос продолжится автоматически.
+      </p>}
       {chat.data.generation_status === "failed" && <p role="alert">{chat.data.generation_error ?? "Ошибка генерации"}</p>}
       {uncertain && <Card role="alert">
         <p>Результат предыдущей отправки неизвестен. Проверьте переписку в Slack и укажите результат.</p>
         <div className="mt-3 flex flex-wrap gap-2">
-          <Button variant="secondary" disabled={resolve.isPending} onClick={() => resolve.mutate(true)}><Check aria-hidden="true" /> Сообщение отправлено</Button>
-          <Button variant="secondary" disabled={resolve.isPending} onClick={() => resolve.mutate(false)}><X aria-hidden="true" /> Сообщение не отправлено</Button>
+          <Button size="compact" variant="secondary" className="h-auto min-h-8! whitespace-normal" disabled={resolve.isPending} onClick={() => resolve.mutate(true)}><Check aria-hidden="true" /> Сообщение отправлено</Button>
+          <Button size="compact" variant="secondary" className="h-auto min-h-8! whitespace-normal" disabled={resolve.isPending} onClick={() => resolve.mutate(false)}><X aria-hidden="true" /> Сообщение не отправлено</Button>
         </div>
       </Card>}
       {chat.data.delivery_status === "failed" && <p role="alert">{chat.data.delivery_error}</p>}
@@ -330,7 +335,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         </>}
         <FullscreenButton fullscreen={fullscreen} onClick={() => setFullscreen((prev) => !prev)} className="size-7 min-h-0! min-w-0!" />
       </div>
-      <ChatMessageFeed info={chatInfo} chatId={chatId} docked={docked} fullscreen={fullscreen} fixedComposer={docked || syncComposerHeight} messages={messages.data}
+      <ChatMessageFeed onRetryDiscussion={(text) => discuss.mutate({ text })} retryDisabled={busy} info={chatInfo} chatId={chatId} docked={docked} fullscreen={fullscreen} fixedComposer={docked || syncComposerHeight} messages={messages.data}
         contextStartedAt={chat.data.context_started_at}
         contextAction={(!chat.data.slack_team_id || !chat.data.slack_thread_ts) && <ContextResetMarker
           timestamp={chat.data.context_started_at} pending={resetContext.isPending} disabled={busy || messages.isLoading || messages.isError}
@@ -357,7 +362,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         <FieldActionButton label="Сформировать ответ" icon={<Sparkles aria-hidden="true" />} variant="secondary"
           disabled={busy} onClick={() => { setIncomingOpen(false); setDraftOpen(true); generate.mutate(); }} />
         <FieldActionButton label="Обсудить в чате" icon={<MessageSquarePlus aria-hidden="true" />}
-          disabled={!prompt.trim() || busy} onClick={() => discuss.mutate()}
+          disabled={!prompt.trim() || busy} onClick={() => discuss.mutate({ text: prompt, clearPrompt: true })}
           title="Обсудить в чате — локальное обсуждение, не отправляется в Slack" />
         <FieldActionButton label="Предпросмотр" icon={<Eye aria-hidden="true" />} variant="secondary"
           disabled={busy} onClick={() => promptControls.current?.preview()} />

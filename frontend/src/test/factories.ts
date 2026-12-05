@@ -89,6 +89,7 @@ export function makeTask(overrides: Partial<Task> = {}): Task {
 
 export function makeNodeLog(overrides: Partial<NodeLog> = {}): NodeLog {
   return {
+    activity_expected_events: null,
     id: "log1",
     node_id: "n1",
     trigger_type: NodeLogTriggerType.PIPELINE,
@@ -325,7 +326,7 @@ export function makeSystemSettings(overrides: Partial<SystemSettings> = {}): Sys
     default_retry_base_delay_seconds: 10,
     night_window_start: "03:15:00",
     night_window_end: "07:00:00",
-    app_logs_retention_days: 30,
+    agent_activity_limit_mb: 512,    app_logs_retention_days: 30,
     chat_hidden_direct_retention_days: 15,
     chat_hidden_thread_retention_days: 30,
     day_start_time: "08:00:00",

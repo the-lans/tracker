@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 _SETTINGS = {
+    "agent_activity_limit_mb": 512,
     "default_timeout_seconds": 900,
     "default_max_retries": 2,
     "default_retry_base_delay_seconds": 10,

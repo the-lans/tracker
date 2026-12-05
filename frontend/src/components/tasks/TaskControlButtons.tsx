@@ -3,7 +3,6 @@ import { toast } from "sonner";
 import { HEADER_BUTTON } from "@/styles/classes";
 import { MANUAL_REQUEST_STATUSES } from "@/components/tasks/taskStatusMeta";
 import { TaskStopButton } from "@/components/tasks/TaskStopButton";
-import { FailureRecoveryButton } from "@/components/tasks/FailureRecoveryButton";
 import { TaskLifecycleActions } from "@/components/tasks/TaskLifecycleActions";
 import {
   useCancelQueuedTask,
@@ -120,7 +119,6 @@ export function TaskControlButtons({ task }: { task: Task }) {
         </button>
       )}
       {(canStop || canStopRequests) && <TaskStopButton taskId={task.id} canStopTask={canStop} />}
-      {task.status === TaskStatus.FAILED && <FailureRecoveryButton taskId={task.id} />}
 
       <TaskLifecycleActions task={task} />
       {launchWaitUntil && (

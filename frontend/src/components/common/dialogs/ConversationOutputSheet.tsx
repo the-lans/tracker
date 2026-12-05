@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import { Copy, Download } from "lucide-react";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
@@ -9,8 +9,8 @@ import { AgentMessageText } from "@/components/tasks/AgentMessageText";
 
 export interface OutputSection { title: string; text: string; view: "plain" | "agent" | "script" }
 
-export function ConversationOutputSheet({ sections, title, filename, metadata, open, onOpenChange }: {
-  sections: OutputSection[]; title: string; filename: string; metadata?: ReactNode;
+export function ConversationOutputSheet({ sections, title, filename, metadata, children, childrenAfterSections = 0, open, onOpenChange }: {
+  sections: OutputSection[]; title: string; filename: string; metadata?: ReactNode; children?: ReactNode; childrenAfterSections?: number;
   open: boolean; onOpenChange: (open: boolean) => void;
 }) {
   const fullText = sections.map((section) => `## ${section.title}\n\n${section.text}`).join("\n\n");
@@ -34,9 +34,11 @@ export function ConversationOutputSheet({ sections, title, filename, metadata, o
           </Button>
         </div>
         <div className="mt-4 flex flex-col gap-4">
+          {childrenAfterSections === 0 && children}
           {sections.length === 0 && <div className="text-note text-text-3">Вывода нет</div>}
-          {sections.map((section) => (
-            <section key={section.title}>
+          {sections.map((section, index) => (
+            <Fragment key={section.title}>
+            <section>
               <div className="mb-1 text-caption font-extrabold uppercase tracking-wider text-text-3">
                 {section.title}
               </div>
@@ -53,6 +55,8 @@ export function ConversationOutputSheet({ sections, title, filename, metadata, o
                 {section.view === "plain" && section.text}
               </div>
             </section>
+            {index + 1 === childrenAfterSections && children}
+            </Fragment>
           ))}
         </div>
       </SheetContent>

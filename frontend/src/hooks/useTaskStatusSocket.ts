@@ -4,6 +4,8 @@ import { AuthContext } from "@/stores/authContext";
 import { api, wsUrl } from "@/lib/apiClient";
 import type { Task, TaskOutputStream, TaskSocketEvent } from "@/lib/types";
 
+import { activityKey } from "@/hooks/useAgentActivity";
+
 const RECONNECT_DELAY_MS = 3000;
 
 // Вне префикса ["tasks"]: инвалидация задач не должна обнулять текст,
@@ -11,6 +13,10 @@ const RECONNECT_DELAY_MS = 3000;
 const streamKey = (taskId: string) => ["task-stream", taskId] as const;
 
 function applyEvent(queryClient: QueryClient, taskId: string, payload: TaskSocketEvent) {
+  if (payload.type === "activity_changed") {
+    void queryClient.invalidateQueries({ queryKey: activityKey(taskId) }, { cancelRefetch: false });
+    return;
+  }
   if (payload.type === "output_delta") {
     queryClient.setQueryData<TaskOutputStream>(streamKey(taskId), (prev) => ({
       ...prev,
@@ -72,6 +78,9 @@ export function useTaskStatusSocket(taskId: string | undefined) {
       if (cancelled || !taskId) return;
       const current = new WebSocket(wsUrl(`/ws/tasks/${taskId}/status`));
       socket = current;
+      current.onopen = () => {
+        void queryClient.invalidateQueries({ queryKey: activityKey(taskId) }, { cancelRefetch: false });
+      };
       current.onmessage = (event: MessageEvent<string>) => {
         try {
           applyEvent(queryClient, taskId, JSON.parse(event.data) as TaskSocketEvent);

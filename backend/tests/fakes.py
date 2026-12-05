@@ -185,6 +185,25 @@ class FakeClaudeAgentClient:
                     else message
                     for message in messages
                 ]
+            else:
+                # Обычный фейк SDK возвращает финальный текст в ResultMessage.
+                # Явный result теста не подменяется; прямые пользователи
+                # make_result_message (например, CI-агент) сохраняют прежний контракт.
+                own_text = "\n\n".join(
+                    block.text
+                    for item in messages
+                    if isinstance(item, AssistantMessage) and item.parent_tool_use_id is None
+                    for block in item.content
+                    if isinstance(block, TextBlock) and block.text
+                )
+                messages = [
+                    dataclasses.replace(message, result=own_text)
+                    if isinstance(message, ResultMessage)
+                    and not message.is_error
+                    and message.result == "итоговый результат"
+                    else message
+                    for message in messages
+                ]
             self._stream.extend(messages)
         if self._on_query is not None:
             await self._on_query()

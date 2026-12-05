@@ -462,7 +462,7 @@ async def _run_library_prompt(
         logger.info("library_prompt_run_stopped", node_id=str(node.id))
         return
 
-    apply_node_outcome(node_log, outcome)
+    apply_node_outcome(node_log, outcome, claude_session=claude_session)
     _settle_library_prompt_run(
         task_library_prompt,
         status=LibraryPromptRunStatus.SUCCESS if outcome.success else LibraryPromptRunStatus.FAILED,
@@ -532,7 +532,7 @@ async def _run_freeform_prompt(
         await db_session.commit()
         logger.info("freeform_prompt_run_stopped")
         return
-    apply_node_outcome(node_log, outcome)
+    apply_node_outcome(node_log, outcome, claude_session=claude_session)
     await db_session.commit()
     await record_sdk_failure(outcome, task_id=task.id, node_id=None, source=_LOG_SOURCE)
     logger.info(

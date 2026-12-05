@@ -1,4 +1,5 @@
 import { DeployTelegramCard } from "@/components/admin/DeployTelegramCard";
+import { AgentActivitySettings } from "@/components/admin/AgentActivitySettings";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Card } from "@/components/ui/card";
@@ -62,6 +63,8 @@ function SettingsFieldset({ legend, children }: { legend: string; children: Reac
 function SettingsForm({ initial }: { initial: SystemSettings }) {
   const [values, setValues] = useState(initial);
   const update = useUpdateSystemSettings();
+  const [activityDraft, setActivityDraft] = useState(String(initial.agent_activity_limit_mb ?? 512));
+  const activityLimit = parseIntegerInRange(activityDraft, 1, 1048576);
   const nightWindowEmpty =
     clockTime(values.night_window_start) === clockTime(values.night_window_end);
   // Черновик строкой: пустое поле не должно молча стать 0 — «бессрочно».
@@ -87,9 +90,10 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!appLogsDays.valid || !weekThreshold.valid || !compactMin.valid || !directDays.valid || !threadDays.valid) return;
+    if (!activityLimit.valid || !appLogsDays.valid || !weekThreshold.valid || !compactMin.valid || !directDays.valid || !threadDays.valid) return;
     update.mutate({
       ...values,
+      agent_activity_limit_mb: activityLimit.value,
       app_logs_retention_days: appLogsDays.value,
       chat_hidden_direct_retention_days: directDays.value,
       chat_hidden_thread_retention_days: threadDays.value,
@@ -170,6 +174,7 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
           hint="По умолчанию 30 дней с момента скрытия. При новом упоминании загрузится доступная история Slack. Локальные обсуждения, черновики и файлы не восстанавливаются." />
         <p className="text-small text-text-3">Очистка выполняется ежедневно. Активная генерация и незавершённая отправка откладывают удаление.</p>
       </SettingsFieldset>
+      <AgentActivitySettings draft={activityDraft} onChange={setActivityDraft} />
       <AppLogsRetentionField draft={appLogsDraft} parsed={appLogsDays} onChange={setAppLogsDraft} />
       <div>
         <Button
@@ -177,6 +182,7 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
           disabled={
             update.isPending ||
             nightWindowEmpty ||
+            !activityLimit.valid ||
             !appLogsDays.valid ||
             !weekThreshold.valid ||
             !compactMin.valid ||

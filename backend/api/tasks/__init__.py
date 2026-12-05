@@ -7,6 +7,7 @@
 from fastapi import APIRouter
 
 from api.tasks import (
+    activity,
     artifacts,
     commands,
     crud,
@@ -22,6 +23,7 @@ from api.tasks import (
 router = APIRouter()
 for module in (
     crud,
+    activity,
     lifecycle,
     nodes,
     manual,
