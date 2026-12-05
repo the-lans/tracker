@@ -34,7 +34,8 @@ def chat_config_dir(chat_id: uuid.UUID) -> Path:
 async def build_chat_cli_env(
     *, chat_id: uuid.UUID, repositories: list[RepositoryVersion], session_token: str
 ) -> tuple[dict[str, str], Path, Path, Path]:
-    cwd = chat_workdir(chat_id)
+    # SDK запускает обёртку на воркере с тем же cwd, что используется внутри Docker.
+    cwd = chat_workdir(chat_id, create=True)
     workspace = session_directory(chat_id)
     workspace.mkdir(parents=True, exist_ok=True)
     (workspace / "repositories").mkdir(exist_ok=True)
