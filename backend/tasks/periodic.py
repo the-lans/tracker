@@ -32,7 +32,7 @@ from db.models.enums import (
 from db.models.periodic import PeriodicTask
 from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
-from db.session import async_session_factory
+from db.session import async_session_factory, engine
 from services import gitlab_sync, maintenance_tasks, users
 from services.app_log_retention import purge_old_app_logs as purge_old_app_logs_pass
 from services.autostart import run_scheduled_autostart_check
@@ -40,6 +40,7 @@ from services.backup.jobs import backup_job, verify_job
 from services.calendar_sync import sync_all_calendars
 from services.claude_config import resolve_sessions_root
 from services.container_snapshot import store_container_snapshot
+from services.docker_image_cleanup import CLEANUP_TASK, cleanup_docker_images, observe_docker_images
 from services.events import purge_old_events
 from services.google_calendar import open_google_calendar_client
 from services.limit_wait import limit_waits_to_resume
@@ -79,6 +80,10 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from services.task_passes import TaskPass
+
+# Отдельный ключ защищает весь запуск и его статус; снимки используют свой
+# короткий транзакционный ключ из сервиса очистки.
+IMAGE_CLEANUP_RUN_LOCK = 0x494D4147455255
 
 logger = get_logger("tasks.periodic")
 
@@ -417,6 +422,7 @@ def refresh_task_containers() -> None:
     async def body(db_session: AsyncSession) -> None:
         async with redis_connection() as redis_client:
             await store_container_snapshot(db_session, redis_client, now=datetime.now(UTC))
+        await observe_docker_images(db_session)
 
     _run_periodic("refresh_task_containers", body)
 
@@ -601,3 +607,23 @@ def verify_s3_backup() -> None:
         await verify_job(db_session)
 
     _run_periodic(VERIFY_S3_BACKUP, body)
+
+
+async def _run_image_cleanup() -> None:
+    async with engine.begin() as owner:
+        acquired = await owner.scalar(
+            sa.text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": IMAGE_CLEANUP_RUN_LOCK}
+        )
+        if not acquired:
+            logger.info("docker_image_cleanup_already_running")
+            return
+
+        async def body(db_session: AsyncSession) -> None:
+            await cleanup_docker_images(db_session)
+
+        await _run_periodic_async(CLEANUP_TASK, body)
+
+
+@celery_app.task(name=CLEANUP_TASK)
+def purge_unused_docker_images() -> None:
+    run_with_fresh_pool(_run_image_cleanup())

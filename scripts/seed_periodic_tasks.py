@@ -55,6 +55,13 @@ _VERIFY_SCHEDULE = moscow_cron(time(2, 0), weekday=_SUNDAY)
 # в секундах, строка — crontab по UTC, _NIGHT_SCHEDULE — от ночного окна.
 _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
     (
+        "purge_unused_docker_images",
+        "Очистка неиспользуемых Docker-образов",
+        "Удаляет незащищённые образы после периода без использования; срок задаётся в карточке",
+        "tasks.periodic.purge_unused_docker_images",
+        _DAY,
+    ),
+    (
         "purge_chat_snapshots",
         "Очистка данных чатов",
         "Очищает историю, вложения и оставшиеся снимки прежней версии; общий код сохраняет",
@@ -189,7 +196,10 @@ _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
     (
         "refresh_task_containers",
         "Обновление списка контейнеров задач",
-        "Сохраняет снимок контейнеров в Redis для мониторинга без доступа API к Docker",
+        (
+            "Сохраняет снимок контейнеров в Redis и историю использования образов в БД; "
+            "без доступа API к Docker"
+        ),
         "tasks.periodic.refresh_task_containers",
         30,
     ),

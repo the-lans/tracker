@@ -985,12 +985,15 @@ export interface PeriodicTask {
   last_run_at: string | null;
   last_run_status: PeriodicRunStatus | null;
   next_run_at: string | null;
+  image_retention_days?: number;
+  last_result?: string | null;
 }
 
 export interface PeriodicTaskUpdateRequest {
   interval_seconds?: number;
   crontab_expression?: string;
   is_enabled?: boolean;
+  image_retention_days?: number;
 }
 
 export interface AppLog {

@@ -12,6 +12,7 @@ import { PERIODIC_RUN_STATUS_LABEL, PERIODIC_RUN_STATUS_TONE } from "@/lib/label
 import { EmptyState } from "@/components/common/feedback/EmptyState";
 import { LoadingState } from "@/components/common/feedback/LoadingState";
 import { SectionTitle } from "@/components/common/typography/SectionTitle";
+import { DockerImagePolicy } from "@/components/admin/DockerImagePolicy";
 import { PeriodicScheduleEditor } from "@/components/admin/PeriodicScheduleEditor";
 
 function PeriodicTaskRow({ task }: { task: PeriodicTask }) {
@@ -26,6 +27,7 @@ function PeriodicTaskRow({ task }: { task: PeriodicTask }) {
         <div className="text-meta text-text-3">{task.description}</div>
         <div className="mt-1">
           <PeriodicScheduleEditor task={task} />
+          {task.name === "purge_unused_docker_images" && <DockerImagePolicy task={task} />}
         </div>
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-3">
