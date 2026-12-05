@@ -167,3 +167,13 @@ class SystemSettings(Base):
         default=DEFAULT_LLM_COMPACT_MIN_CONTEXT_CHARS,
         server_default=str(DEFAULT_LLM_COMPACT_MIN_CONTEXT_CHARS),
     )
+
+    deploy_telegram_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean, default=False, server_default=sa.false()
+    )
+    deploy_telegram_waiting_enabled: Mapped[bool] = mapped_column(
+        sa.Boolean, default=True, server_default=sa.true()
+    )
+    deploy_telegram_channel: Mapped[str | None] = mapped_column(sa.String)
+    deploy_telegram_token_encrypted: Mapped[str | None] = mapped_column(sa.Text)
+    deploy_telegram_templates: Mapped[dict[str, str] | None] = mapped_column(sa.JSON)

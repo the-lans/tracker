@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import fcntl
+import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -71,6 +74,31 @@ class TestDeploy:
 
         assert result.returncode == 0, result.stderr
         assert _install_args(install_dir) == f"{install_dir} {expected}"
+
+    def test_waits_for_notification_lock(self, install_dir: Path) -> None:
+        directory = install_dir / ".deploy"
+        directory.mkdir()
+        with (directory / "deployment.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(
+                ["bash", str(install_dir / "deploy/ci_deploy.sh")],
+                env={**os.environ, "SSH_ORIGINAL_COMMAND": f"deploy {_SHA}"},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                time.sleep(0.2)
+                assert process.poll() is None
+                assert _install_args(install_dir) is None
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                _, stderr = process.communicate(timeout=10)
+                assert process.returncode == 0, stderr
+                assert _install_args(install_dir) is not None
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()
 
     def test_exit_code_passed_through(self, install_dir: Path) -> None:
         assert _run(install_dir, f"deploy {_SHA}", stub_exit=3).returncode == 3
@@ -201,3 +229,22 @@ class TestVerifyDeployment:
 
         assert result.returncode == 1
         assert _SHA in result.stdout
+
+
+class TestNotificationProtocol:
+    def test_capability(self, install_dir: Path) -> None:
+        result = _run(install_dir, "capabilities")
+        assert result.returncode == 0
+        assert result.stdout.strip() == "deploy-notifications-v1"
+        assert _run(install_dir, "capabilities extra").returncode == 2
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "deploy-notify abc",
+            f"deploy-notify {_SHA} --wait-idle 0",
+            f"deploy-notify {_SHA}; echo bad",
+        ],
+    )
+    def test_invalid_command(self, install_dir: Path, command: str) -> None:
+        assert _run(install_dir, command).returncode == 2

@@ -252,7 +252,8 @@ backend/
   clients/   — обёртки над Claude Agent SDK (claude_agent.py, в т. ч.
               OfflineAgentClient для задач без LLM-аккаунта и маршрут хода
               TurnRouter), GitLab API (gitlab.py), Jira REST API (jira.py),
-              Google OAuth и Calendar API (google_calendar.py),
+              Google OAuth и Calendar API (google_calendar.py), Telegram Bot API
+              (telegram.py, общий stdlib-клиент для приложения и деплоя),
               management API LLM-прокси (cliproxy.py), классы HTTP-сбоев
               внешних API (http_errors.py); конфигурация MCP-серверов
               для сессии — services/mcp_config.py
@@ -864,7 +865,10 @@ Postgres из `backend/tests/conftest.py`:
     (`install.sh --update --ref`, автоматический — в `deploy.yml`)
     возвращает код и образы, а схема БД остаётся новой. Удаление и
     переименование столбцов, которыми пользуется предыдущая версия, — не
-    раньше следующего релиза.
+    раньше следующего релиза. Миграции с явным `backward_compatible = True`
+    сохраняются установщиком в старом checkout как игнорируемые артефакты
+    сборки: прежний Alembic должен знать текущую ревизию без downgrade.
+    Неизвестные и не отмеченные совместимыми цепочки не допускаются.
 
 ### Общая база знаний
 

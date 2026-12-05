@@ -65,6 +65,7 @@ _SYSTEM_TOOLS = (
     "sed",
     "grep",
     "openssl",
+    "python3",
     "mkdir",
     "date",
     "head",
@@ -1293,7 +1294,7 @@ class TestHostDependencies:
             install_dir=install_dir,
         )
         assert result.returncode == 0, result.stdout + result.stderr
-        assert "apt-get install -y git curl openssl ca-certificates" in _calls(stubs)
+        assert "apt-get install -y git curl openssl ca-certificates python3" in _calls(stubs)
         assert os.access(stubs / "openssl", os.X_OK)
 
     @pytest.mark.parametrize("distro", ["almalinux", "rocky"])
