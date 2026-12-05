@@ -52,6 +52,7 @@ class ChatResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
     title: str = Field(max_length=MAX_CHAT_TITLE_LENGTH)
+    last_message_at: datetime | None = None
     hidden: bool = False
     hidden_at: datetime | None = None
     context_started_at: datetime | None = None
@@ -149,8 +150,15 @@ class LocalMessageRequest(BaseModel):
 @router.get("", response_model=list[ChatResponse])
 async def list_chats(
     db: Db, user: CurrentUser, search: str = "", include_hidden: bool = False
-) -> list[Chat]:
-    return await chats.list_chats(db, user=user, search=search, include_hidden=include_hidden)
+) -> list[ChatResponse]:
+    items = await chats.list_chats(db, user=user, search=search, include_hidden=include_hidden)
+    timestamps = await chats.last_message_times(db, items)
+    return [
+        ChatResponse.model_validate(chat).model_copy(
+            update={"last_message_at": timestamps[chat.id]}
+        )
+        for chat in items
+    ]
 
 
 @router.post("", response_model=ChatResponse, status_code=201)

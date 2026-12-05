@@ -5,6 +5,7 @@ import { ArrowLeft, Braces, Eye, Hash, MessageCircle, MessagesSquare, Save, Send
 import { ChatPromptInput, type ChatPromptControls } from "@/components/chats/ChatPromptInput";
 import { LocalDiscussion } from "@/components/chats/LocalDiscussion";
 import { LlmAccountBadge } from "@/components/common/feedback/LlmAccountBadge";
+import { ResetContextButton } from "@/components/common/actions/ResetContextButton";
 import { ContextResetMarker } from "@/components/common/feedback/ContextResetMarker";
 import { VisibilityButton } from "@/components/common/actions/VisibilityButton";
 import { Switch } from "@/components/ui/switch";
@@ -43,6 +44,7 @@ import { PAGE_BODY, PAGE_ROOT } from "@/styles/classes";
 interface Chat {
   id: string;
   title: string;
+  last_message_at?: string | null;
   hidden?: boolean;
   context_started_at?: string | null;
   draft: string;
@@ -167,7 +169,7 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
         </div>
         {!fullscreen && showJump && <ScrollToBottomButton hasUnseen={hasUnseen} onClick={scrollToBottom} />}
       </div>
-      {!fullscreen && <div className={cn(docked && "shrink-0")}>{composer}</div>}
+      {!fullscreen && <div className={cn(docked && "min-h-0 max-h-full shrink overflow-y-auto overscroll-contain")}>{composer}</div>}
     </div>
   );
 }
@@ -292,6 +294,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
   if (!chat.data) return <p role="status">Загрузка чата…</p>;
   const active = ACTIVE.includes(chat.data.generation_status);
   const uncertain = ["sending", "unknown"].includes(chat.data.delivery_status ?? "");
+  const canResetContext = !chat.data.slack_team_id || !chat.data.slack_thread_ts;
   const busy = resetContext.isPending || active || uncertain || save.isPending || generate.isPending || discuss.isPending || send.isPending;
   const chatInfo = <div className="space-y-3 break-words [overflow-wrap:anywhere]">
       {messages.isLoading && <p role="status">Загрузка сообщений…</p>}
@@ -333,7 +336,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
     <Card role="region" aria-label="Переписка" className={cn("flex min-w-0 flex-col gap-4 p-3 lg:p-4",
       docked && "h-full min-h-0 gap-0 rounded-none border-x border-y-0 border-border p-0",
       fullscreen && "fixed inset-0 z-40 h-dvh gap-0 rounded-none border-0 bg-surface p-0 lg:p-0")}>
-      <div className={cn("flex flex-wrap items-center gap-3", docked && "shrink-0 border-b border-border px-3 py-1", fullscreen && "shrink-0 border-b border-border px-3 py-1 lg:px-4")}>
+      <div role="group" aria-label="Заголовок переписки" className={cn("flex flex-wrap items-center gap-3", docked && "shrink-0 border-b border-border px-3 py-1", fullscreen && "shrink-0 border-b border-border px-3 py-1 lg:px-4")}>
         {!fullscreen && <Button variant="ghost" size="icon" className="shrink-0 md:hidden"
           aria-label="К списку чатов" title="К списку чатов" onClick={onBack}>
           <ArrowLeft aria-hidden="true" />
@@ -344,13 +347,15 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
           <VisibilityButton isHidden label="Вернуть чат в список" disabled={visibilityPending}
             onClick={() => onVisibilityChange(chatId, false)} />
         </>}
+        {canResetContext && <ResetContextButton compact pending={resetContext.isPending} disabled={busy}
+          onReset={() => resetContext.mutate()} />}
         <FullscreenButton fullscreen={fullscreen} onClick={() => setFullscreen((prev) => !prev)} className="size-7 min-h-0! min-w-0!" />
       </div>
       <ChatMessageFeed onRetryDiscussion={(text) => discuss.mutate({ text })} retryDisabled={busy} info={chatInfo} chatId={chatId} docked={docked} fullscreen={fullscreen} fixedComposer={docked || syncComposerHeight} messages={messages.data}
         hasOlder={messages.hasOlder} loadingOlder={messages.loadingOlder} olderError={messages.olderError} loadOlder={() => messages.loadOlder()}
         contextStartedAt={chat.data.context_started_at}
-        contextAction={(!chat.data.slack_team_id || !chat.data.slack_thread_ts) && <ContextResetMarker
-          timestamp={chat.data.context_started_at} pending={resetContext.isPending} disabled={busy || messages.isLoading || messages.isError}
+        contextAction={canResetContext && <ContextResetMarker
+          timestamp={chat.data.context_started_at} pending={resetContext.isPending} disabled={busy}
           onReset={() => resetContext.mutate()} />}>
       {(resizePosition, getGrowthBudget) => (
       <ComposerPanel className={cn("flex flex-col gap-4 p-3 lg:p-4",
@@ -437,7 +442,10 @@ function ChatListGroup({ title, chats, selected, onSelect, onVisibilityChange, v
                 selected === chat.id && "bg-accent-tint text-accent hover:bg-accent-tint hover:text-accent")}
               onClick={() => onSelect(chat.id)}>
               <Icon aria-hidden="true" />
-              <span title={chat.title} className="min-w-0 line-clamp-2 [overflow-wrap:anywhere]">{chat.slack_team_id && chat.slack_thread_ts ? chat.title.replace(/^#/, "") : chat.title}</span>
+              <span className="flex min-w-0 flex-1 flex-col items-start gap-1">
+                <span title={chat.title} className="min-w-0 line-clamp-2 [overflow-wrap:anywhere]">{chat.slack_team_id && chat.slack_thread_ts ? chat.title.replace(/^#/, "") : chat.title}</span>
+                <MessageTime value={chat.last_message_at} withDate />
+              </span>
             </Button>
             <VisibilityButton isHidden={chat.hidden ?? false}
               label={chat.hidden ? `Вернуть чат «${chat.title}» в список` : `Скрыть чат «${chat.title}»`}

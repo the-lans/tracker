@@ -140,18 +140,18 @@ class TestMigrations:
                 ),
             )
         shutil.copy2(ROOT / ".gitignore", root / ".gitignore")
-        # Старый снимок не содержит ни Telegram-миграции, ни её будущих потомков.
+        # Снимок предыдущего main содержит журнал активности, но не миграцию чатов.
         scripts = ScriptDirectory.from_config(Config(str(ROOT / "backend/alembic.ini")))
         previous_versions = {
             Path(revision.path).name
-            for revision in scripts.walk_revisions(base="base", head="d4a06fd8e70b")
+            for revision in scripts.walk_revisions(base="base", head="f106a71c9201")
         }
         migrations: list[str] = []
         for path in (root / "alembic/versions").glob("*.py"):
             if path.name not in previous_versions:
                 migrations.append(str(path.relative_to(root)))
                 path.unlink()
-        # Прежняя ORM не знает столбцы Telegram и журнала активности.
+        # Прежняя ORM не знает новое поле периода личной переписки.
         model = root / "backend/db/models/settings.py"
         source = model.read_text()
         removed_lines: set[int] = set()
@@ -159,14 +159,11 @@ class TestMigrations:
             if (
                 isinstance(node, ast.AnnAssign)
                 and isinstance(node.target, ast.Name)
-                and (
-                    node.target.id.startswith("deploy_telegram_")
-                    or node.target.id == "agent_activity_limit_mb"
-                )
+                and node.target.id == "chat_direct_history_days"
             ):
                 assert node.end_lineno is not None
                 removed_lines.update(range(node.lineno, node.end_lineno + 1))
-        assert removed_lines, "В фикстуре не найдены ORM-поля миграции Telegram"
+        assert removed_lines, "В фикстуре не найдено ORM-поле миграции чатов"
         model.write_text(
             "".join(
                 line

@@ -46,6 +46,30 @@ async def list_chats(
     return list((await db.scalars(query.order_by(Chat.updated_at.desc(), Chat.id))).all())
 
 
+async def last_message_times(
+    db: AsyncSession, items: list[Chat]
+) -> dict[uuid.UUID, datetime | None]:
+    """Время последнего доступного сообщения: один запрос для всего списка."""
+    if not items:
+        return {}
+    latest = (
+        sa.select(ChatMessage.created_at)
+        .where(
+            ChatMessage.chat_id == Chat.id,
+            ChatMessage.deleted.is_(False),
+            visible_message(await direct_cutoff(db)),
+        )
+        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        .limit(1)
+        .correlate(Chat)
+        .scalar_subquery()
+    )
+    rows = await db.execute(
+        sa.select(Chat.id, latest).where(Chat.id.in_([chat.id for chat in items]))
+    )
+    return {chat_id: timestamp for chat_id, timestamp in rows}
+
+
 async def set_visibility(db: AsyncSession, *, user: User, chat_id: uuid.UUID, hidden: bool) -> Chat:
     # Та же блокировка используется обработчиком Slack; последнее действие не теряется.
     chat = await db.scalar(

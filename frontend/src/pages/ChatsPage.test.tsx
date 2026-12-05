@@ -406,7 +406,8 @@ test("сбрасывает контекст личного чата только
   });
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
-  await user.click(await screen.findByRole("button", { name: "Сбросить контекст" }));
+  const marker = await screen.findByRole("group", { name: "Контекст переписки" });
+  await user.click(within(marker).getByRole("button", { name: "Сбросить контекст" }));
   expect(api.mutations()).toEqual([]);
   expect(screen.getByRole("dialog")).toHaveTextContent("История переписки и черновик сохранятся");
   await user.click(screen.getByRole("button", { name: "Начать заново" }));
@@ -435,7 +436,9 @@ test("блокирует сброс контекста во время гене�
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
-  expect(await screen.findByRole("button", { name: "Сбросить контекст" })).toBeDisabled();
+  const buttons = await screen.findAllByRole("button", { name: "Сбросить контекст" });
+  expect(buttons).toHaveLength(2);
+  for (const button of buttons) expect(button).toBeDisabled();
 });
 
 test("помещает кнопку в начало дня, сохраняя утренние сообщения до нажатия", async ({ api }) => {
@@ -677,4 +680,71 @@ test("подгружает предыдущую страницу у верха �
   expect(within(feed).getAllByRole("separator")).toHaveLength(1);
   expect(api.queriesOf("GET /chats/c1/messages/page").at(-1)).toEqual({ limit: "50", before: "before" });
   expect(screen.queryByRole("button", { name: "Загрузить предыдущие сообщения" })).not.toBeInTheDocument();
+});
+
+test.for(["cutoff", "empty", "future", "paged"] as const)("сбрасывает контекст из заголовка при истории %s", async (scenario, { api }) => {
+  const personal = { ...chat, slack_thread_ts: "", context_started_at: scenario === "future" ? "2026-12-07T05:00:00Z" : "2026-12-01T05:00:00Z" };
+  api.respond("GET /chats", [personal]);
+  api.respond("GET /chats/c1", personal);
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages/page", {
+    ...messagePage(scenario === "empty" ? [] : [{
+      id: "recent", author: "U2", content: "Видимая часть истории", attachments: [],
+      created_at: "2026-12-06T06:00:00Z", received_at: "2026-12-06T06:00:00Z",
+    }]),
+    history_days: 15, history_cutoff: "2026-12-05T05:00:00Z",
+    older_cursor: scenario === "paged" ? "older-page" : null,
+  });
+  api.respond("POST /chats/c1/reset-context", () => {
+    const updated = { ...personal, context_started_at: "2026-12-06T05:00:00Z" };
+    api.respond("GET /chats/c1", updated);
+    return updated;
+  });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  const header = await screen.findByRole("group", { name: "Заголовок переписки" });
+  const marker = screen.getByRole("group", { name: "Контекст переписки" });
+  expect(within(marker).getByRole("button", { name: "Сбросить контекст" })).toBeEnabled();
+  expect(within(header).queryByText(/Контекст с/)).not.toBeInTheDocument();
+  const reset = within(header).getByRole("button", { name: "Сбросить контекст" });
+  expect(reset).toBeEnabled();
+  expect(reset).toHaveAttribute("title", "Сбросить контекст");
+  if (scenario === "paged") expect(screen.getByRole("button", { name: "Загрузить предыдущие сообщения" })).toBeEnabled();
+  const before = api.queriesOf("GET /chats/c1/messages/page").length;
+  await user.click(reset);
+  expect(api.mutations()).toEqual([]);
+  expect(screen.getByRole("dialog")).toHaveTextContent("История переписки и черновик сохранятся");
+  await user.click(screen.getByRole("button", { name: "Начать заново" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual({ method: "POST", path: "/chats/c1/reset-context", body: undefined }));
+  await waitFor(() => expect(api.queriesOf("GET /chats/c1/messages/page").length).toBeGreaterThan(before));
+});
+
+test.for(["loading", "error"] as const)("сброс доступен независимо от состояния истории %s", async (state, { api }) => {
+  const personal = { ...chat, slack_thread_ts: "" };
+  api.respond("GET /chats", [personal]);
+  api.respond("GET /chats/c1", personal);
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages/page", state === "loading"
+    ? () => new Promise<unknown>(() => {})
+    : { error: { status: 500, message: "История недоступна" } });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  const header = await screen.findByRole("group", { name: "Заголовок переписки" });
+  if (state === "error") expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось загрузить сообщения");
+  const marker = screen.getByRole("group", { name: "Контекст переписки" });
+  expect(within(header).getByRole("button", { name: "Сбросить контекст" })).toBeEnabled();
+  expect(within(marker).getByRole("button", { name: "Сбросить контекст" })).toBeEnabled();
+});
+
+test.for(["queued", "awaiting_limit"] as const)("обе кнопки сброса заблокированы при %s", async (generation_status, { api }) => {
+  const active = { ...chat, slack_thread_ts: "", generation_status };
+  api.respond("GET /chats", [active]);
+  api.respond("GET /chats/c1", active);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  api.respond("GET /chats/c1/outputs", []);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  const buttons = await screen.findAllByRole("button", { name: "Сбросить контекст" });
+  expect(buttons).toHaveLength(2);
+  for (const button of buttons) expect(button).toBeDisabled();
 });
