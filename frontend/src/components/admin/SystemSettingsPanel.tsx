@@ -1,3 +1,4 @@
+import { DeployTelegramCard } from "@/components/admin/DeployTelegramCard";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { Card } from "@/components/ui/card";
@@ -207,6 +208,7 @@ export function SystemSettingsPanel() {
         {settings && <SettingsForm initial={settings} />}
       </Card>
       <IntegrationsCard />
+      <DeployTelegramCard />
       <BackupSettingsCard />
     </div>
   );

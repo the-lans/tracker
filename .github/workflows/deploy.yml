@@ -124,6 +124,11 @@ jobs:
         env:
           SHA: ${{ steps.target.outputs.sha }}
           FORCE: ${{ inputs.force }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
         run: |
           if [ "${FORCE}" = "true" ]; then
             flags="--force"
@@ -133,9 +138,68 @@ jobs:
           set +e
           # SHA и флаги подставляются здесь намеренно: сервер разбирает строку сам.
           # shellcheck disable=SC2029
-          ssh tracker-server "deploy ${SHA} ${flags}"
+          managed=false
+          notification_mode=false
+          capabilities=$(ssh tracker-server capabilities 2>/dev/null)
+          capability_code=$?
+          if [ "$capability_code" -eq 255 ]; then
+            echo "::error::Не удалось проверить возможности сервера по SSH"
+            exit "$capability_code"
+          fi
+          if [ "$capability_code" -eq 0 ] && [ "$capabilities" = deploy-notifications-v1 ]; then
+            notification_mode=true
+            export SHA RUN_ID RUN_NUMBER RUN_ATTEMPT REPOSITORY SERVER_URL DEPLOY_DOMAIN
+            python3 - <<'PYCONTEXT' > "$RUNNER_TEMP/deploy-context.json"
+          import json, os, subprocess
+          sha = os.environ["SHA"]
+          repository = os.environ["REPOSITORY"]
+          run_id = os.environ["RUN_ID"]
+          print(json.dumps({
+              "RUN_ID": run_id,
+              "RUN_ATTEMPT": os.environ["RUN_ATTEMPT"],
+              "RUN_NUMBER": os.environ["RUN_NUMBER"],
+              "RUN_URL": f"{os.environ['SERVER_URL']}/{repository}/actions/runs/{run_id}/attempts/{os.environ['RUN_ATTEMPT']}",
+              "REPOSITORY": repository,
+              "COMMIT_SHA": sha,
+              "COMMIT_SHORT_SHA": sha[:7],
+              "COMMIT_MESSAGE": subprocess.check_output(["git", "show", "-s", "--format=%B", sha], text=True).rstrip()[:4000],
+              "DOMAIN": os.environ["DEPLOY_DOMAIN"],
+          }, ensure_ascii=False))
+          PYCONTEXT
+            managed_code=255
+            for connection in 1 2 3; do
+              ssh tracker-server "deploy-notify ${SHA} ${flags}" < "$RUNNER_TEMP/deploy-context.json" | tee "$RUNNER_TEMP/deploy-output.log"
+              managed_code=${PIPESTATUS[0]}
+              if grep -qxF '[deploy-managed]' "$RUNNER_TEMP/deploy-output.log"; then
+                managed=true
+                break
+              fi
+              # Тот же ключ запуска: сервер ждёт действующий процесс или восстанавливает откат.
+              sleep 5
+            done
+            if [ "$managed" != true ]; then
+              echo "::error::Не удалось подтвердить результат на сервере; повторите этот запуск"
+              managed_code=255
+            fi
+            python3 - <<'PYSUMMARY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          from pathlib import Path
+          for line in Path(os.environ["RUNNER_TEMP"], "deploy-output.log").read_text().splitlines():
+              if line.startswith("[deploy-result] "):
+                  result = json.loads(line.removeprefix("[deploy-result] "))
+                  print("### Проверка и откат на сервере")
+                  print("- Результат: " + result["status"])
+                  print("- Этап: " + result["stage"])
+                  print("- Откат: " + result["rollback"])
+          PYSUMMARY
+            (exit "$managed_code")
+          else
+            ssh tracker-server "deploy ${SHA} ${flags}"
+          fi
           code=$?
           set -e
+          echo "managed=${managed}" >> "$GITHUB_OUTPUT"
+          echo "notification_mode=${notification_mode}" >> "$GITHUB_OUTPUT"
           if [ "${code}" -eq 3 ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "::error::Обновление отменено, сервер не изменён"
@@ -145,7 +209,7 @@ jobs:
           exit "${code}"
 
       - name: Verify deployment
-        if: steps.gate.outputs.enabled == 'true' && steps.target.outputs.stale == 'false'
+        if: steps.gate.outputs.enabled == 'true' && steps.target.outputs.stale == 'false' && steps.deploy.outputs.notification_mode != 'true'
         env:
           SHA: ${{ steps.target.outputs.sha }}
         run: bash .github/scripts/verify_deployment.sh "${SHA}"
@@ -154,7 +218,7 @@ jobs:
       # прерваны неудачным обновлением — ждать их не нужно.
       - name: Roll back
         id: rollback
-        if: failure() && steps.deploy.outputs.changed == 'true'
+        if: failure() && steps.deploy.outputs.changed == 'true' && steps.deploy.outputs.notification_mode != 'true'
         env:
           SHA: ${{ steps.target.outputs.sha }}
         run: |

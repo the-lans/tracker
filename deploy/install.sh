@@ -39,6 +39,7 @@ UPDATE_MODE=""
 # --ref: коммит из истории origin/main вместо её вершины (в том числе откат);
 # при --restore — версия кода, на которой снята копия.
 UPDATE_REF=""
+COMPATIBLE_MIGRATIONS_DIR=""
 # --wait-idle: сколько минут ждать завершения живых сессий.
 WAIT_IDLE_MINUTES=""
 WAIT_IDLE_POLL_SECONDS="${WAIT_IDLE_POLL_SECONDS:-15}"
@@ -230,20 +231,20 @@ as_root() {
 
 step_install_host_dependencies() {
   local tool missing=""
-  for tool in git curl openssl; do
+  for tool in git curl openssl python3; do
     command -v "${tool}" >/dev/null 2>&1 || missing="${missing} ${tool}"
   done
   [ -n "${missing}" ] || return 0
   log "Установка системных зависимостей:${missing}"
   if command -v apt-get >/dev/null 2>&1; then
     as_root apt-get update
-    as_root apt-get install -y git curl openssl ca-certificates
+    as_root apt-get install -y git curl openssl ca-certificates python3
   elif command -v dnf >/dev/null 2>&1; then
-    as_root dnf install -y git curl openssl ca-certificates
+    as_root dnf install -y git curl openssl ca-certificates python3
   else
-    die "установите git, curl, openssl и ca-certificates перед запуском"
+    die "установите git, curl, openssl, ca-certificates и python3 перед запуском"
   fi
-  for tool in git curl openssl; do
+  for tool in git curl openssl python3; do
     command -v "${tool}" >/dev/null 2>&1 || die "после установки не найдена команда ${tool}"
   done
 }
@@ -473,6 +474,7 @@ step_validate_env() {
 
 # Шаг 5: сборка Docker-образов
 step_build_images() {
+  log "[deploy-stage] Сборка образов"
   step_validate_env
   log "Шаг 5/11: сборка образов сервисов стека (в том числе LLM-прокси), раннеров script-нод и сессии"
   # Все сервисы с build: у worker, beat, sftp и llm-gateway свои образы из
@@ -497,12 +499,14 @@ step_build_images() {
 
 # Шаг 6: поднятие инфраструктурных сервисов первыми, с healthcheck
 step_start_infra() {
+  log "[deploy-stage] Запуск инфраструктуры"
   log "Шаг 6/11: запуск PostgreSQL и Redis"
   ( cd "${INSTALL_DIR}" && docker compose up -d --wait postgres redis )
 }
 
 # Шаг 7: применение миграций БД
 step_run_migrations() {
+  log "[deploy-stage] Миграции БД"
   log "Шаг 7/11: применение миграций Alembic"
   # Миграции применяются автоматически в entrypoint backend-образа
   # (backend/docker-entrypoint.sh, идемпотентно) при каждом старте backend/
@@ -533,6 +537,7 @@ _seed_periodic_tasks() {
 
 # Шаг 9: старт прикладных сервисов
 step_start_app_services() {
+  log "[deploy-stage] Запуск приложения"
   log "Шаг 9/11: запуск cliproxy, llm-gateway, backend, worker, session-worker, test-worker, backup-worker, beat, sftp, frontend, caddy, backup"
   # cliproxy-init (конфигурация прокси с ключами из .env) запускается как зависимость cliproxy.
   ( cd "${INSTALL_DIR}" \
@@ -541,6 +546,7 @@ step_start_app_services() {
 }
 
 step_verify_app_services() {
+  log "[deploy-stage] Проверка сервисов"
   local service container state deadline hostname
   for service in llm-gateway backend worker session-worker test-worker backup-worker beat sftp frontend caddy backup; do
     deadline=$(( $(date +%s) + 90 ))
@@ -794,6 +800,7 @@ step_restore_volumes() {
 run_install() {
   step_generate_env
   step_prompt_critical_values
+  step_install_deploy_runtime
   step_prepare_env_for_build
   step_build_images
   step_start_infra
@@ -811,6 +818,7 @@ run_install() {
 run_restore() {
   step_checkout_restore_ref
   step_restore_env
+  step_install_deploy_runtime
   step_prepare_env_for_build
   step_build_images
   step_start_infra
@@ -883,6 +891,7 @@ _live_session_count() {
 }
 
 step_suspend_waiting_sessions() {
+  log "[deploy-stage] Приостановка ожидающих сессий"
   # Повторная проверка после сборки: за это время состояние могло измениться.
   _deploy_sessions count | grep -qx 0 || { log "Обновление: появилась выполняемая работа"; return 1; }
   # Прекращаем владение сессиями. Тома истории и рабочих копий сохраняются.
@@ -897,12 +906,14 @@ step_suspend_waiting_sessions() {
 }
 
 step_restore_waiting_sessions() {
+  log "[deploy-stage] Восстановление сессий"
   _deploy_sessions recover
 }
 
 # Работающие задачи завершаются; восстановимые ожидания не блокируют деплой.
 # Без --wait-idle проверяем немедленно, работа не прерывается.
 step_wait_idle() {
+  log "[deploy-stage] Ожидание активных сессий"
   WAIT_IDLE_MINUTES="${WAIT_IDLE_MINUTES:-0}"
   log "Обновление: ожидание завершения выполняемой работы (до ${WAIT_IDLE_MINUTES} мин)"
   local deadline count
@@ -914,6 +925,7 @@ step_wait_idle() {
     if [ "$(date +%s)" -ge "${deadline}" ]; then
       die_unchanged "выполняемые работы (${count}) не завершились за ${WAIT_IDLE_MINUTES} мин"
     fi
+    log "[deploy-event] waiting"
     log "Выполняемых работ: ${count}, ожидание"
     sleep "${WAIT_IDLE_POLL_SECONDS}"
   done
@@ -979,6 +991,7 @@ _reset_unknown_task_statuses() {
 # числе откат). Незакоммиченные правки на сервере git не затирает — при
 # конфликте checkout прерывает обновление. Прежний коммит — цель отката.
 step_fetch_code() {
+  log "[deploy-stage] Получение кода"
   local target="${UPDATE_REF:-origin/main}" commit previous
   log "Обновление: получение кода (${target}) в ${INSTALL_DIR}"
   previous="$(git -C "${INSTALL_DIR}" rev-parse HEAD)"
@@ -990,13 +1003,15 @@ step_fetch_code() {
   _check_database_revision "${commit}"
   git -C "${INSTALL_DIR}" checkout --detach "${commit}" \
     || die_unchanged "переход на ${commit} мешают локальные правки"
+  _restore_compatible_migrations
   _reset_unknown_task_statuses "${commit}" "${previous}"
   mkdir -p "${DEPLOY_STATE_DIR}"
   echo "${previous}" > "${DEPLOY_STATE_DIR}/previous_ref"
 }
 
 _check_database_revision() {
-  local commit="$1" revisions revision
+  local commit="$1" revisions revision unknown="" helper
+  COMPATIBLE_MIGRATIONS_DIR=""
   revisions="$(cd "${INSTALL_DIR}" && docker compose exec -T postgres \
     sh -c 'psql -v ON_ERROR_STOP=1 -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT version_num FROM alembic_version"')" \
     || die_unchanged "не удалось определить текущую ревизию БД"
@@ -1004,13 +1019,42 @@ _check_database_revision() {
   while IFS= read -r revision; do
     [[ "${revision}" =~ ^[a-zA-Z0-9_]+$ ]] || die_unchanged "некорректная ревизия БД"
     git -C "${INSTALL_DIR}" grep -Eq "^revision([[:space:]]*:[[:space:]]*str)?[[:space:]]*=[[:space:]]*['\"]${revision}['\"]" "${commit}" -- alembic/versions \
-      || die_unchanged "версия ${commit} не знает ревизию БД ${revision}; нужен совместимый код"
+      || unknown="${unknown} ${revision}"
   done <<< "${revisions}"
+  [ -n "${unknown}" ] || return 0
+  helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)/rollback_migrations.py"
+  COMPATIBLE_MIGRATIONS_DIR="${INSTALL_DIR}/.deploy/compatible-migrations"
+  # Имена ревизий выше проверены; каждая передаётся отдельным аргументом.
+  # shellcheck disable=SC2086
+  python3 "${helper}" "${INSTALL_DIR}" "${commit}" "${COMPATIBLE_MIGRATIONS_DIR}" ${unknown} \
+    || die_unchanged "версия ${commit} не знает ревизию БД; нужен совместимый код"
+}
+
+_restore_compatible_migrations() {
+  [ -n "${COMPATIBLE_MIGRATIONS_DIR}" ] || return 0
+  local file relative exclude
+  exclude="$(git -C "${INSTALL_DIR}" rev-parse --git-path info/exclude)"
+  [[ "${exclude}" = /* ]] || exclude="${INSTALL_DIR}/${exclude}"
+  mkdir -p "$(dirname "${exclude}")"
+  for file in "${COMPATIBLE_MIGRATIONS_DIR}"/*.py; do
+    [ -f "${file}" ] || continue
+    relative="alembic/versions/$(basename "${file}")"
+    cp "${file}" "${INSTALL_DIR}/${relative}"
+    grep -qxF "/${relative}" "${exclude}" 2>/dev/null \
+      || echo "/${relative}" >> "${exclude}"
+  done
+}
+
+step_install_deploy_runtime() {
+  local helper="${INSTALL_DIR}/scripts/install_deploy_runtime.py"
+  [ -f "${helper}" ] || return 0
+  python3 "${helper}" "${INSTALL_DIR}"
 }
 
 # Перед миграциями: откат возвращает код и образы, а схема остаётся новой —
 # дамп позволяет вернуть и данные (раздел 20.6).
 step_dump_database() {
+  log "[deploy-stage] Резервная копия БД"
   log "Обновление: дамп БД перед миграциями"
   ( cd "${INSTALL_DIR}" && docker compose exec -T backup /usr/local/bin/backup.sh )
 }
@@ -1046,6 +1090,7 @@ run_update() {
     step_fetch_code
     _resume_with_fetched_script
   fi
+  step_install_deploy_runtime
   step_prepare_env_for_build
   step_build_images
   step_start_infra
@@ -1083,6 +1128,7 @@ main() {
     return
   fi
   step_clone_repo
+  step_install_deploy_runtime
   if [ -n "${RESTORE_DIR}" ]; then
     run_restore
   else
