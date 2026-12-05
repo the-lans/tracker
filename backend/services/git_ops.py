@@ -234,7 +234,9 @@ def _write_askpass(secret_path: Path, credential: GitCredential) -> Path:
 
 
 @asynccontextmanager
-async def _deploy_key_env(repository: Repository) -> AsyncIterator[dict[str, str]]:
+async def _deploy_key_env(
+    repository: Repository, *, temporary_root: Path | None = None
+) -> AsyncIterator[dict[str, str]]:
     env = _credential_environment()
     credential = repository.git_credential
     if credential is None:
@@ -244,7 +246,7 @@ async def _deploy_key_env(repository: Repository) -> AsyncIterator[dict[str, str
     if host != credential.host or (credential.kind == HTTPS_TOKEN_KIND) != https:
         raise ExternalServiceError("Учётные данные не соответствуют Git URL", is_transient=False)
     secret = decrypt(credential.secret_encrypted)
-    with tempfile.TemporaryDirectory(prefix="tracker-git-") as directory:
+    with tempfile.TemporaryDirectory(prefix="tracker-git-", dir=temporary_root) as directory:
         root = Path(directory)
         secret_path = root / "secret"
         secret_path.touch(mode=_KEY_FILE_MODE)

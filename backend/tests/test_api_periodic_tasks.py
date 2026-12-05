@@ -182,3 +182,40 @@ async def test_non_admin_cannot_run_periodic_task(
     response = await authed_client.post(f"/periodic-tasks/{periodic_task.id}/run-now")
 
     assert response.status_code == 403
+
+
+class TestImageRetention:
+    async def test_policy_and_result(
+        self, admin_client: AsyncClient, db_session: AsyncSession, admin_user: User
+    ) -> None:
+        task = await _create_periodic_task(db_session, admin_user)
+        task.name = "purge_unused_docker_images"
+        task.last_result = "Удалено образов: 2"
+        await db_session.flush()
+        response = await admin_client.patch(
+            f"/periodic-tasks/{task.id}", json={"image_retention_days": 14}
+        )
+        assert response.status_code == 200
+        assert response.json()["image_retention_days"] == 14
+        assert response.json()["last_result"] == "Удалено образов: 2"
+
+    @pytest.mark.parametrize("days", [0, -1, 3651])
+    async def test_invalid_policy(
+        self, admin_client: AsyncClient, db_session: AsyncSession, admin_user: User, days: int
+    ) -> None:
+        task = await _create_periodic_task(db_session, admin_user)
+        task.name = "purge_unused_docker_images"
+        await db_session.flush()
+        response = await admin_client.patch(
+            f"/periodic-tasks/{task.id}", json={"image_retention_days": days}
+        )
+        assert response.status_code == 422
+
+    async def test_policy_not_allowed_for_other_tasks(
+        self, admin_client: AsyncClient, db_session: AsyncSession, admin_user: User
+    ) -> None:
+        task = await _create_periodic_task(db_session, admin_user)
+        response = await admin_client.patch(
+            f"/periodic-tasks/{task.id}", json={"image_retention_days": 14}
+        )
+        assert response.status_code == 422

@@ -121,9 +121,8 @@ LEGACY_ACCOUNTS_VOLUME_KEY="claude_accounts"
 LEGACY_ACCOUNTS_MOUNT="/data/claude-accounts"
 # Раздел 20.6: после обновления удаляются только висячие образы трекера (без
 # -a: образ, на котором есть контейнер, Docker не удаляет — сессия и
-# script-нода на прежнем образе его сохраняют) и кеш сборки старше недели.
+# script-нода на прежнем образе его сохраняют). Кеш чистит deploy/cleanup.sh.
 RUNNER_IMAGE_LABEL="tracker.image=runner"
-BUILD_CACHE_KEEP="168h"
 # Регулярная чистка диска (раздел 20.6): скрипт и таймер systemd, который его
 # запускает раз в сутки между обновлениями.
 CLEANUP_SCRIPT="${INSTALL_DIR}/deploy/cleanup.sh"
@@ -491,6 +490,8 @@ step_build_images() {
   docker pull mysql:8.0
   docker pull postgres:16-alpine
   docker pull redis:7-alpine
+  # Runtime-парсер Compose тоже запускается без скачивания во время очистки.
+  docker pull docker:27.5.1-cli
   mkdir -p "${DEPLOY_STATE_DIR}"
   install -m 755 "${INSTALL_DIR}/backend/services/session_test_environment.py" "${DEPLOY_STATE_DIR}/session_test_environment.py"
 }
@@ -635,24 +636,22 @@ step_remove_legacy_accounts_volume() {
     || log "Предупреждение: том ${volume} не удалён — повтор при следующем обновлении"
 }
 
-# Висячие образы трекера и старый кеш сборки (раздел 20.6); сбой не роняет
+# Висячие образы трекера (раздел 20.6); сбой не роняет
 # уже завершённое обновление.
 step_prune_docker() {
   local project
   project="$(_compose_project)"
-  log "Обновление: удаление висячих образов трекера и кеша сборки старше ${BUILD_CACHE_KEEP}"
+  log "Обновление: удаление висячих образов трекера"
   if [ -n "${project}" ]; then
     docker image prune -f --filter "label=com.docker.compose.project=${project}" >/dev/null \
       || log "Предупреждение: не удалось удалить висячие образы сервисов"
   fi
   docker image prune -f --filter "label=${RUNNER_IMAGE_LABEL}" >/dev/null \
     || log "Предупреждение: не удалось удалить висячие образы раннеров и сессии"
-  docker builder prune -f --filter "until=${BUILD_CACHE_KEEP}" >/dev/null \
-    || log "Предупреждение: не удалось очистить кеш сборки"
 }
 
-# Кеш сборки сверх лимита, остановленные контейнеры, безымянные тома и
-# давно не используемые образы (`deploy/cleanup.sh`); сбой не роняет
+# Кеш сборки сверх лимита, остановленные контейнеры и безымянные тома
+# (`deploy/cleanup.sh`); сбой не роняет
 # уже завершённое обновление.
 step_cleanup_host() {
   if [ ! -f "${CLEANUP_SCRIPT}" ]; then
@@ -935,6 +934,9 @@ _reset_unknown_task_statuses() {
   if ! git -C "${INSTALL_DIR}" grep -q 'failure_exit_codes' "${commit}" -- backend/services/test_profile_types.py; then
     query+="UPDATE repositories SET test_profile = test_profile - 'failure_exit_codes' WHERE test_profile ? 'failure_exit_codes'; "
     query+="UPDATE test_runs SET profile = profile - 'failure_exit_codes' WHERE profile ? 'failure_exit_codes'; "
+  fi
+  if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:backend/services/docker_image_cleanup.py" 2>/dev/null; then
+    query+="DELETE FROM periodic_tasks WHERE name = 'purge_unused_docker_images'; "
   fi
   if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:backend/services/container_snapshot.py" 2>/dev/null; then
     query+="DELETE FROM periodic_tasks WHERE name = 'refresh_task_containers'; "

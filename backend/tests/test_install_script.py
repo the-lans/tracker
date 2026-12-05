@@ -27,6 +27,7 @@ from services.backup.verify import SFTP_DB_ROLE_SQL
 from services.maintenance import MAINTENANCE_KEY
 from services.periodic_tasks import NIGHT_DISPATCH_TASK
 from services.task_status import SESSION_ACTIVE_STATUSES
+from services.test_runs import COMPOSE_RENDER_IMAGE
 from tasks.celery_app import DISPATCH_READY_TASKS
 from tasks.periodic import (
     archive_finished_tasks,
@@ -136,6 +137,8 @@ case "$*" in
   *"grep -q failure_exit_codes"*) [ -f "$STUB_DIR/pre-exit-code-contract" ] && exit 1 ;;
   *"rev-parse HEAD"*) cat "$STUB_DIR/git-head" 2>/dev/null || echo "{_PREVIOUS_SHA}" ;;
   *"merge-base --is-ancestor"*) [ -f "$STUB_DIR/not-ancestor" ] && exit 1 ;;
+  *"cat-file -e"*docker_image_cleanup.py*)
+    [ -f "$STUB_DIR/old-target" ] || [ -f "$STUB_DIR/pre-image-cleanup-target" ] && exit 1 ;;
   *"cat-file -e"*llm_limit_control*)
     [ -f "$STUB_DIR/old-target" ] || [ -f "$STUB_DIR/pre-limit-target" ] && exit 1 ;;
   *"cat-file -e"*events_and_library_links*)
@@ -707,7 +710,6 @@ class TestUpdate:
                 " test-worker backup-worker beat sftp",
                 "docker image prune -f --filter label=com.docker.compose.project=tracker",
                 "docker image prune -f --filter label=tracker.image=runner",
-                "docker builder prune -f --filter until=168h",
                 "redis-cli DEL maintenance:deploy",
             ],
         )
@@ -1061,6 +1063,28 @@ class TestUpdate:
             "compose up -d" in call and "session-worker" in call for call in _calls(stubs)
         )
 
+    def test_compose_parser_is_prefetched_before_seed(self, stubs: Path, install_dir: Path) -> None:
+        result = _update(stubs, install_dir)
+        assert result.returncode == 0, result.stdout + result.stderr
+        _assert_in_order(
+            _calls(stubs), [f"docker pull {COMPOSE_RENDER_IMAGE}", "seed_periodic_tasks.py"]
+        )
+
+    @pytest.mark.parametrize("supported", [True, False])
+    def test_registration_matches_worker(
+        self, stubs: Path, install_dir: Path, supported: bool
+    ) -> None:
+        if not supported:
+            (stubs / "pre-image-cleanup-target").touch()
+        result = _update(stubs, install_dir, "--ref", "abc1234")
+        assert result.returncode == 0, result.stdout + result.stderr
+        deleted = any(
+            "DELETE FROM periodic_tasks WHERE name = 'purge_unused_docker_images'" in call
+            for call in _calls(stubs)
+            if "psql" in call
+        )
+        assert deleted is not supported
+
 
 # Чистка диска `deploy/cleanup.sh` после обновления и по таймеру (разделы 20.6, 17).
 _CLEANUP_DOCKER_CALLS = (
@@ -1093,8 +1117,22 @@ class TestUpdateCleanup:
         assert prunes == [
             "docker image prune -f --filter label=com.docker.compose.project=tracker",
             "docker image prune -f --filter label=tracker.image=runner",
-            "docker builder prune -f --filter until=168h",
             *_CLEANUP_DOCKER_CALLS,
+        ]
+
+    @pytest.mark.parametrize("limit", [None, "2GB"])
+    def test_build_cache_cleaned_once(
+        self, stubs: Path, install_dir: Path, limit: str | None
+    ) -> None:
+        prefix = f"export CLEANUP_BUILD_CACHE_MAX_STORAGE={limit}; " if limit else ""
+        result = _run_bash(
+            prefix + f'exec bash "{_INSTALL_SCRIPT}" --update',
+            stubs=stubs,
+            install_dir=install_dir,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert [call for call in _calls(stubs) if call.startswith("docker builder prune")] == [
+            f"docker builder prune -f --keep-storage {limit or '4GB'}"
         ]
 
     def test_prune_failure_keeps_update(self, stubs: Path, install_dir: Path) -> None:
@@ -1103,7 +1141,7 @@ class TestUpdateCleanup:
         result = _update(stubs, install_dir)
 
         assert result.returncode == 0, result.stdout + result.stderr
-        assert "не удалось очистить кеш сборки" in result.stdout
+        assert "не удалось ограничить кеш сборки до 4GB" in result.stdout
         assert "Обновление завершено" in result.stdout
         _assert_in_order(_calls(stubs), ["builder prune", "redis-cli DEL maintenance:deploy"])
 

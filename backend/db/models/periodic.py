@@ -12,6 +12,9 @@ from db.base import Base
 from db.models.enums import PeriodicRunStatus, PeriodicScheduleType
 from db.models.mixins import UUIDPrimaryKeyMixin, pg_enum
 
+DEFAULT_IMAGE_RETENTION_DAYS = 7
+MAX_IMAGE_RETENTION_DAYS = 3650
+
 
 class PeriodicTask(UUIDPrimaryKeyMixin, Base):
     """Расписание периодической задачи (раздел 16.1 ТЗ).
@@ -24,11 +27,22 @@ class PeriodicTask(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "periodic_tasks"
     __table_args__ = (
         sa.CheckConstraint(
+            f"image_retention_days BETWEEN 1 AND {MAX_IMAGE_RETENTION_DAYS}",
+            name="ck_periodic_image_retention_days",
+        ),
+        sa.CheckConstraint(
             "(schedule_type = 'interval' AND interval_seconds IS NOT NULL) "
             "OR (schedule_type = 'crontab' AND crontab_expression IS NOT NULL)",
             name="ck_periodic_tasks_schedule_type_matches_payload",
         ),
     )
+
+    image_retention_days: Mapped[int] = mapped_column(
+        sa.Integer,
+        default=DEFAULT_IMAGE_RETENTION_DAYS,
+        server_default=str(DEFAULT_IMAGE_RETENTION_DAYS),
+    )
+    last_result: Mapped[str | None] = mapped_column(sa.Text)
 
     name: Mapped[str] = mapped_column(sa.String, unique=True)
     display_name: Mapped[str] = mapped_column(sa.String)

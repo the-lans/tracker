@@ -23,7 +23,7 @@ from croniter import croniter
 
 from app_logging.config import get_logger
 from db.models.enums import PeriodicRunStatus, PeriodicScheduleType
-from db.models.periodic import PeriodicTask
+from db.models.periodic import MAX_IMAGE_RETENTION_DAYS, PeriodicTask
 from services.errors import ValidationError
 from services.notifications import NotificationEvent, notify_admins
 
@@ -73,12 +73,21 @@ async def update_periodic_task(
     crontab_expression: str | None,
     is_enabled: bool | None,
     updated_by: uuid.UUID,
+    image_retention_days: int | None = None,
 ) -> PeriodicTask:
     """
     Раздел 15.5, 16.1: расписание меняется из админки без деплоя — Beat
     подхватит его при следующем чтении таблицы. Тип расписания задачи не
     меняется, поэтому применимо только поле её типа.
     """
+    if image_retention_days is not None:
+        if periodic_task.name != "purge_unused_docker_images":
+            raise ValidationError("Срок хранения образов применим только к очистке Docker-образов")
+        if not 1 <= image_retention_days <= MAX_IMAGE_RETENTION_DAYS:
+            raise ValidationError(
+                f"Срок хранения образов — от 1 до {MAX_IMAGE_RETENTION_DAYS} дней"
+            )
+        periodic_task.image_retention_days = image_retention_days
     if interval_seconds is not None:
         if periodic_task.schedule_type is not PeriodicScheduleType.INTERVAL:
             raise ValidationError(
