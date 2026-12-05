@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
@@ -24,6 +24,7 @@ from services import chats
 from services.chat_generation import queue_generation
 from services.chat_history_policy import history_window
 from services.chat_prompts import chat_commands, chat_variables, render_chat_prompt
+from services.chat_titles import MAX_CHAT_TITLE_LENGTH, short_chat_title
 from services.errors import NotFoundError, ValidationError
 from services.slack_delivery import resolve_delivery, send_slack_draft
 from services.slack_events import chat_artifact_dir
@@ -50,7 +51,7 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 class ChatResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
-    title: str
+    title: str = Field(max_length=MAX_CHAT_TITLE_LENGTH)
     hidden: bool = False
     hidden_at: datetime | None = None
     context_started_at: datetime | None = None
@@ -68,6 +69,12 @@ class ChatResponse(BaseModel):
     repository_versions: list[dict[str, str]]
     delivery_status: str | None
     delivery_error: str | None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def limit_title(cls, value: object) -> object:
+        # Сохранённые названия прежних версий нормализуются без изменения данных в GET.
+        return short_chat_title(value) if isinstance(value, str) else value
 
 
 class ReactionResponse(BaseModel):

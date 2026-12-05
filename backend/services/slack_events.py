@@ -18,6 +18,7 @@ from app_logging.config import get_logger
 from clients.slack import SlackClient, SlackError
 from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackConnection
 from services import chat_history_policy
+from services.chat_titles import short_chat_title
 from services.slack_errors import SlackReadIssue, object_unavailable
 from services.slack_message_refs import SEARCH_DATE_OVERLAP, thread_root
 from services.slack_reactions import process_reaction_event, save_reactions
@@ -501,9 +502,9 @@ async def process_event(
             and expired_thread is None
         ):
             return
-        title = (f"Slack {channel}: " + (text if isinstance(text, str) else "Личные сообщения"))[
-            :200
-        ]
+        title = short_chat_title(
+            f"Slack {channel}: " + (text if isinstance(text, str) else "Личные сообщения")
+        )
         values = {
             "id": uuid.uuid4(),
             "user_id": connection.user_id,

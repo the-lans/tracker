@@ -12,6 +12,7 @@ from db.models.chats import Chat, ChatMessage
 from db.models.users import User
 from services.access import get_personal_or_404
 from services.chat_history_policy import allowed_chat, direct_cutoff, visible_message
+from services.chat_titles import short_chat_title
 from services.errors import ConflictError, NotFoundError, ValidationError
 from services.system_settings import get_system_settings
 from services.tracker_day import day_bounds, day_of
@@ -74,7 +75,7 @@ async def set_visibility(db: AsyncSession, *, user: User, chat_id: uuid.UUID, hi
 
 
 async def create_chat(db: AsyncSession, *, user: User, title: str) -> Chat:
-    chat = Chat(id=uuid.uuid4(), user_id=user.id, title=title, draft="")
+    chat = Chat(id=uuid.uuid4(), user_id=user.id, title=short_chat_title(title), draft="")
     db.add(chat)
     await db.commit()
     await db.refresh(chat)

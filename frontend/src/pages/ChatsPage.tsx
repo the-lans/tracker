@@ -172,11 +172,10 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
   );
 }
 
-function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, dockOnMobile, compactComposer }: {
+function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, dockOnMobile }: {
   chatId: string; onVisibilityChange: (id: string, hidden: boolean) => void; visibilityPending: boolean;
   onBack: () => void;
   dockOnMobile: boolean;
-  compactComposer: boolean;
 }) {
   const queryClient = useQueryClient();
   const [fullscreen, setFullscreen] = useState(false);
@@ -355,8 +354,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
           onReset={() => resetContext.mutate()} />}>
       {(resizePosition, getGrowthBudget) => (
       <ComposerPanel className={cn("flex flex-col gap-4 p-3 lg:p-4",
-        docked ? "gap-2 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] [&_textarea]:min-h-16 short:[&_button[data-field-action]]:size-9 [&_button[data-field-action]]:min-w-11 short:[&_button[data-field-action]]:min-w-9" : fullscreen ? "gap-2" : "-mx-3 -mb-3 rounded-b-lg lg:-mx-4 lg:-mb-4",
-        docked && compactComposer && "[&_button[data-field-action]]:size-9 [&_button[data-field-action]]:min-w-9")}>
+        docked ? "gap-2 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] [&_textarea]:min-h-16 [&_button[data-field-action]]:min-w-11" : fullscreen ? "gap-2" : "-mx-3 -mb-3 rounded-b-lg lg:-mx-4 lg:-mb-4")}>
       {!chat.data.slack_team_id && (docked ? <ExpandableComposer label="Сообщение собеседника"
         preview={incoming} open={incomingOpen} onOpenChange={(open) => {
           setIncomingOpen(open);
@@ -364,7 +362,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         }}>
         {incomingEditor(resizePosition, getGrowthBudget)}
       </ExpandableComposer> : incomingEditor(resizePosition, getGrowthBudget))}
-      <div className={cn("grid gap-4", docked && "gap-2 short:grid-cols-2 short:[--field-min-height:124px]", docked && compactComposer && "grid-cols-2 [--field-min-height:124px]", fullscreen && "gap-3 lg:grid-cols-2 lg:[--field-min-height:148px] lg:short:[--field-min-height:124px]")}>
+      <div className={cn("grid grid-cols-1 gap-4", docked && "grid-cols-1 gap-2", fullscreen && "gap-3 lg:grid-cols-2 lg:[--field-min-height:148px] lg:short:[--field-min-height:124px]")}>
       <div className="flex min-w-0 flex-col gap-2">
       <ExpandableComposer label="Промт для ответа" preview={prompt} open={promptOpen} onOpenChange={(open) => { setPromptOpen(open); if (open && docked) setIncomingOpen(false); }}
         footer={<button type="button" className="touch-hit inline-flex items-center gap-1 text-caption text-text-3"
@@ -529,7 +527,7 @@ export function ChatsPage() {
               </div>
             </details>
           </Card>
-          {selected ? <div ref={detailRef} className={cn("min-w-0", mobileConversation && "min-h-0 flex-1 bg-bg px-2", listVisible && "hidden md:block")}><ChatDetail key={selected} chatId={selected} onVisibilityChange={changeVisibility} visibilityPending={visibility.isPending} onBack={() => setListVisible(true)} dockOnMobile={mobileConversation} compactComposer={availableHeight !== undefined && availableHeight < 500} /></div> : <Card>
+          {selected ? <div ref={detailRef} className={cn("min-w-0", mobileConversation && "min-h-0 flex-1 bg-bg px-2", listVisible && "hidden md:block")}><ChatDetail key={selected} chatId={selected} onVisibilityChange={changeVisibility} visibilityPending={visibility.isPending} onBack={() => setListVisible(true)} dockOnMobile={mobileConversation} /></div> : <Card>
             <EmptyState icon={MessagesSquare} title="Выберите чат"
               hint="Выберите личную переписку или обсуждение в канале из списка." />
           </Card>}

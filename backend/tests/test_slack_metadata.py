@@ -3,14 +3,14 @@
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.slack import SlackError, SlackIdentity
+from clients.slack import SlackClient, SlackError, SlackIdentity
 from db.models.chats import Chat, ChatMessage, SlackConnection, SlackEvent, SlackMetadata
 from db.models.users import User
 from services.crypto import encrypt
@@ -275,3 +275,27 @@ async def test_mentions_and_own_profile_are_readable(
     assert {item["user_id"] for item in candidates} == {"U1", "U2", "U3"}
     assert profile["display_name"] == "Иван Петров"
     assert profile["avatar_url"] == "https://avatars.slack-edge.com/avatar.png"
+
+
+class TestChatTitleLength:
+    async def test_direct_and_thread(self, db_session: AsyncSession, current_user: User) -> None:
+        connection, direct, thread = await make_chats(db_session, current_user)
+        content = "Длинная тема " + "я" * 400
+        root = await db_session.scalar(
+            sa.select(ChatMessage).where(
+                ChatMessage.chat_id == thread.id, ChatMessage.slack_ts == thread.slack_thread_ts
+            )
+        )
+        assert root is not None
+        root.content = content
+        await db_session.commit()
+        client = MetadataClient()
+        client.name = "я" * 200
+        await refresh_chat_metadata(db_session, cast(SlackClient, client), connection=connection)
+        await db_session.commit()
+        await db_session.refresh(direct)
+        await db_session.refresh(thread)
+        assert direct.title == "я" * 162 + "..."
+        assert thread.title == ("#разработка: " + content)[:162] + "..."
+        await db_session.refresh(root)
+        assert root.content == content

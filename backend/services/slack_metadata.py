@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app_logging.config import get_logger
 from clients.slack import SlackClient, SlackError
 from db.models.chats import Chat, ChatMessage, SlackConnection, SlackMetadata
+from services.chat_titles import short_chat_title
 from services.slack_emoji import refresh_emoji_catalog
 from services.slack_urls import slack_image_url
 
@@ -225,12 +226,13 @@ async def refresh_chat_metadata(
             title = direct_name or (
                 "Личная переписка" if chat.slack_channel_type == "mpim" else chat.slack_channel_id
             )
-        if title[:200] != chat.title:
+        title = short_chat_title(title)
+        if title != chat.title:
             # Получение имени не должно поднимать старый чат в списке активности.
             await db.execute(
                 sa.update(Chat)
                 .where(Chat.id == chat.id)
-                .values(title=title[:200], updated_at=Chat.updated_at)
+                .values(title=title, updated_at=Chat.updated_at)
             )
 
     await refresh_emoji_catalog(db, client, connection=connection)
