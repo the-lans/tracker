@@ -158,6 +158,8 @@ async def list_chats(
             update={"last_message_at": timestamps[chat.id]}
         )
         for chat in items
+        # Уборщик мог удалить чат после первой выборки списка.
+        if chat.id in timestamps
     ]
 
 
