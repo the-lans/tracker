@@ -4,14 +4,14 @@
 
 from pydantic import BaseModel, Field, SecretStr
 
-from services.deploy_settings import MAX_CHANNEL_LENGTH
+from clients.telegram import MAX_RECIPIENT_LENGTH
 from services.deploy_templates import DEFAULT_TEMPLATES, MAX_TEMPLATE_LENGTH
 
 
 class DeployTelegramBody(BaseModel):
     enabled: bool = False
     waiting_enabled: bool = True
-    channel: str | None = Field(default=None, max_length=MAX_CHANNEL_LENGTH)
+    channel: str | None = Field(default=None, max_length=MAX_RECIPIENT_LENGTH)
     templates: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_TEMPLATES))
 
 
@@ -22,6 +22,11 @@ class DeployTelegramUpdate(DeployTelegramBody):
 
 class DeployTelegramResponse(DeployTelegramBody):
     token_set: bool
+    bot_username: str | None = None
+    chat_username: str | None = None
+    bot_url: str | None = None
+    binding_url: str | None = None
+    linked: bool = False
 
 
 class PreviewBody(BaseModel):

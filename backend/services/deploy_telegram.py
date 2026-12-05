@@ -6,8 +6,8 @@ import asyncio
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.telegram import TelegramClient, TelegramError
-from services.crypto import DecryptionError, decrypt
+from clients.telegram import TelegramError
+from services.deploy_telegram_binding import saved_client
 from services.deploy_templates import VARIABLES, render_template
 from services.errors import ExternalServiceError, ValidationError
 from services.system_settings import get_system_settings
@@ -25,14 +25,12 @@ async def send_test_message(db_session: AsyncSession, *, template: str) -> None:
     settings = await get_system_settings(db_session)
     channel = settings.deploy_telegram_channel
     encrypted = settings.deploy_telegram_token_encrypted
+    if not channel and settings.deploy_telegram_bot_username:
+        raise ValidationError("Сначала привяжите личный чат к боту по ссылке в настройках")
     if not channel or not encrypted:
         raise ValidationError("Сначала сохраните токен бота и канал получателя")
-    try:
-        token = decrypt(encrypted)
-    except DecryptionError:
-        raise ValidationError("Не удалось прочитать токен бота. Сохраните его заново") from None
     # Проверка разрешена и при выключенных автоматических уведомлениях.
-    client = TelegramClient(token)
+    client = saved_client(settings)
     try:
         await asyncio.to_thread(client.send_message, channel, message)
     except TelegramError as exc:

@@ -11,6 +11,8 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -117,7 +119,7 @@ class TestMigrations:
         tmp_path: Path,
     ) -> None:
 
-        run_alembic(scratch_database, "upgrade", "head")
+        run_alembic(scratch_database, "upgrade", "fa1050000001")
         root = tmp_path / "server"
         root.mkdir()
         # Фикстура прежней версии не зависит от refs, истории или глубины checkout.
@@ -131,7 +133,14 @@ class TestMigrations:
             )
         shutil.copy2(ROOT / ".gitignore", root / ".gitignore")
         migration = "alembic/versions/fa1050000001_deploy_telegram.py"
-        (root / migration).unlink()
+        scripts = ScriptDirectory.from_config(Config(str(ROOT / "backend/alembic.ini")))
+        previous_versions = {
+            Path(revision.path).name
+            for revision in scripts.walk_revisions(base="base", head="d4a06fd8e70b")
+        }
+        for path in (root / "alembic/versions").glob("*.py"):
+            if path.name not in previous_versions:
+                path.unlink()
         # Прежняя ORM не знает столбцы Telegram, добавленные этой миграцией.
         model = root / "backend/db/models/settings.py"
         source = model.read_text()

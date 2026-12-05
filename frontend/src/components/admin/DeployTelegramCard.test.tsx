@@ -148,12 +148,12 @@ describe("Проверка доставки Telegram", () => {
     api.respond(`GET ${PATH}`, SETTINGS);
     api.respond(`GET ${PATH}/variables`, {});
     const { user } = renderWithProviders(<DeployTelegramCard />);
-    const channel = await screen.findByLabelText("Канал получателя");
+    const channel = await screen.findByLabelText("Получатель");
     await user.clear(channel);
     await user.type(channel, "@different_channel");
     await user.click(screen.getByRole("button", { name: "Проверить: Начало" }));
     expect(api.mutations()).toHaveLength(0);
-    expect(toasts.error).toHaveBeenCalledWith("Сначала сохраните изменения токена бота и канала получателя");
+    expect(toasts.error).toHaveBeenCalledWith("Сначала сохраните токен и получателя");
   });
 
   test("показывает ошибку доставки", async ({ api, toasts }) => {
@@ -174,7 +174,7 @@ describe("Проверка доставки Telegram", () => {
     await user.type(await screen.findByLabelText("Токен бота — сохранён"), "new-token");
     await user.click(screen.getByRole("button", { name: "Проверить: Начало" }));
     expect(api.mutations()).toHaveLength(0);
-    expect(toasts.error).toHaveBeenCalledWith("Сначала сохраните изменения токена бота и канала получателя");
+    expect(toasts.error).toHaveBeenCalledWith("Сначала сохраните токен и получателя");
   });
 
   test("блокирует повторное нажатие до ответа", async ({ api }) => {
@@ -193,4 +193,81 @@ describe("Проверка доставки Telegram", () => {
     await waitFor(() => expect(button).toBeEnabled());
     expect(api.mutations()).toHaveLength(1);
   });
+});
+
+
+describe("Привязка бота", () => {
+  const botSettings = {
+    ...SETTINGS, channel: "@notify_bot", bot_username: "@notify_bot",
+    bot_url: "https://t.me/notify_bot", binding_url: "https://t.me/notify_bot?start=tracker_once",
+    linked: false, chat_username: null,
+  };
+  test("показывает ссылку со start и сохраняет правки шаблона при привязке", async ({ api, toasts }) => {
+    api.respond(`GET ${PATH}`, botSettings);
+    api.respond(`GET ${PATH}/variables`, {});
+    api.respond(`POST ${PATH}/binding/confirm`, { ...botSettings, linked: true, binding_url: null, chat_username: "tester" });
+    const { user } = renderWithProviders(<DeployTelegramCard />);
+    const link = await screen.findByRole("link", { name: "Открыть бота" });
+    expect(link).toHaveAttribute("href", botSettings.binding_url);
+    const template = screen.getByLabelText("Шаблон: Начало");
+    await user.clear(template);
+    await user.type(template, "Несохранённые правки");
+    await user.click(screen.getByRole("button", { name: "Проверить привязку" }));
+    await screen.findByText("Личный чат привязан: @tester");
+    expect(template).toHaveValue("Несохранённые правки");
+    expect(toasts.success).toHaveBeenCalledWith("Личный чат привязан");
+  });
+  test("не отправляет тест до привязки и не открывает устаревшую ссылку при смене получателя", async ({ api, toasts }) => {
+    api.respond(`GET ${PATH}`, botSettings);
+    api.respond(`GET ${PATH}/variables`, {});
+    const { user } = renderWithProviders(<DeployTelegramCard />);
+    await screen.findByRole("link", { name: "Открыть бота" });
+    await user.click(screen.getByRole("button", { name: "Проверить: Начало" }));
+    expect(api.mutations()).toHaveLength(0);
+    expect(toasts.error).toHaveBeenCalledWith("Сначала привяжите личный чат к боту");
+    await user.type(screen.getByLabelText("Получатель"), "changed");
+    expect(screen.queryByRole("link", { name: "Открыть бота" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Проверить привязку" })).toBeDisabled();
+  });
+  test("открывает бота при истёкшей ссылке и создаёт новый код по кнопке", async ({ api }) => {
+    const expired = { ...botSettings, binding_url: null };
+    api.respond(`GET ${PATH}`, expired);
+    api.respond(`GET ${PATH}/variables`, {});
+    const renewed = { ...botSettings, binding_url: "https://t.me/notify_bot?start=tracker_new" };
+    api.respond(`POST ${PATH}/binding/start`, renewed);
+    const { user } = renderWithProviders(<DeployTelegramCard />);
+    const link = await screen.findByRole("link", { name: "Открыть бота" });
+    expect(link).toHaveAttribute("href", expired.bot_url);
+    expect(screen.getByRole("button", { name: "Проверить привязку" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Обновить ссылку" }));
+    await waitFor(() => expect(link).toHaveAttribute("href", renewed.binding_url));
+    expect(screen.getByRole("button", { name: "Проверить привязку" })).toBeEnabled();
+    expect(api.mutations().map((request) => request.path)).toEqual([`${PATH}/binding/start`]);
+  });
+  test("новая ссылка не стирает правки и не отменяет действующий получатель", async ({ api }) => {
+    const linked = { ...botSettings, linked: true, binding_url: null, chat_username: "tester" };
+    api.respond(`GET ${PATH}`, linked);
+    api.respond(`GET ${PATH}/variables`, {});
+    api.respond(`POST ${PATH}/binding/start`, { ...linked, binding_url: "https://t.me/notify_bot?start=tracker_new" });
+    const { user } = renderWithProviders(<DeployTelegramCard />);
+    const template = await screen.findByLabelText("Шаблон: Начало");
+    await user.clear(template);
+    await user.type(template, "Текущие правки");
+    await user.click(screen.getByRole("button", { name: "Обновить ссылку" }));
+    await waitFor(() => expect(screen.getByRole("link", { name: "Открыть бота" })).toHaveAttribute("href", "https://t.me/notify_bot?start=tracker_new"));
+    expect(template).toHaveValue("Текущие правки");
+    expect(screen.getByText("Личный чат привязан: @tester")).toBeInTheDocument();
+  });
+  test("ошибка обновления ссылки сохраняет прежнюю ссылку", async ({ api, toasts }) => {
+    api.respond(`GET ${PATH}`, botSettings);
+    api.respond(`GET ${PATH}/variables`, {});
+    api.respond(`POST ${PATH}/binding/start`, { error: { status: 502, message: "Ошибка обновления" } });
+    const { user } = renderWithProviders(<DeployTelegramCard />);
+    const link = await screen.findByRole("link", { name: "Открыть бота" });
+    await user.click(screen.getByRole("button", { name: "Обновить ссылку" }));
+    await waitFor(() => expect(toasts.error).toHaveBeenCalledWith("Ошибка обновления"));
+    expect(link).toHaveAttribute("href", botSettings.binding_url);
+    expect(screen.getByRole("button", { name: "Обновить ссылку" })).toBeEnabled();
+  });
+
 });

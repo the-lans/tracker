@@ -14,6 +14,11 @@ interface Settings {
   channel: string | null;
   token_set: boolean;
   templates: Record<string, string>;
+  bot_username?: string | null;
+  chat_username?: string | null;
+  bot_url?: string | null;
+  binding_url?: string | null;
+  linked?: boolean;
 }
 const PATH = "/system-settings/deploy-telegram";
 const KEY = ["deploy-telegram"];
@@ -73,13 +78,34 @@ function SettingsForm({ initial }: { initial: Settings }) {
     onSuccess: () => toast.success("Тестовое сообщение отправлено в Telegram"),
     onError: toastError("Не удалось отправить тестовое сообщение"),
   });
+  const beginBinding = useMutation({
+    mutationFn: () => api.post<Settings>(`${PATH}/binding/start`),
+    onSuccess: (data) => client.setQueryData(KEY, data),
+    onError: toastError("Не удалось создать ссылку"),
+  });
+  const confirmBinding = useMutation({
+    mutationFn: () => api.post<Settings>(`${PATH}/binding/confirm`),
+    onSuccess: (data) => {
+      client.setQueryData(KEY, data);
+      if (data.linked && !data.binding_url) toast.success("Личный чат привязан");
+      else toast.info("Откройте ссылку и нажмите «Старт» в Telegram");
+    },
+    onError: toastError("Не удалось проверить привязку"),
+  });
+  const connectionChanged = Boolean(
+    token.trim() || clearToken || (values.channel ?? "").trim() !== (initial.channel ?? ""),
+  );
   function checkTemplate(kind: string) {
-    if (token.trim() || clearToken || (values.channel ?? "").trim() !== (initial.channel ?? "")) {
-      toast.error("Сначала сохраните изменения токена бота и канала получателя");
+    if (connectionChanged) {
+      toast.error("Сначала сохраните токен и получателя");
       return;
     }
     if (!initial.token_set || !initial.channel) {
-      toast.error("Сначала сохраните токен бота и канал получателя");
+      toast.error("Сначала сохраните токен и получателя");
+      return;
+    }
+    if (initial.bot_username && !initial.linked) {
+      toast.error("Сначала привяжите личный чат к боту");
       return;
     }
     sendTest.mutate(kind);
@@ -92,7 +118,7 @@ function SettingsForm({ initial }: { initial: Settings }) {
   return (
     <form onSubmit={submit}>
       <fieldset
-        disabled={save.isPending || sendTest.isPending}
+        disabled={save.isPending || sendTest.isPending || beginBinding.isPending || confirmBinding.isPending}
         className="flex min-w-0 flex-col gap-3 disabled:opacity-70"
       >
         <Label>
@@ -115,11 +141,11 @@ function SettingsForm({ initial }: { initial: Settings }) {
           />{" "}
           Одно сообщение при ожидании активных сессий
         </Label>
-        <Label htmlFor="deploy-telegram-channel">Канал получателя</Label>
+        <Label htmlFor="deploy-telegram-channel">Получатель</Label>
         <Input
           id="deploy-telegram-channel"
           value={values.channel ?? ""}
-          placeholder="-1001234567890 или @channel"
+          placeholder="ID чата или @имя_бота"
           onChange={(e) => setValues({ ...values, channel: e.target.value })}
         />
         <Label htmlFor="deploy-telegram-token">
@@ -141,16 +167,44 @@ function SettingsForm({ initial }: { initial: Settings }) {
           />{" "}
           Удалить сохранённый токен
         </Label>
-        <p>
-          Бот должен иметь право публиковать сообщения в канале. При выключенной
-          или неполной настройке сообщения не отправляются. Не более трёх
-          сообщений на деплой.
-        </p>
-        <p>
-          «Проверить» отправляет текущий шаблон с демонстрационными данными через
-          сохранённые бот и канал, даже если уведомления выключены. Изменения
-          токена и канала сначала сохраните.
-        </p>
+        <p>ID чата — прямая отправка. Имя бота — привязка личного диалога.</p>
+        {initial.bot_username && (
+          <div className="flex min-w-0 flex-col gap-2 rounded-md border border-border p-3">
+            <p className="break-words">
+              {initial.linked
+                ? `Личный чат привязан${initial.chat_username ? `: @${initial.chat_username}` : ""}`
+                : "Личный чат ещё не привязан"}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              {!connectionChanged && initial.bot_url && (
+                <Button asChild variant="secondary">
+                  <a href={initial.binding_url ?? initial.bot_url} target="_blank" rel="noopener noreferrer">
+                    Открыть бота
+                  </a>
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={connectionChanged || !initial.binding_url}
+                onClick={() => confirmBinding.mutate()}
+              >
+                Проверить привязку
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={connectionChanged || !initial.token_set}
+                onClick={() => beginBinding.mutate()}
+              >
+                Обновить ссылку
+              </Button>
+            </div>
+            <p>Откройте бота и нажмите «Старт», затем проверьте привязку. Ссылка действует 10 минут.</p>
+            {connectionChanged && <p>Сначала сохраните токен и получателя.</p>}
+          </div>
+        )}
+        <p>«Проверить» отправляет тестовое сообщение через сохранённые настройки.</p>
         <details>
           <summary>Переменные и формат шаблонов</summary>
           <p>
