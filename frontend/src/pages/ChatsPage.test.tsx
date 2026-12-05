@@ -577,3 +577,54 @@ test("ошибки и файлы находятся в прокручиваем�
   expect(history.contains(screen.getByRole("textbox", { name: "Промт для ответа" }))).toBe(false);
   expect(history.contains(screen.getByRole("textbox", { name: "Черновик ответа" }))).toBe(false);
 });
+
+
+test("повторяет ошибочный запрос из истории без потери нового промпта и черновика", async ({ api }) => {
+  const failed = { ...chat, generation_status: "failed", generation_error: "Нет связи" };
+  api.respond("GET /chats", [failed]); api.respond("GET /chats/c1", failed);
+  api.respond("GET /chats/c1/messages", [{ id: "failed-request", author: "Я", content: "",
+    local_prompt: "Исходный запрос", local_status: "failed", local_error: "Нет связи", attachments: [] }]);
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("POST /chats/c1/generate", { ...chat, generation_status: "queued" });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  await user.type(screen.getByRole("textbox", { name: "Промт для ответа" }), "Следующее указание");
+  const draft = screen.getByRole("textbox", { name: "Черновик ответа" });
+  await user.clear(draft); await user.type(draft, "Сохранить текст");
+  await user.click(within(screen.getByRole("region", { name: "История сообщений" })).getByRole("button", { name: "Повторить запрос" }));
+  await waitFor(() => expect(api.mutations()).toEqual([{
+    method: "POST", path: "/chats/c1/generate", body: { prompt: "Исходный запрос", mode: "discussion" },
+  }]));
+  expect(screen.getByRole("textbox", { name: "Промт для ответа" })).toHaveValue("Следующее указание");
+  expect(draft).toHaveValue("Сохранить текст");
+});
+
+
+test.for([
+  { generation_status: "running", delivery_status: null },
+  { generation_status: "idle", delivery_status: "unknown" },
+  { generation_status: "idle", delivery_status: "sending" },
+])("не повторяет обсуждение при занятой генерации или неясной отправке: $generation_status/$delivery_status", async (state, { api }) => {
+  const busyChat = { ...chat, ...state };
+  api.respond("GET /chats", [busyChat]); api.respond("GET /chats/c1", busyChat);
+  api.respond("GET /chats/c1/messages", [{ id: "failed-request", author: "Я", content: "",
+    local_prompt: "Исходный запрос", local_status: "failed", local_error: "Нет связи", attachments: [] }]);
+  api.respond("GET /chats/c1/outputs", []);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  expect(await screen.findByRole("button", { name: "Повторить запрос" })).toBeDisabled();
+  expect(api.mutations()).toEqual([]);
+});
+
+
+test("показывает ожидание лимита в истории и сохраняет запрос без повторного запуска", async ({ api }) => {
+  const waiting = { ...chat, generation_status: "awaiting_limit" };
+  api.respond("GET /chats", [waiting]); api.respond("GET /chats/c1", waiting);
+  api.respond("GET /chats/c1/messages", []); api.respond("GET /chats/c1/outputs", []);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  const history = screen.getByRole("region", { name: "История сообщений" });
+  expect(within(history).getByRole("status")).toHaveTextContent("Запрос продолжится автоматически");
+  expect(api.mutations()).toEqual([]);
+});

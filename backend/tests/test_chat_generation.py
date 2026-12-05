@@ -1,12 +1,15 @@
-"""Генерация: сохранность черновика, фиксация версии и продолжение сессии."""
+"""
+Генерация: сохранность черновика, фиксация версии и продолжение сессии.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,7 +31,7 @@ from services.chats import create_chat, list_messages
 from services.chats import reset_context as reset_chat_context
 from services.ci_turn_gate import reservation_key
 from services.crypto import encrypt
-from services.errors import ServiceUnavailableError
+from services.errors import ServiceUnavailableError, ValidationError
 from services.llm_account_choice import LlmLimitWaitError
 from services.llm_routing import TurnRoute
 from services.maintenance import MAINTENANCE_KEY
@@ -176,14 +179,7 @@ async def test_limit_wait_preserves_draft_and_schedules_retry(
     assert chat.generation_status == "awaiting_limit" and chat.draft == "Старый ответ"
 
 
-@pytest.mark.parametrize("prompt", ["", "Ответь"])
-@pytest.mark.parametrize("fails", [False, True])
-@pytest.mark.parametrize("overridden", [False, True])
-@pytest.mark.parametrize("discussion", [False, True])
-@pytest.mark.parametrize(
-    ("reset_context", "fresh_session"), [(False, False), (False, True), (True, False)]
-)
-async def test_generation_result_and_previous_draft(
+async def _check_generation(
     *,
     prompt: str,
     fails: bool,
@@ -196,8 +192,11 @@ async def test_generation_result_and_previous_draft(
     current_user: User,
     redis_client: Redis,
     monkeypatch: pytest.MonkeyPatch,
+    account_error: str | None = None,
+    failover_outcome: str = "success",
 ) -> None:
     account = await make_llm_account(db_session, owner_id=current_user.id)
+    backup = await make_llm_account(db_session, owner_id=current_user.id) if account_error else None
     chat = Chat(
         id=uuid.uuid4(),
         user_id=current_user.id,
@@ -311,7 +310,19 @@ async def test_generation_result_and_previous_draft(
             observed["workspace_open"] = False
 
     async def route(*args: Any, **kwargs: Any) -> TurnRoute:
-        return TurnRoute(account.id, "prefix", "model", ReasoningEffort.LOW, ReasoningEffort.LOW)
+        observed["route_calls"] = observed.get("route_calls", 0) + 1
+        if account_error and observed["route_calls"] > 1:
+            assert observed["disconnected"]
+            if failover_outcome == "wait":
+                raise LlmLimitWaitError(datetime.now(UTC) + timedelta(minutes=5))
+            if failover_outcome == "unavailable":
+                raise ValidationError("Нет доступного LLM-аккаунта с моделью для чата")
+        selected = (
+            backup
+            if failover_outcome != "same" and backup is not None and observed["route_calls"] > 1
+            else account
+        )
+        return TurnRoute(selected.id, "prefix", "model", ReasoningEffort.LOW, ReasoningEffort.LOW)
 
     async def cli_env(**kwargs: Any) -> tuple[dict[str, str], Path, Path, Path]:
         return {}, tmp_path, tmp_path, tmp_path
@@ -329,6 +340,9 @@ async def test_generation_result_and_previous_draft(
 
         async def send_and_collect_text(self, prompt: str) -> Any:
             observed["prompt"] = prompt
+            observed["turns"] = observed.get("turns", 0) + 1
+            if account_error and observed["turns"] == 1:
+                return SimpleNamespace(is_error=True, text="", assistant_error=account_error)
             if fails:
                 raise RuntimeError("failure")
             return SimpleNamespace(is_error=False, text="Новый ответ", session_id="new-session")
@@ -354,10 +368,32 @@ async def test_generation_result_and_previous_draft(
     monkeypatch.setattr(chat_generation, "build_claude_agent_options", options)
     monkeypatch.setattr(chat_generation, "chat_config_dir", lambda _: tmp_path)
     monkeypatch.setattr(chat_generation, "ensure_history_retention", lambda *args, **kwargs: None)
-    assert await chat_generation.execute_generation(chat.id, generation_id) is None
+    retry_at = await chat_generation.execute_generation(chat.id, generation_id)
     await db_session.refresh(chat)
+    if failover_outcome != "success":
+        waiting = failover_outcome == "wait"
+        assert (retry_at is not None) is waiting
+        assert chat.generation_status == ("awaiting_limit" if waiting else "failed")
+        assert chat.draft == "Старый ответ"
+        assert chat.generation_id == generation_id
+        assert chat.generation_input_encrypted is not None
+        assert observed["turns"] == 1
+        row = await db_session.get(ChatMessage, generation_id, populate_existing=True)
+        assert row is not None
+        assert row.local_status == ("awaiting_limit" if waiting else "failed")
+        assert observed["workspace_open"] is False
+        assert await redis_client.get(reservation_key(current_user.id, generation_id)) is None
+        return
+    assert retry_at is None
     assert observed["resume"] == (None if reset_context or fresh_session else "old-session")
     assert observed["workspace_open"] is False
+    if backup is not None:
+        await db_session.refresh(account)
+        assert account.status.value == (
+            "login_required" if account_error == "authentication_failed" else "rate_limited"
+        )
+        assert observed["turns"] == 2
+        assert chat.llm_account_id == backup.id
     expected_system = (
         ("Новые стартовые правила чата" if overridden else prompt_text("system.chat"))
         if reset_context or fresh_session
@@ -440,3 +476,88 @@ async def test_lost_worker_marks_local_discussion_failed(
     await db_session.refresh(chat)
     assert row.local_status == "failed" and row.local_error
     assert chat.generation_status == "failed" and chat.draft == ""
+
+
+GenerationCheck = Callable[..., Awaitable[None]]
+
+
+@pytest.fixture
+def generation_check(
+    tmp_path: Path,
+    db_session: AsyncSession,
+    current_user: User,
+    redis_client: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> GenerationCheck:
+    return partial(
+        _check_generation,
+        tmp_path=tmp_path,
+        db_session=db_session,
+        current_user=current_user,
+        redis_client=redis_client,
+        monkeypatch=monkeypatch,
+    )
+
+
+class TestChatGeneration:
+    @pytest.mark.parametrize("prompt", ["", "Ответь"])
+    @pytest.mark.parametrize("fails", [False, True])
+    @pytest.mark.parametrize("overridden", [False, True])
+    @pytest.mark.parametrize("discussion", [False, True])
+    @pytest.mark.parametrize(
+        ("reset_context", "fresh_session"), [(False, False), (False, True), (True, False)]
+    )
+    async def test_result(
+        self,
+        *,
+        generation_check: GenerationCheck,
+        prompt: str,
+        fails: bool,
+        overridden: bool,
+        discussion: bool,
+        reset_context: bool,
+        fresh_session: bool,
+    ) -> None:
+        await generation_check(
+            prompt=prompt,
+            fails=fails,
+            overridden=overridden,
+            discussion=discussion,
+            reset_context=reset_context,
+            fresh_session=fresh_session,
+        )
+
+    @pytest.mark.parametrize("account_error", ["authentication_failed", "rate_limit"])
+    @pytest.mark.parametrize("discussion", [False, True])
+    async def test_account_failover(
+        self,
+        generation_check: GenerationCheck,
+        account_error: str,
+        discussion: bool,
+    ) -> None:
+        await generation_check(
+            prompt="Ответь",
+            fails=False,
+            overridden=False,
+            discussion=discussion,
+            reset_context=False,
+            fresh_session=False,
+            account_error=account_error,
+        )
+
+    @pytest.mark.parametrize("failover_outcome", ["wait", "unavailable", "same"])
+    async def test_no_backup(
+        self,
+        generation_check: GenerationCheck,
+        failover_outcome: str,
+    ) -> None:
+        await generation_check(
+            prompt="Ответь",
+            fails=False,
+            overridden=False,
+            discussion=True,
+            reset_context=False,
+            fresh_session=False,
+            account_error="authentication_failed",
+            failover_outcome=failover_outcome,
+        )

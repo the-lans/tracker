@@ -14,6 +14,7 @@ autogenerate (см. ``alembic/env.py``) и для тестовой фиксту�
 
 from __future__ import annotations
 
+from db.models.activity import AgentActivityEvent, AgentActivityJournal, AgentActivityUsage
 from db.models.agent_prompts import AgentPromptOverride
 from db.models.backups import BackupRun
 from db.models.categories import TaskCategory, TaskCategoryLibraryPrompt
@@ -46,6 +47,9 @@ from db.models.users import AllowedEmail, User
 
 __all__ = [
     "DockerImageState",
+    "AgentActivityEvent",
+    "AgentActivityJournal",
+    "AgentActivityUsage",
     "AgentPromptOverride",
     "Chat",
     "ChatMessage",

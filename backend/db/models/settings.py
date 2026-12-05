@@ -17,6 +17,9 @@ from db.models.users import (
 
 # Единственная строка настроек инстанса.
 SYSTEM_SETTINGS_ROW_ID = 1
+DEFAULT_AGENT_ACTIVITY_LIMIT_MB = 512
+MIN_AGENT_ACTIVITY_LIMIT_MB = 1
+MAX_AGENT_ACTIVITY_LIMIT_MB = 1_048_576
 MIN_CHAT_RETENTION_DAYS = 1
 MAX_CHAT_RETENTION_DAYS = 3650
 DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS = 15
@@ -55,7 +58,19 @@ class SystemSettings(Base):
     """
 
     __tablename__ = "system_settings"
+
+    agent_activity_limit_mb: Mapped[int] = mapped_column(
+        sa.Integer,
+        default=DEFAULT_AGENT_ACTIVITY_LIMIT_MB,
+        server_default=str(DEFAULT_AGENT_ACTIVITY_LIMIT_MB),
+    )
+
     __table_args__ = (
+        sa.CheckConstraint(
+            f"agent_activity_limit_mb BETWEEN {MIN_AGENT_ACTIVITY_LIMIT_MB} "
+            f"AND {MAX_AGENT_ACTIVITY_LIMIT_MB}",
+            name="ck_activity_limit_positive",
+        ),
         sa.CheckConstraint(
             "chat_hidden_direct_retention_days BETWEEN "
             f"{MIN_CHAT_RETENTION_DAYS} AND {MAX_CHAT_RETENTION_DAYS}",

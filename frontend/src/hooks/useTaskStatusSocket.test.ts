@@ -1,3 +1,4 @@
+import { QueryObserver } from "@tanstack/react-query";
 import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTaskOutputStream, useTaskStatusSocket } from "@/hooks/useTaskStatusSocket";
@@ -184,4 +185,50 @@ describe("useTaskStatusSocket", () => {
       expect(FakeWebSocket.instances).toHaveLength(2);
     });
   });
+});
+
+it("уведомление активности и переподключение перечитывают только журнал текущей задачи", () => {
+  stubWebSocket();
+  vi.useFakeTimers();
+  try {
+    const { queryClient } = renderSocket();
+    const key = ["agent-activity", "t1", "log1"];
+    const other = ["agent-activity", "t2", "log2"];
+    queryClient.setQueryData(key, { events: [] });
+    queryClient.setQueryData(other, { events: [] });
+    act(() => FakeWebSocket.latest().receive({ type: "activity_changed", node_log_id: "log1", sequence: 12 }));
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(other)?.isInvalidated).toBe(false);
+    queryClient.setQueryData(key, { events: [] });
+    act(() => { FakeWebSocket.latest().drop(1006); vi.advanceTimersByTime(RECONNECT_DELAY_MS); });
+    act(() => FakeWebSocket.latest().open());
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+  } finally { vi.useRealTimers(); }
+});
+
+
+it("частые уведомления не отменяют уже идущую загрузку активности", async () => {
+  stubWebSocket();
+  const { queryClient, unmount } = renderSocket();
+  const key = ["agent-activity", "t1", "log1"];
+  queryClient.setQueryData(key, { sequence: 0 });
+  let finish!: (value: { sequence: number }) => void;
+  let cancelled = 0;
+  const observer = new QueryObserver(queryClient, {
+    queryKey: key,
+    queryFn: ({ signal }) => new Promise<{ sequence: number }>((resolve) => {
+      finish = resolve;
+      signal.addEventListener("abort", () => { cancelled++; });
+    }),
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    for (let sequence = 1; sequence <= 10; sequence++) {
+      act(() => FakeWebSocket.latest().receive({ type: "activity_changed", node_log_id: "log1", sequence }));
+    }
+    act(() => FakeWebSocket.latest().open());
+    expect(cancelled).toBe(0);
+    await act(async () => { finish({ sequence: 10 }); });
+    expect(queryClient.getQueryData(key)).toEqual({ sequence: 10 });
+  } finally { unsubscribe(); unmount(); }
 });

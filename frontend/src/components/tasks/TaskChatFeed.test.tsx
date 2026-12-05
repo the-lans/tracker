@@ -118,3 +118,11 @@ describe("TaskChatFeed", () => {
     expect(screen.getByText("Задача ещё не запускалась")).toBeInTheDocument();
   });
 });
+
+
+test("после ошибки предлагает повтор текущей ноды внутри переписки", async ({ api }) => {
+  const { user } = renderWithProviders(<TaskChatFeed taskId="t1" taskStatus={TaskStatus.FAILED}
+    ownerId="u1" nodeLogs={[]} header={null} />);
+  await user.click(screen.getByRole("button", { name: "Перезапустить с текущей ноды" }));
+  expect(api.mutations()).toEqual([{ method: "POST", path: "/tasks/t1/restart", body: undefined }]);
+});

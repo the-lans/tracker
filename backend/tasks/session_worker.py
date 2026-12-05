@@ -48,6 +48,7 @@ from db.models.users import User
 from db.session import async_session_factory
 from prompts.catalog import PromptTexts, prompt_text
 from services.account_router import TaskAccountRouter
+from services.activity_stream import ActivityPublisher
 from services.agent_prompts import load_prompt_texts
 from services.child_rebase import apply_requested_rebases
 from services.claude_config import (
@@ -1104,6 +1105,7 @@ async def _run_chat(
         make_client(resume_session_id=start_plan.resume_session_id, enable_remote_control=False),
         publication_guard=make_client.publication_guard,
         on_text_delta=build_output_publisher(redis_client, active_node_context),
+        on_activity=ActivityPublisher(redis_client, active_node_context),
         on_abort=active_node_context.cancel_decision_wait,
         on_rate_limit=lane.router.record_rate_limit,
         router=lane.router,
@@ -1558,6 +1560,7 @@ async def _run_claimed_task(
             enable_remote_control=enable_remote_control,
         ),
         on_text_delta=build_output_publisher(redis_client, active_node_context),
+        on_activity=ActivityPublisher(redis_client, active_node_context),
         on_abort=active_node_context.cancel_decision_wait,
         on_rate_limit=lane.router.record_rate_limit,
         router=lane.router,

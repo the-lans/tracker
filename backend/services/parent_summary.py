@@ -39,7 +39,7 @@ from db.models.prompts import TaskManualRequestQueue
 from db.models.tasks import Task, TaskParentSummary
 from prompts.catalog import prompt_text
 from services.llm_account_choice import LlmLimitWaitError
-from services.node_runs import record_turn_route
+from services.node_runs import record_activity_expected, record_turn_route
 from services.nodes.dispatch import execute_llm_node_with_timeout
 from services.task_signal import publish_task_signal, wait_for_task_signal
 from services.task_status import SESSION_ACTIVE_STATUSES
@@ -253,6 +253,9 @@ async def _run_summary_turn(
     )
     node_log.finished_at = datetime.now(UTC)
     node_log.llm_output_text = outcome.llm_output_text
+    if outcome.result_payload is not None and node_log.decision_output_offset is not None:
+        node_log.decision_output_offset = 0
+    record_activity_expected(node_log, claude_session)
     node_log.error_message = outcome.error_message
     record_turn_route(node_log, outcome.route)
     succeeded = outcome.success and bool(outcome.llm_output_text)
@@ -390,6 +393,9 @@ async def deliver_parent_summary(
             boundary=False,
         )
         node_log.llm_output_text = outcome.llm_output_text
+        if outcome.result_payload is not None and node_log.decision_output_offset is not None:
+            node_log.decision_output_offset = 0
+        record_activity_expected(node_log, claude_session)
         node_log.error_message = outcome.error_message
         record_turn_route(node_log, outcome.route)
         node_log.status = NodeLogStatus.SUCCESS if outcome.success else NodeLogStatus.FAILED

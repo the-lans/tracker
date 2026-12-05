@@ -1,3 +1,4 @@
+import { AgentActivity } from "@/components/tasks/AgentActivity";
 import { useState } from "react";
 import { Maximize2 } from "lucide-react";
 import { MessageBubble } from "@/components/tasks/MessageBubble";
@@ -61,14 +62,16 @@ export function NodeLogEntry({
   // Раздел 15.2: служебная реплика помечена источником — один раз, в заголовке записи.
   const source = sourceLabelOf(log);
   const heading = source ? [source, title].filter(Boolean).join(" · ") : (title ?? "Нода пайплайна");
+  const pendingCompletion = isAgentTurn && log.status === NodeLogStatus.SUCCESS && log.llm_output_text === null && log.activity_expected_events == null;
+  const effectiveLog = pendingCompletion && streamedText !== undefined ? { ...log, status: NodeLogStatus.RUNNING } : log;
   const isScript = log.script_stdout !== null || log.script_exit_code !== null;
   const isAwaitingDecision = log.status === NodeLogStatus.AWAITING_DECISION;
   const isSummaryNote =
     log.trigger_type === NodeLogTriggerType.PARENT_SUMMARY && log.llm_output_text === null;
   const userInput =
     !isAwaitingDecision && log.user_input_text ? describeUserInput(log) : null;
-  const { before, after, generating, liveAfterDecision, thinking, keepExpanded } = turnOutputOf(
-    log,
+  const { before, after, generating, liveAfterDecision, keepExpanded } = turnOutputOf(
+    effectiveLog,
     streamedText,
     isAgentTurn,
   );
@@ -110,6 +113,7 @@ export function NodeLogEntry({
         </button>
       </div>
       <NodeOutputSheet
+        taskId={taskId}
         log={log}
         title={heading}
         open={outputOpen}
@@ -133,6 +137,9 @@ export function NodeLogEntry({
           timestamp={injected.started_at}
         />
       ))}
+      {isAgentTurn && (log.status !== NodeLogStatus.SUCCESS || pendingCompletion) && (
+        <AgentActivity taskId={taskId} nodeLogId={log.id} status={pendingCompletion ? NodeLogStatus.RUNNING : log.status} />
+      )}
       {showTurnOutput && before && (
         <MessageBubble
           role="llm"
@@ -142,7 +149,6 @@ export function NodeLogEntry({
           timestamp={answerTime}
         />
       )}
-      {thinking && !liveAfterDecision && <MessageBubble role="llm" text="" thinking />}
       {isAwaitingDecision && <DecisionWidget taskId={taskId} log={log} />}
       {!isAwaitingDecision && log.pending_plan_text && log.status === NodeLogStatus.SUCCESS && (
         <MessageBubble role="llm" kind="plan" text={`План принят.\n\n${log.pending_plan_text}`} />
@@ -163,7 +169,6 @@ export function NodeLogEntry({
           timestamp={answerTime}
         />
       )}
-      {thinking && liveAfterDecision && <MessageBubble role="llm" text="" thinking />}
       {/* Пометка «саммари недоступно» сама объясняет себя — без общей ошибки. */}
       {log.status === NodeLogStatus.FAILED && !isSummaryNote && (
         <MessageBubble

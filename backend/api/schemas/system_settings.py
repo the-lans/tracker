@@ -12,13 +12,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from api.schemas.common import HTTP_URL_PATTERN, MaxRetries, RetryBaseDelaySeconds, TimeoutSeconds
 from db.models.enums import BackupRunStatus
 from db.models.settings import (
+    DEFAULT_AGENT_ACTIVITY_LIMIT_MB,
     DEFAULT_BACKUP_FOLDER,
     DEFAULT_BACKUP_RETENTION_COUNT,
     DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS,
     DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS,
+    MAX_AGENT_ACTIVITY_LIMIT_MB,
     MAX_BACKUP_RETENTION_COUNT,
     MAX_CHAT_RETENTION_DAYS,
     MAX_LLM_COMPACT_MIN_CONTEXT_CHARS,
+    MIN_AGENT_ACTIVITY_LIMIT_MB,
     MIN_BACKUP_RETENTION_COUNT,
     MIN_CHAT_RETENTION_DAYS,
 )
@@ -38,6 +41,11 @@ _MAX_BACKUP_FIELD_LENGTH = 255
 
 
 class SystemSettingsBody(BaseModel):
+    agent_activity_limit_mb: int = Field(
+        default=DEFAULT_AGENT_ACTIVITY_LIMIT_MB,
+        ge=MIN_AGENT_ACTIVITY_LIMIT_MB,
+        le=MAX_AGENT_ACTIVITY_LIMIT_MB,
+    )
     model_config = ConfigDict(from_attributes=True)
 
     chat_hidden_direct_retention_days: int = Field(

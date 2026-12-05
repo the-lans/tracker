@@ -83,6 +83,14 @@ describe("NodeLogEntry", () => {
   });
 
   describe("решение пользователя в ответе", () => {
+    test("отдельный финальный ответ SDK расположен после решения при нормализованном смещении", () => {
+      const { container } = renderEntry({
+        ...QUESTION, status: NodeLogStatus.SUCCESS, activity_expected_events: 8,
+        decision_output_offset: 0, llm_output_text: "Финальный ответ", user_input_text: "0",
+      });
+      expectOrder(container, ["main", "Финальный ответ"]);
+    });
+
     test.for([
       { offset: 7, order: ["Уточню.", "main", "Берём базу."] },
       { offset: null, order: ["Уточню.", "Берём базу.", "main"] },
@@ -123,22 +131,24 @@ describe("NodeLogEntry", () => {
 
   describe("поток ответа", () => {
     test.for([
-      { isAgentTurn: true, streamedText: undefined, thinking: true },
-      { isAgentTurn: false, streamedText: undefined, thinking: false },
-      { isAgentTurn: true, streamedText: "Добавляю", thinking: false },
-    ])("ход агента $isAgentTurn, поток «$streamedText» → думает: $thinking", ({ isAgentTurn, streamedText, thinking }) => {
+      { isAgentTurn: true, streamedText: undefined },
+      { isAgentTurn: false, streamedText: undefined },
+      { isAgentTurn: true, streamedText: "Добавляю" },
+    ])("ход агента $isAgentTurn, поток «$streamedText» → блок активности", ({ isAgentTurn, streamedText }) => {
       renderEntry({ status: NodeLogStatus.RUNNING }, { isAgentTurn, streamedText });
 
-      expect(screen.queryByText("думает…") !== null).toBe(thinking);
+      expect(screen.queryByRole("region", { name: "Активность агента" }) !== null).toBe(isAgentTurn);
+      expect(screen.queryByText("думает…")).not.toBeInTheDocument();
     });
 
-    test("после ответа на вопрос агент думает — ниже решения", () => {
+    test("служебный прогресс расположен перед ответом модели", () => {
       const { container } = renderEntry(
         { ...QUESTION, status: NodeLogStatus.RUNNING, user_input_text: "0" },
         { streamedText: "Уточню.", isAgentTurn: true },
       );
 
-      expectOrder(container, ["Уточню.", "main", "думает…"]);
+      expectOrder(container, ["Активность агента", "Уточню.", "main"]);
+      expect(screen.queryByText("думает…")).not.toBeInTheDocument();
     });
 
     test.for([
@@ -421,4 +431,21 @@ describe("NodeLogEntry", () => {
       expectOrder(container, ["ПРОМТ ноды", "ВЛИТОЕ сообщение", "ОТВЕТ модели"]);
     });
   });
+});
+
+
+test("принятие плана до финального ответа не скрывает поток и активность", ({ api }) => {
+  api.respond("GET /tasks/t1/node-logs/log1/activity", {
+    node_log_id: "log1", node_status: NodeLogStatus.RUNNING, state: "available",
+    truncated: false, last_sequence: 0, next_after: 0, has_more: false, events: [],
+  });
+  const view = renderEntry({ id: "log1", status: NodeLogStatus.SUCCESS,
+    llm_output_text: null, pending_plan_text: "План", user_input_text: "accept_default" },
+    { streamedText: "Продолжаю после принятия плана", isAgentTurn: true });
+  expect(screen.getByText("Продолжаю после принятия плана")).toBeInTheDocument();
+  expect(screen.getByLabelText("Активность агента")).toBeInTheDocument();
+  view.rerender(<NodeLogEntry taskId="t1" log={makeNodeLog({ id: "log1", status: NodeLogStatus.SUCCESS,
+    llm_output_text: "Итоговый ответ" })} isAgentTurn />);
+  expect(screen.queryByLabelText("Активность агента")).not.toBeInTheDocument();
+  expect(screen.getByText("Итоговый ответ")).toBeInTheDocument();
 });

@@ -23,6 +23,7 @@ import asyncio
 import dataclasses
 import json
 import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -36,7 +37,13 @@ from claude_agent_sdk import (
     RateLimitInfo,
     ResultMessage,
     StreamEvent,
+    SystemMessage,
+    TaskNotificationMessage,
+    TaskProgressMessage,
+    TaskStartedMessage,
+    TaskUpdatedMessage,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -45,6 +52,8 @@ from claude_agent_sdk import (
 from app_logging.config import get_logger
 from prompts.catalog import PromptTexts, prompt_text
 from services import agent_metrics
+from services.activity_status import activity_status
+from services.failure_classification import normalize_assistant_error
 from services.twg import TWG_PLUGIN_PATH, twg_enabled
 
 if TYPE_CHECKING:
@@ -414,6 +423,7 @@ class SessionTurnResult:
 
 
 _ABORT_DRAIN_TIMEOUT_SECONDS = 10.0
+_ACTIVITY_CALLBACK_TIMEOUT_SECONDS = 0.01
 
 
 class PublicationGuard(Protocol):
@@ -469,6 +479,7 @@ class ClaudeCodeSession:
         client: ClaudeAgentClientProtocol,
         *,
         on_text_delta: TextDeltaHandler | None = None,
+        on_activity: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_abort: AbortHandler | None = None,
         on_rate_limit: RateLimitHandler | None = None,
         router: TurnRouter | None = None,
@@ -478,6 +489,8 @@ class ClaudeCodeSession:
         self._client = client
         self._prompt_texts: PromptTexts = dict(getattr(client, "prompt_texts", {}))
         self._on_text_delta = on_text_delta
+        self._on_activity = on_activity
+        self._activity_tasks: dict[str, str] = {}
         self._on_abort = on_abort
         self._on_rate_limit = on_rate_limit
         self._router = router
@@ -560,7 +573,10 @@ class ClaudeCodeSession:
     async def disconnect(self) -> None:
         async with self._lock:
             started_at = time.monotonic()
-            await self._client.disconnect()
+            try:
+                await self._client.disconnect()
+            finally:
+                await self.drain_activity()
             if self._runs_cli:
                 logger.info(
                     "session_disconnected",
@@ -832,6 +848,7 @@ class ClaudeCodeSession:
                 async for message in self._client.receive_response():
                     # Раздел 7.4: любое событие хода — активность, от неё идёт таймаут ноды.
                     progress.mark_activity(time.monotonic(), self.user_wait_clock.waited_seconds())
+                    await self._observe_activity(message)
                     await self._note_taken_injection(message)
                     if first_event_at is None:
                         first_event_at = time.monotonic()
@@ -910,6 +927,7 @@ class ClaudeCodeSession:
                     if isinstance(message, ResultMessage):
                         result = message
             except ClaudeSDKError:
+                await self._finish_interrupted_activity("failed")
                 # Процесс CLI упал посреди хода: хвоста ответа уже не будет, и
                 # `abort_turn` не должен ждать его у нового процесса (раздел 17.3).
                 # Отмена корутины (остановка, таймаут) флаг не трогает — после
@@ -934,6 +952,7 @@ class ClaudeCodeSession:
                 )
                 raise
             except asyncio.CancelledError:
+                await self._finish_interrupted_activity("stopped")
                 self._injectable = False
                 logger.info(
                     "session_query_finished",
@@ -962,6 +981,7 @@ class ClaudeCodeSession:
                 error_message = "Сессия завершила приём сообщений без ResultMessage"
                 raise RuntimeError(error_message)
             self._session_id = result.session_id
+            assistant_error = normalize_assistant_error(assistant_error, result)
             logger.info(
                 "session_query_finished",
                 is_error=result.is_error,
@@ -984,7 +1004,11 @@ class ClaudeCodeSession:
             if result.is_error and route is not None and self._router is not None:
                 account_transient = await self._router.report_error(route, assistant_error)
             return SessionTurnResult(
-                text=_join_text_blocks(text_parts),
+                text=(
+                    result.result
+                    if result.result is not None and not result.is_error
+                    else _join_text_blocks(text_parts)
+                ),
                 result=result,
                 assistant_error=assistant_error,
                 route=route,
@@ -1064,6 +1088,7 @@ class ClaudeCodeSession:
             return False
         self._session_id = result.session_id
         if result.is_error:
+            assistant_error = normalize_assistant_error(assistant_error, result)
             logger.warning("session_compaction_failed", assistant_error=assistant_error)
             await self._router.report_error(route, assistant_error)
             return False
@@ -1080,6 +1105,168 @@ class ClaudeCodeSession:
             if isinstance(message, ResultMessage):
                 result = message
         return result, assistant_error
+
+    def activity_expected_events(self, node_id: uuid.UUID) -> int | None:
+        getter = getattr(self._on_activity, "expected_events", None)
+        value = getter(node_id) if getter is not None else None
+        return value if isinstance(value, int) else None
+
+    async def drain_activity(self) -> None:
+        drain = getattr(self._on_activity, "drain", None)
+        if drain is not None:
+            await drain()
+
+    async def _emit_activity(self, event: dict[str, Any]) -> None:
+        if self._on_activity is not None:
+            try:
+                async with asyncio.timeout(_ACTIVITY_CALLBACK_TIMEOUT_SECONDS):
+                    await self._on_activity(event)
+            except Exception:
+                logger.warning("activity_callback_failed")
+
+    async def _finish_interrupted_activity(self, status: str) -> None:
+        if self._turn_pending_stream:
+            await self._emit_activity(
+                {
+                    "kind": "text",
+                    "event_id": str(uuid.uuid4()),
+                    "summary": "Текст до прерывания",
+                    "details": "".join(self._turn_pending_stream),
+                }
+            )
+        await self._emit_activity(
+            {
+                "kind": "turn_end",
+                "event_id": str(uuid.uuid4()),
+                "summary": "Выполнение прервано",
+                "status": status,
+                "details_truncated": status == "failed",
+            }
+        )
+
+    async def _observe_activity(self, message: Any) -> None:
+        if self._on_activity is None:
+            return
+        if isinstance(message, StreamEvent):
+            return  # Полные блоки ниже не разрезают секреты между пакетами.
+        if isinstance(message, SystemMessage):
+            summary = activity_status(message.subtype, message.data)
+            if summary is not None:
+                await self._emit_activity(
+                    {
+                        "kind": "status",
+                        "event_id": str(uuid.uuid4()),
+                        "summary": summary,
+                    }
+                )
+        await self._observe_background_activity(message)
+        if isinstance(message, AssistantMessage):
+            await self._observe_assistant_activity(message)
+        if isinstance(message, UserMessage):
+            await self._observe_tool_results(message)
+        if isinstance(message, ResultMessage):
+            await self._emit_activity(
+                {
+                    "kind": "turn_end",
+                    "event_id": str(uuid.uuid4()),
+                    "summary": "Ход завершён",
+                    "status": "failed" if message.is_error else "success",
+                }
+            )
+
+    async def _observe_background_activity(self, message: Any) -> None:
+        status: str
+        if isinstance(message, TaskStartedMessage | TaskProgressMessage | TaskNotificationMessage):
+            tool_id = message.tool_use_id or self._activity_tasks.get(
+                message.task_id, message.task_id
+            )
+            self._activity_tasks[message.task_id] = tool_id
+            if isinstance(message, TaskNotificationMessage):
+                status = "success" if message.status == "completed" else message.status
+                details = message.summary
+            else:
+                status = "running"
+                details = message.description
+            await self._emit_activity(
+                {
+                    "kind": "tool_progress",
+                    "event_id": message.uuid,
+                    "tool_call_id": tool_id,
+                    "summary": "Работа фоновой операции",
+                    "status": status,
+                    "details": details,
+                }
+            )
+        if isinstance(message, TaskUpdatedMessage) and message.status is not None:
+            tool_id = self._activity_tasks.get(message.task_id, message.task_id)
+            status = {"completed": "success", "killed": "stopped"}.get(
+                message.status, message.status
+            )
+            await self._emit_activity(
+                {
+                    "kind": "tool_progress",
+                    "event_id": message.uuid or str(uuid.uuid4()),
+                    "tool_call_id": tool_id,
+                    "summary": "Работа фоновой операции",
+                    "status": status,
+                }
+            )
+
+    async def _observe_assistant_activity(self, message: AssistantMessage) -> None:
+        parent = message.parent_tool_use_id
+        for index, block in enumerate(message.content):
+            block_id = f"{message.uuid or message.message_id or uuid.uuid4()}:{index}"
+            if isinstance(block, ToolUseBlock):
+                await self._emit_activity(
+                    {
+                        "kind": "tool_start",
+                        "event_id": block.id,
+                        "tool_call_id": block.id,
+                        "parent_id": parent,
+                        "summary": block.name,
+                        "status": "running",
+                        "details": block.input,
+                    }
+                )
+            elif isinstance(block, ThinkingBlock):
+                await self._emit_activity(
+                    {
+                        "kind": "thinking",
+                        "event_id": block_id,
+                        "parent_id": parent,
+                        "summary": "Рассуждения",
+                        "details": block.thinking,
+                    }
+                )
+            elif isinstance(block, TextBlock):
+                # Корневой текст уже поступает дельтами; полные сообщения нужны и
+                # провайдерам без дельт, и субагентам, чьи дельты SDK не передаёт.
+                await self._emit_activity(
+                    {
+                        "kind": "text",
+                        "event_id": block_id,
+                        "parent_id": parent,
+                        "summary": "Промежуточный текст",
+                        "details": block.text,
+                    }
+                )
+
+    async def _observe_tool_results(self, message: UserMessage) -> None:
+        if isinstance(message.content, list):
+            for block in message.content:
+                if isinstance(block, ToolResultBlock):
+                    await self._emit_activity(
+                        {
+                            "kind": "tool_finish",
+                            "event_id": block.tool_use_id,
+                            "tool_call_id": block.tool_use_id,
+                            "summary": "Ошибка инструмента"
+                            if block.is_error
+                            else "Действие завершено",
+                            "status": "failed" if block.is_error else "success",
+                            "details": block.content,
+                        }
+                    )
 
     async def _forward_text_delta(self, message: StreamEvent) -> None:
         # Копится всегда, даже без получателя потока: это буфер для остановки.

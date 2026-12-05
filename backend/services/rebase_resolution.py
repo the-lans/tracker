@@ -169,7 +169,7 @@ async def resolve_rebase_conflict(
     still_outdated = await find_outdated_repositories(db_session, task=task, workspace=workspace)
     resolved = outcome.success and not still_outdated
 
-    apply_node_outcome(node_log, outcome, success=resolved)
+    apply_node_outcome(node_log, outcome, success=resolved, claude_session=claude_session)
     await db_session.commit()
     if resolved:
         await _clear_conflict_marks(db_session, task)

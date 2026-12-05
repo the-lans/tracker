@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -389,3 +390,43 @@ class TestSessionLifecycle:
             ]
             == 0
         )
+
+
+class TestActivitySocket:
+    async def test_output_channel(self, redis_client: Redis) -> None:
+
+        task_id, node_log_id = uuid.uuid4(), uuid.uuid4()
+        subscribed = asyncio.Event()
+        received = asyncio.Event()
+        sent: list[dict[str, Any]] = []
+
+        async def fetch_state(_task_id: uuid.UUID) -> TaskState:
+            subscribed.set()
+            return TaskState(TaskStatus.IN_PROGRESS)
+
+        async def send(payload: dict[str, Any]) -> None:
+            sent.append(payload)
+            if payload["type"] == "activity_changed":
+                received.set()
+
+        streaming = asyncio.create_task(
+            stream_task_events(
+                send,
+                task_id=task_id,
+                redis_client=redis_client,
+                fetch_state=fetch_state,
+            )
+        )
+        try:
+            await asyncio.wait_for(subscribed.wait(), timeout=5)
+            notification = {
+                "type": "activity_changed",
+                "node_log_id": str(node_log_id),
+                "sequence": 12,
+            }
+            await redis_client.publish(output_channel_name(task_id), json.dumps(notification))
+            await asyncio.wait_for(received.wait(), timeout=5)
+            assert sent[-1] == notification
+        finally:
+            streaming.cancel()
+            await asyncio.gather(streaming, return_exceptions=True)

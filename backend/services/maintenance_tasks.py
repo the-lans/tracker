@@ -31,6 +31,7 @@ import httpx
 import sqlalchemy as sa
 
 from app_logging.config import get_logger
+from db.models.activity import AgentActivityJournal
 from db.models.enums import TaskStatus
 from db.models.logs import NodeLog
 from db.models.mcp import McpServer
@@ -316,6 +317,12 @@ async def find_node_logs_eligible_for_rotation(
             # прогон прежних записей не читает.
             Task.status.in_((TaskStatus.DONE, TaskStatus.ARCHIVED)),
             NodeLog.started_at < cutoff,
+            ~sa.exists(
+                sa.select(AgentActivityJournal.node_log_id).where(
+                    AgentActivityJournal.node_log_id == NodeLog.id,
+                    AgentActivityJournal.deleted.is_(False),
+                )
+            ),
         )
         .order_by(NodeLog.started_at, NodeLog.id)
         .limit(limit)

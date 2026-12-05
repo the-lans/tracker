@@ -496,6 +496,7 @@ export interface PendingOption {
 }
 
 export interface NodeLog {
+  activity_expected_events: number | null;
   command_name?: string | null;
   command_revision?: number | null;
   id: string;
@@ -665,6 +666,7 @@ export interface TaskChatEvent {
 }
 
 export type TaskSocketEvent =
+  | { type: "activity_changed"; node_log_id: string; sequence: number }
   | TaskStatusEvent
   | TaskOutputDeltaEvent
   | TaskLlmAccountEvent
@@ -1032,6 +1034,7 @@ export interface ActiveCeleryTask {
 
 /** Раздел 15.5: значения по умолчанию для новых нод. */
 export interface SystemSettings {
+  agent_activity_limit_mb: number;
   chat_hidden_direct_retention_days: number;
   chat_hidden_thread_retention_days: number;
   default_timeout_seconds: number;

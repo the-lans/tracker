@@ -152,6 +152,13 @@ _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
         _HOUR,
     ),
     (
+        "cleanup_agent_activity",
+        "Очистка активности агента",
+        "Удаляет старейшие журналы завершённых ходов при превышении общего лимита",
+        "tasks.periodic.cleanup_agent_activity",
+        5 * _MINUTE,
+    ),
+    (
         "purge_old_app_logs",
         "Очистка журнала приложения",
         "Удаляет записи app_logs старше срока из системных настроек (по умолчанию 30 дней)",

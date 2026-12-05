@@ -23,10 +23,12 @@ from api.schemas import (
     IntegrationsUpdateRequest,
     SystemSettingsBody,
 )
+from db.models.activity import AgentActivityUsage
 from db.models.enums import BackupRunKind
 from db.models.settings import SystemSettings
 from db.models.users import User
 from db.session import get_session
+from services.agent_activity import MB, USAGE_ROW_ID
 from services.backup.runs import latest_run
 from services.backup.settings import (
     BackupSettingsUpdate,
@@ -139,3 +141,17 @@ async def check_backup_settings(
 ) -> BackupConnectionCheckResponse:
     check = await check_backup_connection(db_session)
     return BackupConnectionCheckResponse(ok=check.ok, message=check.message)
+
+
+@router.get("/agent-activity-usage")
+async def read_agent_activity_usage(
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(require_admin)],
+) -> dict[str, int]:
+
+    settings = await get_system_settings(db_session)
+    usage = await db_session.get(AgentActivityUsage, USAGE_ROW_ID)
+    return {
+        "payload_bytes": usage.payload_bytes if usage else 0,
+        "limit_bytes": settings.agent_activity_limit_mb * MB,
+    }

@@ -28,6 +28,9 @@ class NodeLog(UUIDPrimaryKeyMixin, Base):
 
     __tablename__ = "node_logs"
 
+    # Число событий SDK во всех фазах завершённого шага; NULL у старых записей.
+    activity_expected_events: Mapped[int | None] = mapped_column(sa.BigInteger)
+
     command_name: Mapped[str | None] = mapped_column(sa.String(64))
     command_revision: Mapped[int | None] = mapped_column(sa.Integer)
     task_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("tasks.id"))

@@ -13,7 +13,6 @@ const Button = {
   PAUSE: "Приостановить",
   RESUME: "Продолжить",
   STOP: "Остановить",
-  RESTART: "Перезапустить с текущей ноды",
   CLEAR_CONTEXT: "Очистить контекст",
   CLEANUP: "Очистить репозитории",
   DUPLICATE: "Дублировать",
@@ -46,7 +45,7 @@ describe("TaskControlButtons", () => {
       { status: TaskStatus.AWAITING_LIMIT, expected: [Button.STOP] },
       {
         status: TaskStatus.FAILED,
-        expected: [Button.RESTART, Button.CLEAR_CONTEXT, Button.CLEANUP],
+        expected: [Button.CLEAR_CONTEXT, Button.CLEANUP],
       },
       { status: TaskStatus.DONE, expected: [Button.CLEANUP, Button.DUPLICATE] },
     ])("$status", ({ status, expected }) => {
@@ -112,7 +111,6 @@ describe("TaskControlButtons", () => {
       { status: TaskStatus.QUEUED, button: Button.CANCEL, action: "cancel" },
       { status: TaskStatus.IN_PROGRESS, button: Button.PAUSE, action: "pause" },
       { status: TaskStatus.PAUSED, button: Button.RESUME, action: "resume" },
-      { status: TaskStatus.FAILED, button: Button.RESTART, action: "restart" },
     ])("$status: «$button» → POST /$action", async ({ status, button, action }, { api }) => {
       const { user } = renderButtons({ status });
 
