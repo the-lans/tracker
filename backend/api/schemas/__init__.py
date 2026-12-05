@@ -166,6 +166,9 @@ from api.schemas.tasks import (
 from api.schemas.twg import TwgConnectionRequest, TwgConnectionResponse
 
 __all__ = [
+    "DeployTelegramUpdate",
+    "DeployTelegramResponse",
+    "PreviewBody",
     "TwgConnectionRequest",
     "TwgConnectionResponse",
     "CredentialCheckRequest",
@@ -305,3 +308,9 @@ __all__ = [
     "ProxyCredentialResponse",
     "ProxyStateResponse",
 ]
+
+from api.schemas.deploy_notifications import (
+    DeployTelegramResponse,
+    DeployTelegramUpdate,
+    PreviewBody,
+)

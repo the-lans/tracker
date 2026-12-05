@@ -9,6 +9,11 @@ import { renderWithProviders } from "@/test/renderWithProviders";
 const SETTINGS = makeSystemSettings();
 
 async function renderPanel(api: MockedApi) {
+  api.respond("GET /system-settings/deploy-telegram", {
+    enabled: false, waiting_enabled: true, channel: null, token_set: false,
+    templates: { start: "Начало", waiting: "Ожидание", success: "Успех", failure: "Ошибка" },
+  });
+  api.respond("GET /system-settings/deploy-telegram/variables", {});
   api.respond("GET /system-settings", SETTINGS);
   api.respond("GET /system-settings/integrations", { jira_url: null });
   api.respond("GET /system-settings/backup", makeBackupSettings());

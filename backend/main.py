@@ -18,6 +18,7 @@ from api.auth import router as auth_router
 from api.calendar import router as calendar_router
 from api.chats import router as chats_router
 from api.daily import router as daily_router
+from api.deploy_notifications import router as deploy_notifications_router
 from api.env_variables import router as env_variables_router
 from api.events import router as events_router
 from api.git_credentials import router as git_credentials_router
@@ -103,6 +104,7 @@ app.include_router(periodic_tasks_router)
 app.include_router(app_logs_router)
 app.include_router(monitoring_router)
 app.include_router(system_settings_router)
+app.include_router(deploy_notifications_router)
 app.include_router(agent_prompts_router)
 app.include_router(slack_router)
 app.include_router(push_router)
