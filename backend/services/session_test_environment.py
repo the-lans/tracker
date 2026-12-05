@@ -66,6 +66,7 @@ SERVICE_CPU_LIMIT = "0.5"
 SERVICE_PIDS_LIMIT = "128"
 LOG_MAX_SIZE = "2m"
 LOG_MAX_FILES = "1"
+LOG_COMPRESS = "false"
 DOCKER_MISSING_ERRORS = ("No such", "not found", "is not connected")
 
 
@@ -236,6 +237,8 @@ def prepare_environment(
                     f"max-size={LOG_MAX_SIZE}",
                     "--log-opt",
                     f"max-file={LOG_MAX_FILES}",
+                    "--log-opt",
+                    f"compress={LOG_COMPRESS}",
                     "--tmpfs",
                     str(spec["tmpfs"]),
                 ]

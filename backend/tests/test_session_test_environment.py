@@ -59,6 +59,9 @@ class TestDirectEnvironment:
         run = next(call for call in calls if call[0] == "run")
         assert "--internal" in create
         assert "--tmpfs" in run
+        # local-драйвер Docker включает сжатие по умолчанию, несовместимое с одним файлом.
+        assert "max-file=1" in run
+        assert "compress=false" in run
         assert "--rm" not in run
         assert "--memory" in run and "--cpus" in run
         assert not {"-p", "--publish", "-v", "--volume", "--privileged"}.intersection(run)

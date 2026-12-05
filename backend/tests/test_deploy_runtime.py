@@ -141,7 +141,7 @@ class TestMigrations:
         for path in (root / "alembic/versions").glob("*.py"):
             if path.name not in previous_versions:
                 path.unlink()
-        # Прежняя ORM не знает столбцы Telegram, добавленные этой миграцией.
+        # Прежняя ORM не знает столбцы Telegram и журнала активности.
         model = root / "backend/db/models/settings.py"
         source = model.read_text()
         removed_lines: set[int] = set()
@@ -149,7 +149,10 @@ class TestMigrations:
             if (
                 isinstance(node, ast.AnnAssign)
                 and isinstance(node.target, ast.Name)
-                and node.target.id.startswith("deploy_telegram_")
+                and (
+                    node.target.id.startswith("deploy_telegram_")
+                    or node.target.id == "agent_activity_limit_mb"
+                )
             ):
                 assert node.end_lineno is not None
                 removed_lines.update(range(node.lineno, node.end_lineno + 1))
