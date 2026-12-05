@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { expect } from "vitest";
 import { TaskTestsPanel } from "@/components/tasks/TaskTestsPanel";
 import { test } from "@/test/fixtures";
@@ -38,3 +38,30 @@ test("сбой сводки не скрывает результат прове�
   expect(screen.getByRole("link", { name: "Скачать полный журнал" }))
     .toHaveAttribute("href", "/api/tasks/task/artifacts/test-logs/run.log");
 });
+
+const timeCases = [
+  { status: "queued", started: null, finished: null, duration: "—" },
+  { status: "running", started: "2026-11-28T12:01:00Z", finished: null, duration: "—" },
+  ...["passed", "failed", "cancelled", "timed_out", "ci_error", "check_error"].map((status) => ({
+    status, started: "2026-11-28T23:59:30Z", finished: "2026-11-29T00:01:00Z", duration: "1 мин 30 с",
+  })),
+  { status: "passed", started: null, finished: "2026-11-29T00:01:00Z", duration: "—" },
+  { status: "cancelled", started: null, finished: null, duration: "—" },
+];
+
+for (const { status, started, finished, duration } of timeCases) {
+  test(`время прогона: ${status}, начало ${started}, завершение ${finished}`, async ({ api }) => {
+    api.respond("GET /tasks/task/test-runs", [{
+      id: "run", task_id: "task", repository_id: "repo", check: "unit", source: "manual",
+      status, cleanup_status: "done", cleanup_error: null, exit_code: null, logs: "", error: null,
+      report_files: [], created_at: "2026-11-28T12:00:00Z", started_at: started, finished_at: finished,
+    }]);
+    renderWithProviders(<TaskTestsPanel taskId="task" />);
+    await screen.findByText("Начало");
+    const value = (label: string) => within(screen.getByText(label).parentElement!).getByRole("definition");
+    expect(value("Длительность")).toHaveTextContent(duration);
+    expect(value("Начало").textContent === "—").toBe(started === null);
+    expect(value("Завершение").textContent === "—").toBe(finished === null);
+    expect(screen.getByText(/Создан:/)).toBeInTheDocument();
+  });
+}

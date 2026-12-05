@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import { useRepositories } from "@/hooks/useRepositories";
 import { useTaskRepositories } from "@/hooks/useTasks";
 import { useStartTestRun, useTestRunAction, useTestRuns, useTestRun } from "@/hooks/useTestRuns";
+import { formatDateTime, formatDuration } from "@/lib/utils";
 import { toastError } from "@/lib/errors";
 
 export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: ReactNode }) {
@@ -53,8 +54,17 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
           {run.cleanup_status === "failed" && <Button variant="secondary" disabled={action.isPending}
             onClick={() => action.mutate({ runId: run.id, action: "cleanup" }, { onError: toastError("Не удалось повторить очистку") })}>Повторить очистку</Button>}
         </div>
-        <p className="text-small text-text-3">{new Date(run.created_at).toLocaleString()} · {run.source === "ci-agent" ? "CI-агент" : run.source === "node" ? "Скрипт-нода" : run.source === "manual" ? "Ручной запуск" : "Агент"}
+        <p className="text-small text-text-3">Создан: {formatDateTime(run.created_at)} · {run.source === "ci-agent" ? "CI-агент" : run.source === "node" ? "Скрипт-нода" : run.source === "manual" ? "Ручной запуск" : "Агент"}
           {run.exit_code !== null && ` · Код завершения ${run.exit_code}`}</p>
+        <dl className="my-2 grid grid-cols-1 gap-x-6 gap-y-1 text-small text-text-3 sm:grid-cols-3">
+          <div><dt>Начало</dt><dd>{formatDateTime(run.started_at)}</dd></div>
+          <div><dt>Завершение</dt><dd>{formatDateTime(run.finished_at)}</dd></div>
+          <div><dt>Длительность</dt><dd>{run.started_at && run.finished_at
+            && Number.isFinite(Date.parse(run.finished_at) - Date.parse(run.started_at))
+            && Date.parse(run.finished_at) >= Date.parse(run.started_at)
+            ? formatDuration((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000)
+            : "—"}</dd></div>
+        </dl>
         {run.termination_reason && <p className="break-words text-small text-text-3">
           {TEST_TERMINATION_REASON_LABEL[run.termination_reason] ?? run.termination_reason}
         </p>}
