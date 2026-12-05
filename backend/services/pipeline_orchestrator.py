@@ -55,7 +55,12 @@ from services.system_settings import (
     resolve_execution_settings,
     resolve_runner_image,
 )
-from services.task_control import TaskControlCommand, read_task_control, run_stoppable
+from services.task_control import (
+    TaskControlCommand,
+    TaskControlUnavailableError,
+    read_task_control,
+    run_stoppable,
+)
 from services.task_nodes import load_task_node_rows
 from services.task_status import _current_run_filter, lock_task
 from services.template_context import RenderedText
@@ -131,14 +136,17 @@ class StopGuard:
 
 
 async def run_node_execution(
-    execution: Awaitable[NodeExecutionOutcome],
     *,
+    execution: Awaitable[NodeExecutionOutcome],
+    db_session: AsyncSession,
+    node_log: NodeLog,
     node_type: NodeType | None,
     claude_session: ClaudeCodeSession,
     stop_guard: StopGuard | None,
     is_stop_requested: Callable[[], Awaitable[bool]] | None = None,
 ) -> NodeExecutionOutcome | None:
-    """`None` — выполнение остановлено пользователем.
+    """
+    `None` — выполнение остановлено пользователем.
 
     Для LLM-нод прерывается ход сессии; script-ноде достаточно отмены
     корутины — контейнер останавливает `run_script_node`.
@@ -150,13 +158,32 @@ async def run_node_execution(
         if node_type is not NodeType.SCRIPT:
             await claude_session.abort_turn()
 
-    return await run_stoppable(
-        execution,
-        redis_client=stop_guard.redis_client,
-        task_id=stop_guard.task_id,
-        is_stop_requested=is_stop_requested or stop_guard.is_stop_requested,
-        on_stop=abort,
-    )
+    try:
+        return await run_stoppable(
+            execution,
+            redis_client=stop_guard.redis_client,
+            task_id=stop_guard.task_id,
+            is_stop_requested=is_stop_requested or stop_guard.is_stop_requested,
+            on_stop=abort,
+        )
+    except TaskControlUnavailableError as exc:
+        # Сохранить полученное до отката общего обработчика ошибки сессии.
+        await db_session.refresh(node_log)
+        apply_node_outcome(
+            node_log,
+            NodeExecutionOutcome(
+                success=False,
+                llm_output_text=(
+                    claude_session.take_partial_turn_text()
+                    if node_type is not NodeType.SCRIPT
+                    else None
+                ),
+                route=claude_session.turn_route if node_type is not NodeType.SCRIPT else None,
+                error_message=str(exc),
+            ),
+        )
+        await db_session.commit()
+        raise
 
 
 async def _previous_node_attempt(
@@ -341,7 +368,7 @@ async def _run_pipeline_attempt(
 
     outcome = await _run_attempt(
         run_node_execution(
-            execute_node(
+            execution=execute_node(
                 linked.node,
                 prompt=sent_prompt(prompt),
                 claude_session=claude_session,
@@ -359,6 +386,8 @@ async def _run_pipeline_attempt(
             node_type=node.node_type,
             claude_session=claude_session,
             stop_guard=stop_guard,
+            db_session=db_session,
+            node_log=node_log,
         ),
         node_id=node.id,
         claude_session=claude_session,
