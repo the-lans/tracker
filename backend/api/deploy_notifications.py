@@ -9,11 +9,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import require_admin
 from api.schemas import DeployTelegramResponse, DeployTelegramUpdate, PreviewBody
+from clients.telegram import TelegramClient
 from db.models.settings import SystemSettings
 from db.models.users import User
 from db.session import get_session
 from services.deploy_settings import DeploySettingsUpdate, update_deploy_settings
 from services.deploy_telegram import send_test_message
+from services.deploy_telegram_binding import (
+    binding_url,
+    confirm_binding,
+    current_bot_username,
+    start_binding,
+)
 from services.deploy_templates import (
     DEFAULT_TEMPLATES,
     VARIABLES,
@@ -28,10 +35,22 @@ Session = Annotated[AsyncSession, Depends(get_session)]
 
 
 def response(settings: SystemSettings) -> DeployTelegramResponse:
+    bot = current_bot_username(settings)
     return DeployTelegramResponse(
         enabled=settings.deploy_telegram_enabled,
         waiting_enabled=settings.deploy_telegram_waiting_enabled,
-        channel=settings.deploy_telegram_channel,
+        channel=bot or settings.deploy_telegram_channel,
+        bot_username=bot,
+        chat_username=(
+            str(settings.deploy_telegram_binding["chat_username"])
+            if bot
+            and settings.deploy_telegram_binding
+            and settings.deploy_telegram_binding.get("chat_username")
+            else None
+        ),
+        bot_url=(TelegramClient.bot_url(bot) if bot else None),
+        binding_url=binding_url(settings),
+        linked=bool(settings.deploy_telegram_channel) and bool(bot),
         token_set=bool(settings.deploy_telegram_token_encrypted),
         templates=settings.deploy_telegram_templates or dict(DEFAULT_TEMPLATES),
     )
@@ -82,3 +101,13 @@ async def preview(body: PreviewBody, _admin: Admin) -> dict[str, str]:
 async def test_message(body: PreviewBody, db_session: Session, _admin: Admin) -> dict[str, bool]:
     await send_test_message(db_session, template=body.template)
     return {"sent": True}
+
+
+@router.post("/binding/start", response_model=DeployTelegramResponse)
+async def begin_binding(db_session: Session, _admin: Admin) -> DeployTelegramResponse:
+    return response(await start_binding(db_session))
+
+
+@router.post("/binding/confirm", response_model=DeployTelegramResponse)
+async def finish_binding(db_session: Session, _admin: Admin) -> DeployTelegramResponse:
+    return response(await confirm_binding(db_session))

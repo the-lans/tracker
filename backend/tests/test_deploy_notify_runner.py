@@ -42,7 +42,7 @@ def context() -> dict[str, str]:
 CONFIG = {
     "deploy_telegram_enabled": True,
     "deploy_telegram_waiting_enabled": True,
-    "token": "SECRET",
+    "token": "123456:" + "x" * 30,
     "deploy_telegram_channel": "-100123",
     "deploy_telegram_templates": DEFAULT_TEMPLATES,
 }
@@ -58,14 +58,14 @@ class TestSender:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        deliver = Mock(side_effect=OSError("https://api.telegram.org/botSECRET"))
+        deliver = Mock(side_effect=OSError("https://api.telegram.org/bot" + str(CONFIG["token"])))
         monkeypatch.setattr(runner._telegram.TelegramClient, "send_message", deliver)
         for _ in range(2):
             sender = runner.Sender(context, CONFIG, tmp_path)
             for event in ("start", "waiting", "waiting", "success", "failure"):
                 sender.send(event)
         assert deliver.call_count == 3
-        assert "SECRET" not in capsys.readouterr().out
+        assert str(CONFIG["token"]) not in capsys.readouterr().out
         with sqlite3.connect(tmp_path / "123-1.sqlite3") as state:
             assert set(state.execute("SELECT name FROM events").fetchall()) == {
                 (x,) for x in ("start", "waiting", "final")

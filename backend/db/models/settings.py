@@ -177,3 +177,6 @@ class SystemSettings(Base):
     deploy_telegram_channel: Mapped[str | None] = mapped_column(sa.String)
     deploy_telegram_token_encrypted: Mapped[str | None] = mapped_column(sa.Text)
     deploy_telegram_templates: Mapped[dict[str, str] | None] = mapped_column(sa.JSON)
+    # channel остаётся фактическим адресатом для совместимости отправителя деплоя.
+    deploy_telegram_bot_username: Mapped[str | None] = mapped_column(sa.String)
+    deploy_telegram_binding: Mapped[dict[str, object] | None] = mapped_column(sa.JSON)
