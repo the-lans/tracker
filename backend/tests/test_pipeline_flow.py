@@ -5,6 +5,7 @@
 from pathlib import Path
 
 import pytest
+from claude_agent_sdk import Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from clients.claude_agent import ClaudeCodeSession
@@ -37,7 +38,7 @@ class TestPipelineFlow:
             )
             for index in range(18)
         ]
-        messages = [[make_result_message()] for _ in range(failure_at)]
+        messages: list[list[Message]] = [[make_result_message()] for _ in range(failure_at)]
         messages.append([make_result_message(is_error=True)])
         if automatic_retry:
             messages.extend([[make_result_message()] for _ in range(18 - failure_at)])
