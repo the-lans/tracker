@@ -83,6 +83,8 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
   );
   const compactMin = parseIntegerInRange(compactMinDraft, 0, MAX_LLM_COMPACT_MIN_CONTEXT_CHARS);
 
+  const [historyDaysDraft, setHistoryDaysDraft] = useState(String(initial.chat_direct_history_days ?? 15));
+  const historyDays = parseIntegerInRange(historyDaysDraft, 1, 3650);
   const [directDaysDraft, setDirectDaysDraft] = useState(String(initial.chat_hidden_direct_retention_days));
   const [threadDaysDraft, setThreadDaysDraft] = useState(String(initial.chat_hidden_thread_retention_days));
   const directDays = parseIntegerInRange(directDaysDraft, 1, 3650);
@@ -90,11 +92,12 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!activityLimit.valid || !appLogsDays.valid || !weekThreshold.valid || !compactMin.valid || !directDays.valid || !threadDays.valid) return;
+    if (!activityLimit.valid || !appLogsDays.valid || !weekThreshold.valid || !compactMin.valid || !historyDays.valid || !directDays.valid || !threadDays.valid) return;
     update.mutate({
       ...values,
       agent_activity_limit_mb: activityLimit.value,
       app_logs_retention_days: appLogsDays.value,
+      chat_direct_history_days: historyDays.value,
       chat_hidden_direct_retention_days: directDays.value,
       chat_hidden_thread_retention_days: threadDays.value,
       llm_switch_threshold_week_pct: weekThreshold.value,
@@ -166,6 +169,9 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
         compact={{ draft: compactMinDraft, parsed: compactMin, onChange: setCompactMinDraft }}
       />
       <SettingsFieldset legend="Чаты">
+        <IntegerSettingField id="chat_direct_history_days" label="Личная переписка за последние, дн."
+          draft={historyDaysDraft} parsed={historyDays} min={1} max={3650} onChange={setHistoryDaysDraft}
+          hint="По умолчанию 15 дней. Более старые сообщения скрыты и не передаются модели; сохранённая история не удаляется." />
         <IntegerSettingField id="chat_hidden_direct_retention_days" label="История скрытых личных чатов, дн."
           draft={directDaysDraft} parsed={directDays} min={1} max={3650} onChange={setDirectDaysDraft}
           hint="По умолчанию 15 дней. Старые сообщения и связанные файлы удаляются; контекст модели начинается заново." />
@@ -186,6 +192,7 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
             !appLogsDays.valid ||
             !weekThreshold.valid ||
             !compactMin.valid ||
+            !historyDays.valid ||
             !directDays.valid ||
             !threadDays.valid
           }

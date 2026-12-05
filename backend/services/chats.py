@@ -11,25 +11,30 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.models.chats import Chat, ChatMessage
 from db.models.users import User
 from services.access import get_personal_or_404
-from services.errors import ConflictError, NotFoundError
+from services.chat_history_policy import allowed_chat, direct_cutoff, visible_message
+from services.errors import ConflictError, NotFoundError, ValidationError
 from services.system_settings import get_system_settings
 from services.tracker_day import day_bounds, day_of
 
 
 async def get_chat(db: AsyncSession, *, user: User, chat_id: uuid.UUID) -> Chat:
-    return await get_personal_or_404(db, Chat, chat_id, user=user, not_found="Чат не найден")
+    chat = await get_personal_or_404(db, Chat, chat_id, user=user, not_found="Чат не найден")
+    if not await db.scalar(sa.select(Chat.id).where(Chat.id == chat.id, allowed_chat())):
+        raise NotFoundError("Чат исключён из подключения Slack")
+    return chat
 
 
 async def list_chats(
     db: AsyncSession, *, user: User, search: str, include_hidden: bool = False
 ) -> list[Chat]:
-    query = sa.select(Chat).where(Chat.user_id == user.id)
+    query = sa.select(Chat).where(Chat.user_id == user.id, allowed_chat())
     if not include_hidden:
         query = query.where(Chat.hidden.is_(False))
     if search:
         message_match = sa.exists(
             sa.select(ChatMessage.id).where(
                 ChatMessage.chat_id == Chat.id,
+                visible_message(await direct_cutoff(db)),
                 sa.or_(
                     ChatMessage.content.icontains(search, autoescape=True),
                     ChatMessage.local_prompt.icontains(search, autoescape=True),
@@ -76,12 +81,69 @@ async def create_chat(db: AsyncSession, *, user: User, title: str) -> Chat:
     return chat
 
 
-async def list_messages(db: AsyncSession, *, chat: Chat) -> list[ChatMessage]:
-    query = (
+async def _message_query(
+    db: AsyncSession, chat: Chat, cutoff: datetime | None = None
+) -> sa.Select[ChatMessage]:
+    return (
         sa.select(ChatMessage)
-        .where(ChatMessage.chat_id == chat.id)
-        .order_by(ChatMessage.received_at, ChatMessage.id)
+        .join(Chat, Chat.id == ChatMessage.chat_id)
+        .where(
+            ChatMessage.chat_id == chat.id,
+            allowed_chat(),
+            visible_message(cutoff if cutoff is not None else await direct_cutoff(db)),
+        )
     )
+
+
+async def list_messages(db: AsyncSession, *, chat: Chat) -> list[ChatMessage]:
+    query = (await _message_query(db, chat)).order_by(ChatMessage.received_at, ChatMessage.id)
+    return list((await db.scalars(query)).all())
+
+
+def message_cursor(message: ChatMessage) -> str:
+    return f"{message.received_at.isoformat()}|{message.id}"
+
+
+async def message_page(
+    *,
+    db: AsyncSession,
+    chat: Chat,
+    limit: int,
+    before: str | None,
+    after: str | None,
+    cutoff: datetime | None = None,
+) -> tuple[list[ChatMessage], bool]:
+    if before and after:
+        raise ValidationError("Укажите только одно направление загрузки сообщений")
+    query = await _message_query(db, chat, cutoff)
+    if cursor := before or after:
+        try:
+            raw_time, raw_id = cursor.split("|")
+            at, identity = datetime.fromisoformat(raw_time), uuid.UUID(raw_id)
+            if at.tzinfo is None or at.utcoffset() is None:
+                raise ValueError
+        except (ValueError, TypeError) as exc:
+            raise ValidationError("Некорректный курсор сообщений") from exc
+        position = sa.tuple_(ChatMessage.received_at, ChatMessage.id)
+        boundary = sa.tuple_(at, identity)
+        # Включаем опорное сообщение при обновлении: оно может ещё формироваться.
+        query = query.where(position >= boundary if after else position < boundary)
+    if after:
+        query = query.order_by(ChatMessage.received_at, ChatMessage.id)
+    else:
+        query = query.order_by(ChatMessage.received_at.desc(), ChatMessage.id.desc())
+    rows = list((await db.scalars(query.limit(limit + 1))).all())
+    more = len(rows) > limit
+    rows = rows[:limit]
+    return (rows if after else list(reversed(rows))), more
+
+
+async def refresh_messages(
+    *, db: AsyncSession, chat: Chat, identities: list[uuid.UUID], cutoff: datetime | None
+) -> list[ChatMessage]:
+    if not identities:
+        return []
+    query = (await _message_query(db, chat, cutoff)).where(ChatMessage.id.in_(identities))
     return list((await db.scalars(query)).all())
 
 
@@ -185,11 +247,19 @@ async def reset_context(db: AsyncSession, *, user: User, chat_id: uuid.UUID) -> 
     return chat
 
 
-def context_messages_query(chat: Chat) -> sa.Select[ChatMessage]:
+def context_messages_query(
+    chat: Chat, *, history_cutoff: datetime | None = None
+) -> sa.Select[ChatMessage]:
     """
     История для модели; поздний импорт старых сообщений не возвращает старый контекст.
     """
-    query = sa.select(ChatMessage).where(ChatMessage.chat_id == chat.id)
+    query = (
+        sa.select(ChatMessage)
+        .join(Chat, Chat.id == ChatMessage.chat_id)
+        .where(ChatMessage.chat_id == chat.id, allowed_chat())
+    )
+    if history_cutoff is not None:
+        query = query.where(visible_message(history_cutoff))
     if chat.context_started_at is not None:
         message_time = sa.case(
             (ChatMessage.slack_ts.is_not(None), ChatMessage.created_at),

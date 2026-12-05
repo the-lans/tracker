@@ -1,16 +1,8 @@
-import { highlightCode, parseMarkdown, type CodeTokenKind } from "@/lib/agentMarkdown";
+import { CodeBlock } from "@/components/common/feedback/CodeBlock";
+import { parseMarkdown } from "@/lib/agentMarkdown";
 import { cn } from "@/lib/utils";
-import { AgentInline } from "@/components/tasks/AgentInline";
+import { AgentInline } from "@/components/common/feedback/AgentInline";
 import { AgentMarkdownTable } from "@/components/tasks/AgentMarkdownTable";
-
-// Та же палитра темы (--term-*), что у вывода скрипта (ScriptOutputText).
-const CODE_TOKEN_CLASS: Record<CodeTokenKind, string> = {
-  text: "",
-  keyword: "text-term-keyword",
-  string: "text-term-string",
-  number: "text-term-number",
-  comment: "italic text-term-comment",
-};
 
 /** Ответ агента в ленте: markdown-оформление, таблицы и подсветка блоков кода. */
 export function AgentMessageText({ text }: { text: string }) {
@@ -49,21 +41,7 @@ export function AgentMessageText({ text }: { text: string }) {
           }
           case "code":
             return (
-              <pre
-                key={index}
-                className="max-w-full overflow-x-auto rounded-lg border border-term-border bg-term-bg p-3 font-mono text-small leading-relaxed text-term-fg"
-              >
-                {block.language && (
-                  <div className="mb-1 text-caption font-bold uppercase text-term-muted">{block.language}</div>
-                )}
-                <code>
-                  {highlightCode(block.code).map((token, tokenIndex) => (
-                    <span key={tokenIndex} className={CODE_TOKEN_CLASS[token.kind]}>
-                      {token.text}
-                    </span>
-                  ))}
-                </code>
-              </pre>
+              <CodeBlock key={index} code={block.code} language={block.language} />
             );
           case "table":
             return <AgentMarkdownTable key={index} align={block.align} header={block.header} rows={block.rows} />;

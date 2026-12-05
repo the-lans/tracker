@@ -543,6 +543,9 @@ step_start_app_services() {
   # cliproxy-init (конфигурация прокси с ключами из .env) запускается как зависимость cliproxy.
   ( cd "${INSTALL_DIR}" \
     && docker compose up -d cliproxy llm-gateway backend worker session-worker test-worker backup-worker beat sftp frontend caddy backup )
+  # Git заменяет Caddyfile: существующий bind-mount может держать старый inode.
+  # Пересоздаём только прокси, чтобы он прочитал конфигурацию текущего релиза.
+  ( cd "${INSTALL_DIR}" && docker compose up -d --no-deps --force-recreate caddy )
   step_verify_app_services
 }
 

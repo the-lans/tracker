@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 _SETTINGS = {
     "agent_activity_limit_mb": 512,
+    "chat_direct_history_days": 15,
     "default_timeout_seconds": 900,
     "default_max_retries": 2,
     "default_retry_base_delay_seconds": 10,
@@ -63,6 +64,9 @@ class TestSystemSettings:
             ("llm_switch_threshold_week_pct", 0),
             ("llm_switch_threshold_week_pct", 101),
             ("llm_switch_threshold_week_pct", None),
+            ("chat_direct_history_days", 0),
+            ("chat_direct_history_days", 3651),
+            ("chat_direct_history_days", None),
             ("chat_hidden_direct_retention_days", 0),
             ("chat_hidden_direct_retention_days", 3651),
             ("chat_hidden_thread_retention_days", 0),

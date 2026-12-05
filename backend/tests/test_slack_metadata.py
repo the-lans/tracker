@@ -219,6 +219,11 @@ async def test_event_worker_enriches_message_and_thread_name(
     await db_session.commit()
 
     class Client(MetadataClient):
+        async def search_conversation(
+            self, channel: str, *, after_date: str
+        ) -> list[dict[str, Any]]:
+            return []
+
         async def identity(self) -> SlackIdentity:
             return SlackIdentity(team_id="T1", user_id="U1")
 

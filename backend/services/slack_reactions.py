@@ -54,6 +54,22 @@ async def save_reactions(
     return changed is not None
 
 
+async def message_snapshot(client: SlackClient, *, channel: str, timestamp: str) -> dict[str, Any]:
+    """Адресный снимок одинаково работает для корня и ответа внутри треда."""
+    snapshot = await client.call(
+        "reactions.get", {"channel": channel, "timestamp": timestamp, "full": True}
+    )
+    message = snapshot.get("message")
+    if (
+        snapshot.get("type") != "message"
+        or snapshot.get("channel") != channel
+        or not isinstance(message, dict)
+        or message.get("ts") != timestamp
+    ):
+        raise SlackError("некорректный снимок сообщения", transient=True)
+    return message
+
+
 async def process_reaction_event(
     db: AsyncSession, client: SlackClient, *, connection: SlackConnection, event: dict[str, Any]
 ) -> None:
@@ -84,14 +100,7 @@ async def process_reaction_event(
     if not chats:
         return
     try:
-        snapshot = await client.call(
-            "reactions.get",
-            {
-                "channel": channel,
-                "timestamp": timestamp,
-                "full": True,
-            },
-        )
+        message = await message_snapshot(client, channel=channel, timestamp=timestamp)
     except SlackError as exc:
         if exc.slack_code in {
             "message_not_found",
@@ -101,14 +110,6 @@ async def process_reaction_event(
         }:
             return
         raise
-    message = snapshot.get("message")
-    if (
-        snapshot.get("type") != "message"
-        or snapshot.get("channel") != channel
-        or not isinstance(message, dict)
-        or message.get("ts") != timestamp
-    ):
-        raise SlackError("некорректный снимок реакций")
     await refresh_emoji_catalog(db, client, connection=connection)
     for chat in chats:
         await save_reactions(

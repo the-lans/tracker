@@ -17,6 +17,7 @@ from services import chat_retention, chats
 from services.chat_retention import purge_old_chats
 from services.slack_events import process_event
 from services.slack_sync import _sync_contents
+from tests.slack_history_support import historic_slack_clock as historic_slack_clock
 from tests.test_slack_events import FakeSlack
 
 BASE = datetime(2026, 12, 3, 10, tzinfo=UTC)
@@ -47,8 +48,8 @@ async def deliver(
     db: AsyncSession, connection: SlackConnection, event: dict[str, Any], *, history: bool = False
 ) -> None:
     await process_event(
-        db,
-        FakeSlack(),  # type: ignore[arg-type]
+        db=db,
+        client=FakeSlack(),  # type: ignore[arg-type]
         connection=connection,
         payload={"event": event},
         from_history=history,
@@ -223,6 +224,11 @@ class TestChatVisibility:
         chat, connection = await hidden_chat(db_session, current_user)
 
         class HistorySlack(FakeSlack):
+            async def search_conversation(
+                self, channel: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
             async def direct_conversations(self) -> list[dict[str, str]]:
                 return [{"id": "D1"}]
 
@@ -288,8 +294,8 @@ class TestChatVisibility:
                 }
 
         await process_event(
-            db_session,
-            ReactionSlack(),  # type: ignore[arg-type]
+            db=db_session,
+            client=ReactionSlack(),  # type: ignore[arg-type]
             connection=connection,
             payload={
                 "event": {
@@ -365,6 +371,11 @@ class TestChatVisibility:
         old["files"] = [{"id": "F1", "name": "old.png", "url_private": "https://slack.com/old"}]
 
         class HistorySlack(FakeSlack):
+            async def search_conversation(
+                self, channel: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
             async def direct_conversations(self) -> list[dict[str, Any]]:
                 return []
 
@@ -388,8 +399,8 @@ class TestChatVisibility:
             db_session, user=current_user, chat_id=chat.id, hidden=False
         )
         await process_event(
-            db_session,
-            client,  # type: ignore[arg-type]
+            db=db_session,
+            client=client,  # type: ignore[arg-type]
             connection=connection,
             payload={
                 "event": {
@@ -404,7 +415,12 @@ class TestChatVisibility:
         await db_session.commit()
         assert not await chats.list_messages(db_session, chat=chat)
         new = {**old, "ts": timestamp(1), "text": "Новое сообщение", "files": []}
-        await process_event(db_session, client, connection=connection, payload={"event": new})  # type: ignore[arg-type]
+        await process_event(
+            db=db_session,
+            client=client,  # type: ignore[arg-type]
+            connection=connection,
+            payload={"event": new},
+        )
         await db_session.commit()
         rows = await chats.list_messages(db_session, chat=chat)
         assert [row.content for row in rows] == ["Новое сообщение"]

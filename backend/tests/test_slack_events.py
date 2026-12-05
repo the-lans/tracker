@@ -20,6 +20,7 @@ from db.models.users import User
 from services.slack_events import process_event
 from services.slack_sync import _sync_contents
 from tasks.slack import process_slack_event
+from tests.slack_history_support import historic_slack_clock as historic_slack_clock
 
 
 def signed(body: bytes, secret: str = "secret", timestamp: str | None = None) -> dict[str, str]:
@@ -80,7 +81,12 @@ async def test_event_dedup_and_unknown_workspace(
 
 
 class FakeSlack:
-    async def messages(self, channel: str, *, thread_ts: str | None = None) -> list[dict[str, Any]]:
+    async def search_conversation(self, channel: str, *, after_date: str) -> list[dict[str, Any]]:
+        return []
+
+    async def messages(
+        self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
+    ) -> list[dict[str, Any]]:
         return [{"user": "U2", "ts": thread_ts or "100.000001", "text": "Исходное сообщение"}]
 
     async def download(self, url: str) -> bytes:
@@ -103,12 +109,12 @@ async def test_repeated_event_does_not_refresh_chat_activity(
             "text": "Привет",
         }
     }
-    await process_event(db_session, FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
     await db_session.commit()
     chat = await db_session.scalar(sa.select(Chat).where(Chat.user_id == current_user.id))
     assert chat is not None
     old_activity = chat.updated_at
-    await process_event(db_session, FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
     await db_session.commit()
     await db_session.refresh(chat)
     assert chat.updated_at == old_activity
@@ -161,7 +167,7 @@ async def test_expired_attachment_is_not_downloaded_again_during_sync(
             "files": [{"id": "F1", "name": "a.txt", "url_private": "https://files.slack.com/a"}],
         }
     }
-    await process_event(db_session, NoDownload(), connection=connection, payload=event)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=NoDownload(), connection=connection, payload=event)  # type: ignore[arg-type]
     await db_session.commit()
     message = await db_session.scalar(sa.select(ChatMessage).where(ChatMessage.chat_id == chat.id))
     assert message is not None and message.attachments[0]["status"] == "expired"
@@ -192,7 +198,7 @@ async def test_group_dm_edit_without_channel_type_updates_existing_chat(
             "message": {"user": "U2", "ts": "100.000001", "text": "После"},
         }
     }
-    await process_event(db_session, FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
     await db_session.commit()
     message = await db_session.scalar(sa.select(ChatMessage).where(ChatMessage.chat_id == chat.id))
     assert message is not None and message.content == "После"
@@ -224,12 +230,12 @@ async def test_deleted_message_updates_chat_activity_only_once(
             "deleted_ts": "100.000001",
         }
     }
-    await process_event(db_session, FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
     await db_session.commit()
     await db_session.refresh(chat)
     assert chat.updated_at > old
     last_activity = chat.updated_at
-    await process_event(db_session, FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
     await db_session.commit()
     await db_session.refresh(chat)
     assert chat.updated_at == last_activity
@@ -265,7 +271,7 @@ async def test_channel_types_create_expected_chat(
             "text": text,
         }
     }
-    await process_event(db_session, FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
     await db_session.commit()
     chat = await db_session.scalar(sa.select(Chat).where(Chat.slack_channel_id == channel))
     assert chat is not None and chat.slack_thread_ts == thread
@@ -288,7 +294,7 @@ async def test_mention_creates_thread_and_later_reply_syncs(
             "text": "Другое",
         }
     }
-    await process_event(db_session, client, connection=connection, payload=unrelated)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=client, connection=connection, payload=unrelated)  # type: ignore[arg-type]
     assert await db_session.scalar(sa.select(sa.func.count(Chat.id))) == 0
     mention = {
         "event": {
@@ -301,7 +307,7 @@ async def test_mention_creates_thread_and_later_reply_syncs(
             "files": [{"id": "F1", "name": "file.txt", "url_private": "https://files.slack.com/a"}],
         }
     }
-    await process_event(db_session, client, connection=connection, payload=mention)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=client, connection=connection, payload=mention)  # type: ignore[arg-type]
     await db_session.commit()
     chat = await db_session.scalar(sa.select(Chat))
     assert chat is not None and chat.slack_thread_ts == "100.000001"
@@ -315,8 +321,8 @@ async def test_mention_creates_thread_and_later_reply_syncs(
             "text": "Ещё контекст",
         }
     }
-    await process_event(db_session, client, connection=connection, payload=reply)  # type: ignore[arg-type]
-    await process_event(db_session, client, connection=connection, payload=reply)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=client, connection=connection, payload=reply)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=client, connection=connection, payload=reply)  # type: ignore[arg-type]
     await db_session.commit()
     messages = (
         await db_session.scalars(sa.select(ChatMessage).where(ChatMessage.chat_id == chat.id))
@@ -349,8 +355,8 @@ class TestMessageSubtypes:
         }
         for _ in range(2):
             await process_event(
-                db_session,
-                FakeSlack(),  # type: ignore[arg-type]
+                db=db_session,
+                client=FakeSlack(),  # type: ignore[arg-type]
                 connection=connection,
                 payload={"event": event},
             )
@@ -383,6 +389,11 @@ class TestMessageSubtypes:
         }
 
         class BotSlack(FakeSlack):
+            async def search_conversation(
+                self, channel: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
             async def direct_conversations(self) -> list[dict[str, Any]]:
                 return [{"id": "D1"}]
 

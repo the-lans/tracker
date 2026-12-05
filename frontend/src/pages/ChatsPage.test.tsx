@@ -9,6 +9,8 @@ async function openFields(user: ReturnType<typeof renderWithProviders>["user"]) 
   await user.click(screen.getByRole("button", { name: "Открыть поле «Черновик ответа»" }));
 }
 
+const messagePage = (items: unknown[]) => ({ items, older_cursor: null, has_more: false });
+
 const chat = {
   id: "c1", title: "Обсуждение", draft: "Старый ответ", slack_team_id: "T1",
   generation_status: "idle", generation_error: null, generation_next_attempt_at: null,
@@ -19,8 +21,8 @@ test("показывает историю, недоступное вложени
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/outputs", [{ path: "output/result.txt", name: "result.txt" }]);
-  api.respond("GET /chats/c1/messages", [{ id: "m1", author: "U2", content: "Вопрос",
-    attachments: [{ id: "f1", name: "a.txt", status: "expired", error: "Срок хранения файла истёк" }] }]);
+  api.respond("GET /chats/c1/messages/page", messagePage([{ id: "m1", author: "U2", content: "Вопрос",
+    attachments: [{ id: "f1", name: "a.txt", status: "expired", error: "Срок хранения файла истёк" }] }]));
   api.respond("PUT /chats/c1/draft", { ...chat, draft: "Новый ответ" });
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -38,7 +40,7 @@ test("не позволяет повторить отправку с неизв�
   const uncertain = { ...chat, delivery_status: "unknown" };
   api.respond("GET /chats", [uncertain]);
   api.respond("GET /chats/c1", uncertain);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   await openFields(user);
@@ -53,7 +55,7 @@ test("разделяет личные диалоги и треды канало�
   const local = { ...chat, id: "local", title: "Локальная заметка", slack_team_id: null, slack_thread_ts: null };
   api.respond("GET /chats", [personal, channel, local]);
   api.respond("GET /chats/channel", channel);
-  api.respond("GET /chats/channel/messages", []);
+  api.respond("GET /chats/channel/messages/page", messagePage([]));
   api.respond("GET /chats/channel/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   const personalGroup = await screen.findByRole("region", { name: "Личные" });
@@ -71,10 +73,10 @@ test("показывает имя и аватар Slack с запасным ID �
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/outputs", []);
-  api.respond("GET /chats/c1/messages", [
+  api.respond("GET /chats/c1/messages/page", messagePage([
     { id: "m1", author: "U2", author_name: "Анна Иванова", author_avatar_url: "https://avatars.slack-edge.com/a.png", content: "Привет", attachments: [] },
     { id: "m2", author: "U3", author_name: null, author_avatar_url: null, content: "Вопрос", attachments: [] },
-  ]);
+  ]));
   const { user, container } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   await openFields(user);
@@ -87,7 +89,7 @@ test("показывает имя и аватар Slack с запасным ID �
 test("генерирует ответ без промпта и блокирует повторный запуск", async ({ api }) => {
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", [{ id: "m1", author: "U2", content: "Когда релиз?", attachments: [] }]);
+  api.respond("GET /chats/c1/messages/page", messagePage([{ id: "m1", author: "U2", content: "Когда релиз?", attachments: [] }]));
   api.respond("GET /chats/c1/outputs", []);
   api.respond("POST /chats/c1/generate", () => {
     const queued = { ...chat, generation_status: "queued" };
@@ -121,12 +123,12 @@ test("картинка открывается в просмотрщике, до�
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/outputs", []);
-  api.respond("GET /chats/c1/messages", [{ id: "m1", author: "U2", content: "Вложения", attachments: [
+  api.respond("GET /chats/c1/messages/page", messagePage([{ id: "m1", author: "U2", content: "Вложения", attachments: [
     { id: "f1", name: "макет.png", path: "slack/F1.png", status: "available" },
     { id: "f2", name: "документ.pdf", path: "slack/F2.pdf", status: "available" },
     { id: "f3", name: "старый.png", path: "slack/F3.png", status: "expired", error: "Срок хранения файла истёк" },
     { id: "f4", name: "схема.svg", path: "slack/F4.svg", status: "available" },
-  ] }]);
+  ] }]));
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   await openFields(user);
@@ -145,7 +147,7 @@ test("новое сообщение не сдвигает чтение исто�
   const next = { id: "m2", author: "U1", content: "Новый ответ", attachments: [] };
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", [first]);
+  api.respond("GET /chats/c1/messages/page", messagePage([first]));
   api.respond("GET /chats/c1/outputs", []);
   api.respond("POST /chats/c1/send", next);
   const { user } = renderWithProviders(<ChatsPage />);
@@ -164,7 +166,7 @@ test("новое сообщение не сдвигает чтение исто�
   feed.scrollTop = 500;
   fireEvent.scroll(feed);
   expect(screen.getByRole("button", { name: "Перейти в конец ленты" })).toBeVisible();
-  api.respond("GET /chats/c1/messages", [first, next]);
+  api.respond("GET /chats/c1/messages/page", messagePage([first, next]));
   await user.click(screen.getByRole("button", { name: "Отправить в Slack" }));
   const jump = await screen.findByRole("button", { name: "Новые сообщения — перейти в конец" });
   expect(feed.scrollTop).toBe(500);
@@ -177,7 +179,7 @@ test("новое сообщение не сдвигает чтение исто�
 test("разворачивает переписку и закрывает по Escape, сохраняя черновик", async ({ api }) => {
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", [{ id: "m1", author: "U2", content: "Контекст переписки", attachments: [] }]);
+  api.respond("GET /chats/c1/messages/page", messagePage([{ id: "m1", author: "U2", content: "Контекст переписки", attachments: [] }]));
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -203,7 +205,7 @@ test("в закреплённом блоке поля меняют высоту 
   vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }));
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -228,10 +230,10 @@ test("показывает реакции Slack под сообщением, с�
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/outputs", []);
-  api.respond("GET /chats/c1/messages", [
+  api.respond("GET /chats/c1/messages/page", messagePage([
     { id: "m1", author: "U2", content: "Сообщение с реакцией", attachments: [], reactions: [{ name: "thumbsup", count: 7 }] },
     { id: "m2", author: "U3", content: "Удалено", attachments: [], deleted: true, reactions: [{ name: "heart", count: 1 }] },
-  ]);
+  ]));
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   await openFields(user);
@@ -243,7 +245,7 @@ test("показывает реакции Slack под сообщением, с�
 test("ручка учитывает удержание конца переписки, а не только полноэкранный режим", async ({ api }) => {
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -268,7 +270,7 @@ test("показывает аккаунт выбранного чата спра
   const selected = { ...chat, llm_account_id: "a1" };
   api.respond("GET /chats", [selected]);
   api.respond("GET /chats/c1", selected);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
   api.respond("GET /llm-accounts", [{ id: "a1", label: "Codex — netsneuro@gmail.com", provider: "openai", default_model: "gpt-6.1-sol", reports_usage: true, usage_5h_pct: "0", usage_week_pct: "6" }]);
   api.respond("GET /llm-accounts/providers", [{ id: "openai", label: "Codex (OpenAI)" }]);
@@ -284,7 +286,7 @@ test("показывает аккаунт выбранного чата спра
 test("локальный промпт добавляется в ленту и не отправляет черновик", async ({ api }) => {
   const queued = { ...chat, generation_status: "queued", generation_mode: "discussion" };
   api.respond("GET /chats", [chat]); api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", []); api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([])); api.respond("GET /chats/c1/outputs", []);
   api.respond("POST /chats/c1/generate", queued);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -303,7 +305,7 @@ test("локальный промпт добавляется в ленту и н
 
 test("поля изначально свёрнуты и сохраняют текст и высоту после повторного раскрытия", async ({ api }) => {
   api.respond("GET /chats", [chat]); api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", []); api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([])); api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   expect(screen.queryByRole("textbox", { name: "Промт для ответа" })).toBeNull();
@@ -329,7 +331,7 @@ test("поля изначально свёрнуты и сохраняют те�
 
 test("глазик скрывает чат, сохраняя открытый несохранённый черновик", async ({ api }) => {
   api.respond("GET /chats", [chat]); api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", []); api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([])); api.respond("GET /chats/c1/outputs", []);
   api.respond("PUT /chats/c1/visibility", (body: unknown) => {
     const next = {...chat, hidden: (body as {hidden:boolean}).hidden};
     api.respond("GET /chats", next.hidden ? [] : [chat]);
@@ -354,7 +356,7 @@ test("глазик скрывает чат, сохраняя открытый н
 test("переключатель показывает скрытые чаты, открытие не возвращает их в список", async ({ api }) => {
   const hidden = {...chat,hidden:true};
   api.respond("GET /chats", []); api.respond("GET /chats/c1", hidden);
-  api.respond("GET /chats/c1/messages", []); api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([])); api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   const toggle = screen.getByRole("switch",{name:"Показать скрытые"});
   expect(toggle).not.toBeChecked();
@@ -371,7 +373,7 @@ test("переключатель показывает скрытые чаты, �
 test("после отправки не возвращает старый черновик при медленном обновлении", async ({ api }) => {
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
   api.respond("PUT /chats/c1/draft", { ...chat, draft: "Новый ответ" });
   api.respond("POST /chats/c1/send", { id: "sent", content: "Новый ответ", author: "Я" });
@@ -395,7 +397,7 @@ test("сбрасывает контекст личного чата только
   const personal = { ...chat, slack_thread_ts: "" };
   api.respond("GET /chats", [personal]);
   api.respond("GET /chats/c1", personal);
-  api.respond("GET /chats/c1/messages", [{ id: "m1", author: "U2", content: "Старая история", attachments: [] }]);
+  api.respond("GET /chats/c1/messages/page", messagePage([{ id: "m1", author: "U2", content: "Старая история", attachments: [] }]));
   api.respond("GET /chats/c1/outputs", []);
   const reset = { ...personal, context_started_at: "2026-12-03T21:00:00Z" };
   api.respond("POST /chats/c1/reset-context", () => {
@@ -417,7 +419,7 @@ test("не предлагает сброс контекста в треде ка
   const channel = { ...chat, slack_thread_ts: "123.456" };
   api.respond("GET /chats", [channel]);
   api.respond("GET /chats/c1", channel);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -429,7 +431,7 @@ test("блокирует сброс контекста во время гене�
   const active = { ...chat, slack_thread_ts: "", generation_status: "running" };
   api.respond("GET /chats", [active]);
   api.respond("GET /chats/c1", active);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -440,10 +442,10 @@ test("помещает кнопку в начало дня, сохраняя у�
   const personal = { ...chat, slack_thread_ts: "", context_started_at: "2026-12-03T21:00:00Z" };
   api.respond("GET /chats", [personal]);
   api.respond("GET /chats/c1", personal);
-  api.respond("GET /chats/c1/messages", [
+  api.respond("GET /chats/c1/messages/page", messagePage([
     { id: "old", author: "U2", content: "До сброса", created_at: "2026-12-03T20:59:59Z", received_at: "2026-12-03T20:59:59Z", attachments: [] },
     { id: "late", author: "U2", content: "После сброса", created_at: "2026-12-04T05:00:00Z", received_at: "2026-12-04T05:00:00Z", attachments: [] },
-  ]);
+  ]));
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -463,11 +465,11 @@ test("разделяет дни с сообщениями и показывае�
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/outputs", []);
-  api.respond("GET /chats/c1/messages", [
+  api.respond("GET /chats/c1/messages/page", messagePage([
     { id: "m1", author: "U2", author_name: "Анна Иванова", content: "Первый вопрос", created_at: first, attachments: [] },
     { id: "m2", author: "U3", author_name: "Илья", content: "Ответ", created_at: sameDay, attachments: [] },
     { id: "m3", author: "U2", author_name: "Анна Иванова", content: "Следующий вопрос", created_at: nextDay, attachments: [] },
-  ]);
+  ]));
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   const feed = await screen.findByRole("region", { name: "История сообщений" });
@@ -491,10 +493,10 @@ test("после сброса перемещает кнопку из начал�
   api.respond("GET /chats", [personal]);
   api.respond("GET /chats/c1", personal);
   api.respond("GET /chats/c1/outputs", []);
-  api.respond("GET /chats/c1/messages", [
+  api.respond("GET /chats/c1/messages/page", messagePage([
     { id: "yesterday", author: "U2", content: "Вчерашняя переписка", created_at: "2026-12-04T04:00:00Z", attachments: [] },
     { id: "morning", author: "U2", content: "Сегодняшний утренний вопрос", created_at: "2026-12-04T06:00:00Z", attachments: [] },
-  ]);
+  ]));
   api.respond("POST /chats/c1/reset-context", () => {
     const updated = { ...personal, context_started_at: "2026-12-04T05:00:00Z" };
     api.respond("GET /chats/c1", updated);
@@ -517,7 +519,7 @@ test("после сброса перемещает кнопку из начал�
 test("возврат к списку и повторный выбор сохраняют введённый промпт и черновик", async ({ api }) => {
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -540,7 +542,7 @@ test("на телефоне переменные закреплённого ре
   })));
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
   api.respond("GET /chats/c1/prompt/variables", [{ name: "chat.title", description: "Название чата" }]);
   const { user } = renderWithProviders(<ChatsPage />);
@@ -566,7 +568,7 @@ test("ошибки и файлы находятся в прокручиваем�
   const failed = { ...chat, generation_status: "failed", generation_error: "Длинная ошибка. ".repeat(80) };
   api.respond("GET /chats", [failed]);
   api.respond("GET /chats/c1", failed);
-  api.respond("GET /chats/c1/messages", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", Array.from({ length: 20 }, (_, i) => ({ path: `output/${i}.txt`, name: `${i}.txt` })));
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -582,8 +584,8 @@ test("ошибки и файлы находятся в прокручиваем�
 test("повторяет ошибочный запрос из истории без потери нового промпта и черновика", async ({ api }) => {
   const failed = { ...chat, generation_status: "failed", generation_error: "Нет связи" };
   api.respond("GET /chats", [failed]); api.respond("GET /chats/c1", failed);
-  api.respond("GET /chats/c1/messages", [{ id: "failed-request", author: "Я", content: "",
-    local_prompt: "Исходный запрос", local_status: "failed", local_error: "Нет связи", attachments: [] }]);
+  api.respond("GET /chats/c1/messages/page", messagePage([{ id: "failed-request", author: "Я", content: "",
+    local_prompt: "Исходный запрос", local_status: "failed", local_error: "Нет связи", attachments: [] }]));
   api.respond("GET /chats/c1/outputs", []);
   api.respond("POST /chats/c1/generate", { ...chat, generation_status: "queued" });
   const { user } = renderWithProviders(<ChatsPage />);
@@ -608,8 +610,8 @@ test.for([
 ])("не повторяет обсуждение при занятой генерации или неясной отправке: $generation_status/$delivery_status", async (state, { api }) => {
   const busyChat = { ...chat, ...state };
   api.respond("GET /chats", [busyChat]); api.respond("GET /chats/c1", busyChat);
-  api.respond("GET /chats/c1/messages", [{ id: "failed-request", author: "Я", content: "",
-    local_prompt: "Исходный запрос", local_status: "failed", local_error: "Нет связи", attachments: [] }]);
+  api.respond("GET /chats/c1/messages/page", messagePage([{ id: "failed-request", author: "Я", content: "",
+    local_prompt: "Исходный запрос", local_status: "failed", local_error: "Нет связи", attachments: [] }]));
   api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -621,10 +623,58 @@ test.for([
 test("показывает ожидание лимита в истории и сохраняет запрос без повторного запуска", async ({ api }) => {
   const waiting = { ...chat, generation_status: "awaiting_limit" };
   api.respond("GET /chats", [waiting]); api.respond("GET /chats/c1", waiting);
-  api.respond("GET /chats/c1/messages", []); api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages/page", messagePage([])); api.respond("GET /chats/c1/outputs", []);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   const history = screen.getByRole("region", { name: "История сообщений" });
   expect(within(history).getByRole("status")).toHaveTextContent("Запрос продолжится автоматически");
   expect(api.mutations()).toEqual([]);
+});
+
+test("группирует соседние сообщения, сохраняя вложения и реакции каждого", async ({ api }) => {
+  api.respond("GET /chats", [chat]);
+  api.respond("GET /chats/c1", chat);
+  api.respond("GET /chats/c1/messages/page", messagePage([
+    { id: "m1", author: "U2", author_name: "Анна", content: "Первая строка", created_at: "2026-12-05T10:00:00Z", attachments: [] },
+    { id: "m2", author: "U2", author_name: "Анна", content: "Вторая строка", created_at: "2026-12-05T10:00:30Z", attachments: [{ id: "file", name: "report.txt", path: "slack/report.txt", status: "available" }], reactions: [{ name: "thumbsup", count: 2 }] },
+    { id: "m3", author: "U3", author_name: "Иван", content: "Ответ", created_at: "2026-12-05T10:00:40Z", attachments: [] },
+  ]));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: /^Обсуждение$/ }));
+  const feed = await screen.findByRole("region", { name: "История сообщений" });
+  await within(feed).findByText("Вторая строка");
+  expect(within(feed).getAllByText("Анна", { exact: true })).toHaveLength(1);
+  expect(within(feed).getByText("Иван", { exact: true })).toBeVisible();
+  expect(within(feed).getByRole("link", { name: "report.txt" })).toHaveAttribute("href", "/api/chats/c1/files?path=slack%2Freport.txt");
+  expect(within(feed).getByText("👍")).toBeVisible();
+});
+
+test("подгружает предыдущую страницу у верха и сохраняет положение и группировку", async ({ api }) => {
+  const latest = { id: "m2", author: "U2", author_name: "Анна", content: "Продолжение",
+    received_at: "2026-12-05T10:00:30Z", created_at: "2026-12-05T10:00:30Z", attachments: [] };
+  const older = { ...latest, id: "m1", content: "Начало", received_at: "2026-12-05T10:00:00Z", created_at: "2026-12-05T10:00:00Z" };
+  api.respond("GET /chats", [chat]);
+  api.respond("GET /chats/c1", chat);
+  api.respond("GET /chats/c1/messages/page", { items: [latest], older_cursor: "before", has_more: true });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await screen.findByText("Продолжение");
+  expect(screen.queryByText("Начало")).not.toBeInTheDocument();
+  const feed = screen.getByRole("region", { name: "История сообщений" });
+  Object.defineProperties(feed, {
+    scrollHeight: { get: () => screen.queryByText("Начало") ? 2600 : 2000, configurable: true },
+    clientHeight: { value: 400, configurable: true },
+  });
+  feed.scrollTop = 1600;
+  fireEvent.scroll(feed);
+  feed.scrollTop = 100;
+  api.respond("GET /chats/c1/messages/page", { items: [older], older_cursor: null, has_more: false });
+  fireEvent.scroll(feed);
+  await screen.findByText("Начало");
+  expect(feed.scrollTop).toBe(700);
+  expect(screen.queryByRole("button", { name: "Новые сообщения — перейти в конец" })).not.toBeInTheDocument();
+  expect(within(feed).getAllByText("Анна", { exact: true })).toHaveLength(1);
+  expect(within(feed).getAllByRole("separator")).toHaveLength(1);
+  expect(api.queriesOf("GET /chats/c1/messages/page").at(-1)).toEqual({ limit: "50", before: "before" });
+  expect(screen.queryByRole("button", { name: "Загрузить предыдущие сообщения" })).not.toBeInTheDocument();
 });

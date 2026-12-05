@@ -13,9 +13,13 @@ from db.models.users import User
 from services.slack_events import _save_message, process_event
 from services.slack_reactions import normalize_reactions
 from services.slack_sync import _sync_contents
+from tests.slack_history_support import historic_slack_clock as historic_slack_clock
 
 
 class Slack:
+    async def search_conversation(self, channel: str, *, after_date: str) -> list[dict[str, Any]]:
+        return []
+
     def __init__(self) -> None:
         self.reactions: list[dict[str, Any]] = [{"name": "thumbsup", "count": 3, "users": ["U2"]}]
         self.calls: list[str] = []
@@ -80,7 +84,12 @@ async def test_events_read_current_snapshot_instead_of_incrementing(
         "item": {"type": "message", "channel": "D1", "ts": "100.000001"},
     }
     for _ in range(2):
-        await process_event(db_session, client, connection=connection, payload={"event": event})  # type: ignore[arg-type]
+        await process_event(
+            db=db_session,
+            client=client,  # type: ignore[arg-type]
+            connection=connection,
+            payload={"event": event},
+        )
         await db_session.commit()
     await db_session.refresh(message)
     assert message.reactions == [{"name": "thumbsup", "count": 3}]
@@ -89,7 +98,12 @@ async def test_events_read_current_snapshot_instead_of_incrementing(
     assert response.json()[0]["reactions"][0]["count"] == 3
     client.reactions = []
     # Даже задержавшееся событие added должно прочитать текущее пустое состояние.
-    await process_event(db_session, client, connection=connection, payload={"event": event})  # type: ignore[arg-type]
+    await process_event(
+        db=db_session,
+        client=client,  # type: ignore[arg-type]
+        connection=connection,
+        payload={"event": event},
+    )
     await db_session.refresh(message)
     assert message.reactions == [] and client.calls == ["reactions.get"] * 3
 
@@ -104,10 +118,10 @@ async def test_history_recovers_missed_reactions_and_partial_events_do_not_clear
     await db_session.refresh(message)
     assert message.reactions == [{"name": "thumbsup", "count": 3}]
     await _save_message(
-        db_session,
-        client,  # type: ignore[arg-type]
-        chat,
-        {"ts": "100.000001", "user": "U2", "text": "Вопрос"},
+        db=db_session,
+        client=client,  # type: ignore[arg-type]
+        chat=chat,
+        item={"ts": "100.000001", "user": "U2", "text": "Вопрос"},
     )
     await db_session.refresh(message)
     assert message.reactions == [{"name": "thumbsup", "count": 3}]
@@ -129,7 +143,12 @@ async def test_reaction_event_does_not_change_another_owners_message(
         "type": "reaction_added",
         "item": {"type": "message", "channel": "D1", "ts": "100.000001"},
     }
-    await process_event(db_session, client, connection=connection, payload={"event": event})  # type: ignore[arg-type]
+    await process_event(
+        db=db_session,
+        client=client,  # type: ignore[arg-type]
+        connection=connection,
+        payload={"event": event},
+    )
     await db_session.refresh(own)
     await db_session.refresh(other)
     assert own.reactions == [{"name": "thumbsup", "count": 3}] and other.reactions == []
@@ -142,8 +161,8 @@ async def test_unknown_message_does_not_create_chat_or_call_slack(
     connection = SlackConnection(user_id=current_user.id, team_id="T1", slack_user_id="U1")
     client = Slack()
     await process_event(
-        db_session,
-        client,  # type: ignore[arg-type]
+        db=db_session,
+        client=client,  # type: ignore[arg-type]
         connection=connection,
         payload={
             "event": {

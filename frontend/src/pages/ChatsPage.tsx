@@ -1,3 +1,4 @@
+import { continuesMessageGroup } from "@/lib/messageGrouping";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Braces, Eye, Hash, MessageCircle, MessagesSquare, Save, Send, Sparkles, Plus, MessageSquarePlus, Check, X } from "lucide-react";
@@ -8,6 +9,7 @@ import { ContextResetMarker } from "@/components/common/feedback/ContextResetMar
 import { VisibilityButton } from "@/components/common/actions/VisibilityButton";
 import { Switch } from "@/components/ui/switch";
 import { FullscreenButton } from "@/components/common/actions/FullscreenButton";
+import { useChatMessages } from "@/hooks/useChatMessages";
 import { useStickToBottom } from "@/hooks/useStickToBottom";
 import { ScrollToBottomButton } from "@/components/common/navigation/ScrollToBottomButton";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -61,12 +63,16 @@ interface OutputFile { path: string; name: string }
 const ACTIVE = ["queued", "running", "awaiting_limit"];
 const textareaClass = "min-h-28 w-full rounded-md border border-border bg-surface p-3 text-text disabled:opacity-60";
 
-function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, contextStartedAt, contextAction, info, children, onRetryDiscussion, retryDisabled }: {
+function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, contextStartedAt, contextAction, info, children, hasOlder, loadingOlder, olderError, loadOlder, onRetryDiscussion, retryDisabled }: {
   chatId: string;
   onRetryDiscussion: (prompt: string) => void;
   retryDisabled: boolean;
   fullscreen: boolean;
   messages: Message[] | undefined;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  olderError: boolean;
+  loadOlder: () => void;
   contextStartedAt?: string | null;
   contextAction: React.ReactNode;
   info: React.ReactNode;
@@ -74,7 +80,7 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
   docked: boolean;
   children: (resizePosition: "top" | "bottom", getGrowthBudget?: () => number) => React.ReactNode;
 }) {
-  const { ref, contentRef, onScroll, following, awayFromBottom, hasUnseen, scrollToBottom, refreshPosition } = useStickToBottom<HTMLDivElement>(messages);
+  const { ref, contentRef, onScroll, following, awayFromBottom, hasUnseen, scrollToBottom, refreshPosition } = useStickToBottom<HTMLDivElement>(messages, messages?.[0]?.id);
   useLayoutEffect(refreshPosition, [fullscreen, refreshPosition]);
   const markerIndex = contextStartedAt
     ? (messages ?? []).findIndex((message) => {
@@ -104,11 +110,20 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
   return (
     <div className={cn("flex min-h-0 min-w-0 flex-col", (fullscreen || docked) && "flex-1")} >
       <div className="relative flex min-h-0 flex-1 flex-col">
-        <div ref={ref} onScroll={onScroll} role="region" aria-label="История сообщений"
+        <div ref={ref} onScroll={(event) => {
+          onScroll();
+          if (event.currentTarget.scrollTop < 120 && hasOlder && !loadingOlder && !olderError) loadOlder();
+        }} role="region" aria-label="История сообщений"
           tabIndex={0} className={cn("overflow-y-auto [overflow-anchor:none]",
             (fullscreen || docked) ? "min-h-0 flex-1 overscroll-contain" : "overscroll-y-auto h-[65dvh] min-h-64 max-h-[48rem] pr-1 lg:pr-2")}>
           <div ref={contentRef} className={cn((fullscreen || docked) && "flex min-h-full flex-col")}>
-            <div className={cn("divide-y divide-border", (fullscreen || docked) && "grow shrink-0 px-3 py-3 lg:px-5")}>
+            <div className={cn("min-w-0", (fullscreen || docked) && "grow shrink-0 px-3 py-3 lg:px-5")}>
+              {hasOlder && <div className="flex justify-center py-2">
+                <Button variant="ghost" size="sm" disabled={loadingOlder} onClick={loadOlder}>
+                  {loadingOlder ? "Загрузка сообщений…" : olderError ? "Повторить загрузку" : "Загрузить предыдущие сообщения"}
+                </Button>
+              </div>}
+              {olderError && <p role="alert" className="text-small text-danger">Не удалось загрузить предыдущие сообщения</p>}
               {messages?.length === 0 && <p>Сообщений пока нет</p>}
           {messages?.map((message, index) => <Fragment key={message.id}>
             {message.created_at && calendarDayKey(Date.parse(message.created_at)) !== null
@@ -116,14 +131,14 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
               && <DateSeparator at={Date.parse(message.created_at)} className="py-3" />}
             {index === markerIndex && contextAction}
             {message.local_prompt !== undefined && message.local_prompt !== null ? (
-            <div key={message.id} className="min-w-0 py-3"><LocalDiscussion message={message} onRetry={() => onRetryDiscussion(message.local_prompt ?? "")} retryDisabled={retryDisabled} /></div>
+            <div key={message.id} className="min-w-0 border-t border-border py-3"><LocalDiscussion message={message} onRetry={() => onRetryDiscussion(message.local_prompt ?? "")} retryDisabled={retryDisabled} /></div>
           ) : (
-            <div key={message.id} className="min-w-0 py-3 first:pt-0">
-              <div className="mb-2 flex min-w-0 items-center gap-2.5">
+            <div key={message.id} className={cn("min-w-0 first:pt-0", continuesMessageGroup(message, messages[index - 1], index === markerIndex) ? "py-1" : "border-t border-border py-3")} >
+              {!continuesMessageGroup(message, messages[index - 1], index === markerIndex) && <div className="mb-2 flex min-w-0 items-center gap-2.5">
                 <UserAvatar name={message.author_name || message.author} imageUrl={message.author_avatar_url} />
                 <span className="min-w-0 break-words text-small font-semibold text-text-2">{message.author_name || message.author}</span>
                 <MessageTime value={message.created_at} />
-              </div>
+              </div>}
               <MessageText content={message.content} parts={message.content_parts} />
               {message.attachments?.map((file) => {
                 const url = `/api/chats/${chatId}/files?path=${encodeURIComponent(file.path)}`;
@@ -186,11 +201,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
     queryFn: () => api.get<Chat>(`/chats/${chatId}`),
     refetchInterval: (query) => ACTIVE.includes(query.state.data?.generation_status ?? "") ? 2000 : 10000,
   });
-  const messages = useQuery({
-    queryKey: ["chat", chatId, "messages"],
-    queryFn: () => api.get<Message[]>(`/chats/${chatId}/messages`),
-    refetchInterval: () => ACTIVE.includes(chat.data?.generation_status ?? "") ? 2000 : 10000,
-  });
+  const messages = useChatMessages<Message>(chatId, ACTIVE.includes(chat.data?.generation_status ?? ""));
   const outputs = useQuery({
     queryKey: ["chat", chatId, "outputs"],
     queryFn: () => api.get<OutputFile[]>(`/chats/${chatId}/outputs`),
@@ -284,6 +295,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
   const uncertain = ["sending", "unknown"].includes(chat.data.delivery_status ?? "");
   const busy = resetContext.isPending || active || uncertain || save.isPending || generate.isPending || discuss.isPending || send.isPending;
   const chatInfo = <div className="space-y-3 break-words [overflow-wrap:anywhere]">
+      {messages.isLoading && <p role="status">Загрузка сообщений…</p>}
       {messages.isError && <p role="alert">Не удалось загрузить сообщения</p>}
       {chat.data.repository_versions.length > 0 && (
         <details><summary>Версии кода для последнего ответа</summary>
@@ -336,6 +348,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         <FullscreenButton fullscreen={fullscreen} onClick={() => setFullscreen((prev) => !prev)} className="size-7 min-h-0! min-w-0!" />
       </div>
       <ChatMessageFeed onRetryDiscussion={(text) => discuss.mutate({ text })} retryDisabled={busy} info={chatInfo} chatId={chatId} docked={docked} fullscreen={fullscreen} fixedComposer={docked || syncComposerHeight} messages={messages.data}
+        hasOlder={messages.hasOlder} loadingOlder={messages.loadingOlder} olderError={messages.olderError} loadOlder={() => messages.loadOlder()}
         contextStartedAt={chat.data.context_started_at}
         contextAction={(!chat.data.slack_team_id || !chat.data.slack_thread_ts) && <ContextResetMarker
           timestamp={chat.data.context_started_at} pending={resetContext.isPending} disabled={busy || messages.isLoading || messages.isError}

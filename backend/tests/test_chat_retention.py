@@ -144,7 +144,7 @@ async def test_expired_slack_thread_is_recreated_from_new_event(
             "text": "Снова вопрос",
         }
     }
-    await process_event(db_session, FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
+    await process_event(db=db_session, client=FakeSlack(), connection=connection, payload=event)  # type: ignore[arg-type]
     await db_session.commit()
     restored = await db_session.scalar(sa.select(Chat).where(Chat.slack_thread_ts == "100.000001"))
     assert restored is not None and restored.id != previous.id

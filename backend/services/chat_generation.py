@@ -27,12 +27,17 @@ from db.session import async_session_factory
 from prompts.catalog import PromptTexts, prompt_text
 from services.account_router import RATE_LIMIT
 from services.agent_prompts import load_prompt_texts
+from services.chat_history_policy import (
+    direct_cutoff,
+    prepare_direct_session,
+    remember_direct_context,
+)
 from services.chat_llm import choose_chat_route
 from services.chat_paths import chat_workdir, session_directory
 from services.chat_prompts import render_chat_prompt
 from services.chat_session_container import build_chat_cli_env, chat_config_dir
 from services.chat_workspace import prepare_chat_workspace
-from services.chats import context_messages_query
+from services.chats import context_messages_query, get_chat
 from services.ci_turn_gate import CI_KEY_TTL_SECONDS, reservation_key
 from services.claude_config import ensure_history_retention, history_retention_days
 from services.crypto import decrypt, encrypt
@@ -80,6 +85,8 @@ async def queue_generation(
         raise ConflictError("Ответ уже формируется")
     if chat.delivery_status in ("sending", "unknown"):
         raise ConflictError("Сначала проверьте результат предыдущей отправки в Slack")
+    await get_chat(db, user=user, chat_id=chat.id)
+    await prepare_direct_session(db, chat)
     rendered = await render_chat_prompt(db, chat=chat, text=prompt)
     chat.generation_id = uuid.uuid4()
     chat.generation_mode = mode
@@ -260,6 +267,8 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
             discussion.local_status = "running"
             discussion.local_error = None
             await db.commit()
+        await prepare_direct_session(db, claimed)
+        await db.commit()
         user_id, prompt, previous_session, previous_account = (
             claimed.user_id,
             (
@@ -279,23 +288,24 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
     try:
         async with asyncio.timeout(GENERATION_TIMEOUT_SECONDS), redis_connection() as redis:
             async with async_session_factory() as db:
-                versions = await workspace_resources.enter_async_context(
-                    prepare_chat_workspace(db, redis, chat_id=chat_id)
-                )
                 user = await db.get(User, user_id)
                 if user is None:
                     raise NotFoundError("Владелец чата не найден")
+                await get_chat(db, user=user, chat_id=claimed.id)
+                versions = await workspace_resources.enter_async_context(
+                    prepare_chat_workspace(db, redis, chat_id=chat_id)
+                )
                 route = await choose_chat_route(
                     db,
                     redis,
                     user=user,
                     generation_id=generation_id,
-                    previous_id=previous_account if previous_session else None,
+                    previous_id=previous_account,
                 )
                 rows = list(
                     (
                         await db.scalars(
-                            context_messages_query(claimed)
+                            context_messages_query(claimed, history_cutoff=await direct_cutoff(db))
                             .where(
                                 *(
                                     [
@@ -310,6 +320,17 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                         )
                     ).all()
                 )
+                remember_direct_context(claimed, rows)
+                if claimed.slack_team_id and not claimed.slack_thread_ts:
+                    await db.execute(
+                        sa.update(Chat)
+                        .where(
+                            Chat.id == chat_id,
+                            Chat.generation_id == generation_id,
+                        )
+                        .values(session_history_expires_at=claimed.session_history_expires_at)
+                    )
+                    await db.commit()
                 records = [
                     {
                         "repository_id": str(item.repository_id),

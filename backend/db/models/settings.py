@@ -22,6 +22,7 @@ MIN_AGENT_ACTIVITY_LIMIT_MB = 1
 MAX_AGENT_ACTIVITY_LIMIT_MB = 1_048_576
 MIN_CHAT_RETENTION_DAYS = 1
 MAX_CHAT_RETENTION_DAYS = 3650
+DEFAULT_CHAT_DIRECT_HISTORY_DAYS = 15
 DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS = 15
 DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS = 30
 # Раздел 14.4: ночное окно по московскому времени.
@@ -72,6 +73,11 @@ class SystemSettings(Base):
             name="ck_activity_limit_positive",
         ),
         sa.CheckConstraint(
+            "chat_direct_history_days BETWEEN "
+            f"{MIN_CHAT_RETENTION_DAYS} AND {MAX_CHAT_RETENTION_DAYS}",
+            name="ck_settings_chat_history_days",
+        ),
+        sa.CheckConstraint(
             "chat_hidden_direct_retention_days BETWEEN "
             f"{MIN_CHAT_RETENTION_DAYS} AND {MAX_CHAT_RETENTION_DAYS}",
             name="ck_settings_chat_hidden_direct_days",
@@ -100,6 +106,12 @@ class SystemSettings(Base):
             f"llm_compact_min_context_chars BETWEEN 0 AND {MAX_LLM_COMPACT_MIN_CONTEXT_CHARS}",
             name="ck_system_settings_llm_compact_min_context_chars",
         ),
+    )
+
+    chat_direct_history_days: Mapped[int] = mapped_column(
+        sa.Integer,
+        default=DEFAULT_CHAT_DIRECT_HISTORY_DAYS,
+        server_default=str(DEFAULT_CHAT_DIRECT_HISTORY_DAYS),
     )
 
     chat_hidden_direct_retention_days: Mapped[int] = mapped_column(

@@ -43,6 +43,8 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     slack_channel_id: Mapped[str | None] = mapped_column(sa.String(64))
     slack_thread_ts: Mapped[str | None] = mapped_column(sa.String(32))
     slack_channel_type: Mapped[str | None] = mapped_column(sa.String(16))
+    session_history_days: Mapped[int | None] = mapped_column(sa.Integer)
+    session_history_expires_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     session_system_prompt: Mapped[str | None] = mapped_column(sa.Text)
     session_id: Mapped[str | None] = mapped_column(sa.String(128))
     llm_account_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -119,6 +121,15 @@ class SlackConnection(Base):
     sync_error: Mapped[str | None] = mapped_column(sa.Text)
     sync_warning: Mapped[str | None] = mapped_column(sa.Text)
     granted_scopes: Mapped[list[str] | None] = mapped_column(JSONB)
+    excluded_channel_ids: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default=sa.text("'[]'::jsonb")
+    )
+    channel_backfill: Mapped[dict[str, str]] = mapped_column(
+        JSONB, default=dict, server_default=sa.text("'{}'::jsonb")
+    )
+    unavailable_reads: Mapped[dict[str, dict[str, str]]] = mapped_column(
+        JSONB, default=dict, server_default=sa.text("'{}'::jsonb")
+    )
 
 
 class ExpiredSlackThread(Base):

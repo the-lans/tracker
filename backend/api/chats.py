@@ -22,6 +22,7 @@ from db.models.users import User
 from db.session import get_session
 from services import chats
 from services.chat_generation import queue_generation
+from services.chat_history_policy import history_window
 from services.chat_prompts import chat_commands, chat_variables, render_chat_prompt
 from services.errors import NotFoundError, ValidationError
 from services.slack_delivery import resolve_delivery, send_slack_draft
@@ -99,6 +100,16 @@ class MessageResponse(BaseModel):
     attachments: list[dict[str, str]]
     deleted: bool
     reactions: list[ReactionResponse] = Field(default_factory=list)
+
+
+class MessagePageResponse(BaseModel):
+    items: list[MessageResponse]
+    older_cursor: str | None
+    has_more: bool
+    refreshed: list[MessageResponse] = Field(default_factory=list)
+    removed_ids: list[uuid.UUID] = Field(default_factory=list)
+    history_days: int | None = None
+    history_cutoff: datetime | None = None
 
 
 class OutputFileResponse(BaseModel):
@@ -229,6 +240,45 @@ async def mention_users(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> list[M
 async def list_messages(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> list[MessageResponse]:
     chat = await chats.get_chat(db, user=user, chat_id=chat_id)
     messages = await chats.list_messages(db, chat=chat)
+    return await _message_responses(db=db, user=user, chat=chat, messages=messages)
+
+
+@router.get("/{chat_id}/messages/page", response_model=MessagePageResponse)
+async def message_page(
+    *,
+    chat_id: uuid.UUID,
+    db: Db,
+    user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before: Annotated[str | None, Query(max_length=100)] = None,
+    after: Annotated[str | None, Query(max_length=100)] = None,
+    refresh_id: Annotated[list[uuid.UUID] | None, Query(max_length=50)] = None,
+) -> MessagePageResponse:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    days, cutoff = await history_window(db, chat)
+    messages, more = await chats.message_page(
+        db=db, chat=chat, limit=limit, before=before, after=after, cutoff=cutoff
+    )
+    identities = list(dict.fromkeys(refresh_id or []))
+    refreshed = await chats.refresh_messages(db=db, chat=chat, identities=identities, cutoff=cutoff)
+    responses = await _message_responses(
+        db=db, user=user, chat=chat, messages=[*messages, *refreshed]
+    )
+    found = {message.id for message in refreshed}
+    return MessagePageResponse(
+        items=responses[: len(messages)],
+        older_cursor=chats.message_cursor(messages[0]) if more and messages and not after else None,
+        has_more=more,
+        refreshed=responses[len(messages) :],
+        removed_ids=[identity for identity in identities if identity not in found],
+        history_days=days,
+        history_cutoff=cutoff,
+    )
+
+
+async def _message_responses(
+    *, db: AsyncSession, user: User, chat: Chat, messages: list[ChatMessage]
+) -> list[MessageResponse]:
     profiles = {}
     if chat.slack_team_id and messages:
         cached = await db.scalars(

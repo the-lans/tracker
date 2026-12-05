@@ -30,7 +30,9 @@ class CurrentSlack(FakeSlack):
     def __init__(self, current: dict[str, Any]) -> None:
         self.current = current
 
-    async def messages(self, channel: str, *, thread_ts: str | None = None) -> list[dict[str, Any]]:
+    async def messages(
+        self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
+    ) -> list[dict[str, Any]]:
         return [*await super().messages(channel, thread_ts=thread_ts), self.current]
 
 
@@ -94,10 +96,10 @@ class TestHiddenDirectRetention:
         assert (root / "slack/shared.txt").read_text() == "keep"
         assert not session.exists()
         assert not await _save_message(
-            db_session,
-            FakeSlack(),  # type: ignore[arg-type]
-            chat,
-            {
+            db=db_session,
+            client=FakeSlack(),  # type: ignore[arg-type]
+            chat=chat,
+            item={
                 "ts": str((NOW - timedelta(days=8)).timestamp()),
                 "text": "повтор",
                 "user": "U2",
@@ -341,8 +343,8 @@ class TestThreadRestore:
                 },
             }
         await process_event(
-            db_session,
-            CurrentSlack(event.get("message", event)),  # type: ignore[arg-type]
+            db=db_session,
+            client=CurrentSlack(event.get("message", event)),  # type: ignore[arg-type]
             connection=connection,
             payload={"event": event},
             from_history=kind.startswith("history"),
@@ -387,8 +389,8 @@ class TestThreadRestore:
         db_session.add_all([*markers, connection])
         await db_session.commit()
         await process_event(
-            db_session,
-            CurrentSlack({"ts": str(NOW.timestamp()), "user": "U2", "text": "<@U1> вопрос"}),  # type: ignore[arg-type]
+            db=db_session,
+            client=CurrentSlack({"ts": str(NOW.timestamp()), "user": "U2", "text": "<@U1> вопрос"}),  # type: ignore[arg-type]
             connection=connection,
             payload={
                 "event": {
@@ -442,7 +444,7 @@ class TestThreadRestore:
 
         class Slack(FakeSlack):
             async def messages(
-                self, channel: str, *, thread_ts: str | None = None
+                self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
             ) -> list[dict[str, Any]]:
                 if newer is None:
                     return []
@@ -458,8 +460,8 @@ class TestThreadRestore:
                 ]
 
         await process_event(
-            db_session,
-            cast(SlackClient, Slack()),
+            db=db_session,
+            client=cast(SlackClient, Slack()),
             connection=connection,
             payload={
                 "event": {
@@ -549,8 +551,8 @@ class TestThreadRestore:
         restored_ids = []
         for event, history in [(first, False), (later, False), (current, True)]:
             await process_event(
-                db_session,
-                client,
+                db=db_session,
+                client=client,
                 connection=connection,
                 payload={"event": event},
                 from_history=history,

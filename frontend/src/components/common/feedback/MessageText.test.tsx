@@ -18,3 +18,68 @@ test("обычный текст и HTML отображаются как текс
   expect(container.querySelector("span, script")).toBeNull();
   expect(container).toHaveTextContent("Привет @Иван <script>alert(1)</script>");
 });
+
+test("делает обычные и Slack-ссылки кликабельными, сохраняя адрес", () => {
+  render(<MessageText content={'Сайт https://example.com/a. <https://example.com/item?a=1&amp;b=2|Задача>'} />);
+  expect(screen.getByRole("link", { name: "https://example.com/a" })).toHaveAttribute("href", "https://example.com/a");
+  const link = screen.getByRole("link", { name: "Задача" });
+  expect(link).toHaveAttribute("href", "https://example.com/item?a=1&b=2");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
+});
+
+test("сокращает подпись длинного URL, сохраняя полный адрес", () => {
+  const url = "https://example.com/?value=" + "a".repeat(150);
+  render(<MessageText content={url} />);
+  const link = screen.getByRole("link");
+  expect(link).toHaveAttribute("href", url);
+  expect(link.textContent!.length).toBeLessThanOrEqual(80);
+});
+
+test("сохраняет упоминания рядом со ссылками и не исполняет HTML", () => {
+  const { container } = render(<MessageText content="" parts={[
+    { text: "@Анна", user_id: "U1", is_self: true },
+    { text: ' <https://example.com|<img src=x>> <javascript:alert(1)|Опасно>' },
+  ]} />);
+  expect(screen.getByTitle("Упоминание вас")).toBeInTheDocument();
+  expect(container.querySelector("img")).toBeNull();
+  expect(screen.getAllByRole("link")).toHaveLength(1);
+  expect(screen.getByRole("link")).toHaveAttribute("href", "https://example.com");
+});
+
+test("редактор сохраняет исходные конструкции Slack", () => {
+  const content = "<https://example.com|Задача>";
+  render(<MessageText content={content} editing />);
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(screen.getByText(content)).toBeInTheDocument();
+});
+
+test("отделяет код, сохраняя переносы и упоминания вокруг блока", () => {
+  const { container } = render(<MessageText content="" parts={[
+    { text: "@Анна", user_id: "U1", is_self: true },
+    { text: "\n```  x = 1\nhttps://example.com " },
+    { text: "@Иван", user_id: "U2" },
+    { text: "```\n<https://example.com|Задача>" },
+  ]} />);
+  expect(container.querySelector("pre code")?.textContent).toBe("  x = 1\nhttps://example.com @Иван");
+  expect(container.querySelector("pre a, pre .bg-info-tint")).toBeNull();
+  expect(screen.getByTitle("Упоминание вас")).toBeInTheDocument();
+  expect(screen.getAllByRole("link")).toHaveLength(1);
+});
+
+test("незакрытый блок сохраняет текст и не исполняет HTML", () => {
+  const { container } = render(<MessageText content={'до ```<img src=x>\n  текст'} />);
+  expect(container.querySelector("pre")?.textContent).toBe("<img src=x>\n  текст");
+  expect(container.querySelector("img")).toBeNull();
+});
+
+test("Slack email отображается безопасной ссылкой", () => {
+  render(<MessageText content="<mailto:anna@example.com|Почта>" />);
+  expect(screen.getByRole("link", { name: "Почта" })).toHaveAttribute("href", "mailto:anna@example.com");
+});
+
+test("сохраняет несколько блоков кода и текст между ними", () => {
+  const { container } = render(<MessageText content={"Первый ```a\n  b``` Между ```c``` Последний"} />);
+  expect([...container.querySelectorAll("pre code")].map(code => code.textContent)).toEqual(["a\n  b", "c"]);
+  expect(container).toHaveTextContent("Между");
+  expect(container).toHaveTextContent("Последний");
+});

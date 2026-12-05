@@ -1035,6 +1035,7 @@ export interface ActiveCeleryTask {
 /** Раздел 15.5: значения по умолчанию для новых нод. */
 export interface SystemSettings {
   agent_activity_limit_mb: number;
+  chat_direct_history_days: number;
   chat_hidden_direct_retention_days: number;
   chat_hidden_thread_retention_days: number;
   default_timeout_seconds: number;

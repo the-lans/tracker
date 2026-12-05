@@ -2,6 +2,8 @@
 Общая классификация ошибок чтения Slack и ожидаемые права приложения.
 """
 
+from dataclasses import dataclass
+
 from clients.slack import SlackError
 
 OBJECT_UNAVAILABLE = frozenset(
@@ -46,3 +48,24 @@ EXPECTED_SCOPES = frozenset(
 
 def object_unavailable(exc: SlackError) -> bool:
     return exc.slack_code in OBJECT_UNAVAILABLE
+
+
+@dataclass(frozen=True)
+class SlackReadIssue:
+    channel_id: str
+    code: str | None
+    thread_ts: str | None = None
+
+    def describe(self) -> str:
+        reasons = {
+            "channel_not_found": "Диалог не найден или недоступен подключению",
+            "thread_not_found": "Обсуждение не найдено или недоступно",
+            "message_not_found": "Сообщение не найдено или недоступно",
+            "not_in_channel": "Нет участия в канале",
+            "access_denied": "Slack запретил доступ",
+            "no_permission": "Slack запретил доступ",
+        }
+        thread = f" · тред {self.thread_ts}" if self.thread_ts else ""
+        code = self.code or "unknown_error"
+        reason = reasons.get(code, "Ошибка чтения Slack")
+        return f"{self.channel_id}{thread}: {reason} ({code})"

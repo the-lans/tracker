@@ -15,6 +15,7 @@ from db.models.settings import (
     DEFAULT_AGENT_ACTIVITY_LIMIT_MB,
     DEFAULT_BACKUP_FOLDER,
     DEFAULT_BACKUP_RETENTION_COUNT,
+    DEFAULT_CHAT_DIRECT_HISTORY_DAYS,
     DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS,
     DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS,
     MAX_AGENT_ACTIVITY_LIMIT_MB,
@@ -48,6 +49,11 @@ class SystemSettingsBody(BaseModel):
     )
     model_config = ConfigDict(from_attributes=True)
 
+    chat_direct_history_days: int = Field(
+        default=DEFAULT_CHAT_DIRECT_HISTORY_DAYS,
+        ge=MIN_CHAT_RETENTION_DAYS,
+        le=MAX_CHAT_RETENTION_DAYS,
+    )
     chat_hidden_direct_retention_days: int = Field(
         default=DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS,
         ge=MIN_CHAT_RETENTION_DAYS,

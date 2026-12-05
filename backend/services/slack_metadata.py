@@ -33,7 +33,7 @@ def _name(*values: object) -> str | None:
     return None
 
 
-async def _lookup(
+async def lookup_metadata(
     db: AsyncSession,
     client: SlackClient,
     *,
@@ -152,7 +152,7 @@ def message_text_parts(
 async def refresh_own_profile(
     db: AsyncSession, client: SlackClient, *, connection: SlackConnection
 ) -> SlackMetadata:
-    return await _lookup(
+    return await lookup_metadata(
         db, client, connection=connection, kind="user", slack_id=connection.slack_user_id
     )
 
@@ -200,12 +200,12 @@ async def refresh_chat_metadata(
         user_ids.update(mentioned_user_ids(content))
     users: dict[str, SlackMetadata] = {}
     for user_id in sorted(user_ids):
-        users[user_id] = await _lookup(
+        users[user_id] = await lookup_metadata(
             db, client, connection=connection, kind="user", slack_id=user_id
         )
     for chat in chats:
         assert chat.slack_channel_id is not None
-        channel = await _lookup(
+        channel = await lookup_metadata(
             db, client, connection=connection, kind="conversation", slack_id=chat.slack_channel_id
         )
         if chat.slack_thread_ts:
@@ -218,7 +218,7 @@ async def refresh_chat_metadata(
         else:
             person = users.get(channel.peer_id or "")
             if channel.peer_id and person is None:
-                person = await _lookup(
+                person = await lookup_metadata(
                     db, client, connection=connection, kind="user", slack_id=channel.peer_id
                 )
             direct_name = (person.name or channel.peer_id) if person else None
