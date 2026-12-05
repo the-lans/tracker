@@ -2,12 +2,11 @@
 Обработчик SSH и разрешённые миграции сохраняются после checkout старого кода.
 """
 
-import io
+import ast
 import os
 import shutil
 import subprocess
 import sys
-import tarfile
 import textwrap
 from pathlib import Path
 
@@ -121,9 +120,38 @@ class TestMigrations:
         run_alembic(scratch_database, "upgrade", "head")
         root = tmp_path / "server"
         root.mkdir()
-        archive = subprocess.check_output(["git", "-C", str(ROOT), "archive", "origin/main"])
-        with tarfile.open(fileobj=io.BytesIO(archive)) as files:
-            files.extractall(root, filter="data")
+        # Фикстура прежней версии не зависит от refs, истории или глубины checkout.
+        for directory in ("backend", "alembic", "deploy", "scripts"):
+            shutil.copytree(
+                ROOT / directory,
+                root / directory,
+                ignore=shutil.ignore_patterns(
+                    ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"
+                ),
+            )
+        shutil.copy2(ROOT / ".gitignore", root / ".gitignore")
+        migration = "alembic/versions/fa1050000001_deploy_telegram.py"
+        (root / migration).unlink()
+        # Прежняя ORM не знает столбцы Telegram, добавленные этой миграцией.
+        model = root / "backend/db/models/settings.py"
+        source = model.read_text()
+        removed_lines: set[int] = set()
+        for node in ast.walk(ast.parse(source)):
+            if (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id.startswith("deploy_telegram_")
+            ):
+                assert node.end_lineno is not None
+                removed_lines.update(range(node.lineno, node.end_lineno + 1))
+        assert removed_lines, "В фикстуре не найдены ORM-поля миграции Telegram"
+        model.write_text(
+            "".join(
+                line
+                for number, line in enumerate(source.splitlines(keepends=True), 1)
+                if number not in removed_lines
+            )
+        )
         env = {
             **os.environ,
             "GIT_AUTHOR_NAME": "Тест",
@@ -139,7 +167,6 @@ class TestMigrations:
         previous = subprocess.check_output(
             ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
         ).strip()
-        migration = "alembic/versions/fa1050000001_deploy_telegram.py"
         shutil.copy2(ROOT / migration, root / migration)
         subprocess.run(["git", "-C", str(root), "add", migration], check=True)
         subprocess.run(
