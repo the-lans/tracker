@@ -1103,7 +1103,7 @@ class TestManualPromptStatus:
         processed = await process_manual_queue_once(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             redis_client=redis_client,
         )
@@ -1147,7 +1147,7 @@ class TestManualPromptStatus:
             await process_manual_queue_once(
                 db_session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 repos_path=tmp_path,
                 redis_client=redis_client,
             )

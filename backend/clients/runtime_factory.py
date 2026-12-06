@@ -108,9 +108,12 @@ class RuntimeFactory:
                 "command": args.get("command", args.get("input", args.get("patch", ""))),
             }
         if name == "Bash" and original_name != "write_stdin":
-            patch = patch_command(str(args.get("command", "")))
+            command = str(args.get("command", ""))
+            patch = patch_command(command)
             if patch is not None:
                 name, args = "apply_patch", {"command": patch}
+            elif re.match(r"apply_patch(?:\s|$)", command.lstrip()):
+                return ToolDecision(False, "Для patch разрешён только один quoted heredoc")
         if (
             name == "Bash"
             and original_name != "write_stdin"
