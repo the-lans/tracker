@@ -78,3 +78,31 @@ class TestChatMounts:
         )
         assert isinstance(allowed, PermissionResultAllow)
         assert isinstance(denied, PermissionResultDeny)
+
+
+class TestChatKubernetes:
+    async def test_kubernetes_mounts(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path / "repos"))
+        monkeypatch.setenv("CLAUDE_SESSIONS_ROOT", str(tmp_path / "sessions"))
+        monkeypatch.setenv("TRACKER_USER_FILES_ROOT", str(tmp_path / "files"))
+        monkeypatch.setenv("TRACKER_SESSION_KUBERNETES_DIR", "/host/kubernetes")
+
+        async def host_mount(root: Path) -> None:
+            return None
+
+        monkeypatch.setattr(docker_mounts, "resolve_root_mount", host_mount)
+        env, _, _, _ = await build_chat_cli_env(
+            chat_id=uuid.uuid4(), repositories=[], session_token="test"
+        )
+        args = json.loads(env[SESSION_DOCKER_SPEC_ENV])["docker_args"]
+        assert "type=bind,src=/host/kubernetes/kubectl,dst=/usr/local/bin/kubectl,readonly" in args
+        assert "KUBECONFIG=/opt/tracker-kubernetes/config" in args
+        callback = output_permission(tmp_path / "output", tmp_path)
+        assert isinstance(
+            await callback("Bash", {"command": "kubectl get pods"}, ToolPermissionContext()),
+            PermissionResultAllow,
+        )
+        assert isinstance(
+            await callback("mcp__cluster__get_pods", {}, ToolPermissionContext()),
+            PermissionResultAllow,
+        )

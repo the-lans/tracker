@@ -1,6 +1,7 @@
 """Скрытые личные чаты: API, упоминания, синхронизация и очистка истории."""
 
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -11,11 +12,12 @@ import sqlalchemy as sa
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from clients.slack import SlackClient
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.users import User
 from services import chat_retention, chats
 from services.chat_retention import purge_old_chats
-from services.slack_events import process_event
+from services.slack_events import _save_message, process_event
 from services.slack_sync import _sync_contents
 from tests.slack_history_support import historic_slack_clock as historic_slack_clock
 from tests.test_slack_events import FakeSlack
@@ -103,15 +105,15 @@ class TestChatVisibility:
     @pytest.mark.parametrize(
         "text,visible",
         [
-            ("Обычное сообщение", False),
-            ("<@U2> Ответь", False),
-            ("<@U10> Привет", False),
-            ("<!here> <!channel> <!everyone>", False),
+            ("Обычное сообщение", True),
+            ("<@U2> Ответь", True),
+            ("<@U10> Привет", True),
+            ("<!here> <!channel> <!everyone>", True),
             ("<@U1> Ответь", True),
             ("<@U1|старое имя>", True),
         ],
     )
-    async def test_only_exact_personal_mention_restores(
+    async def test_incoming_direct_message_restores(
         self,
         text: str,
         visible: bool,
@@ -141,7 +143,7 @@ class TestChatVisibility:
         chat, connection = await hidden_chat(db_session, current_user)
         await deliver(db_session, connection, message("<@U1> старое", -1))
         assert chat.hidden
-        await deliver(db_session, connection, message("<@U1> история", 1), history=True)
+        await deliver(db_session, connection, message("<@U1> история", -2), history=True)
         assert chat.hidden
         live = message("<@U1> новое", 2)
         await deliver(db_session, connection, live)
@@ -216,7 +218,7 @@ class TestChatVisibility:
         await deliver(db_session, connection, event)
         assert chat.hidden
 
-    async def test_history_discovery_never_restores_hidden_chat(
+    async def test_history_discovery_restores_new_direct_message(
         self,
         db_session: AsyncSession,
         current_user: User,
@@ -241,7 +243,7 @@ class TestChatVisibility:
         await _sync_contents(db_session, HistorySlack(), connection, BASE)  # type: ignore[arg-type]
         await db_session.commit()
         await db_session.refresh(chat)
-        assert chat.hidden
+        assert not chat.hidden
 
     async def test_hidden_chat_state_survives_history_retention(
         self,
@@ -282,8 +284,13 @@ class TestChatVisibility:
         )
         await db_session.commit()
 
-        class ReactionSlack(FakeSlack):
-            async def call(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
+        class ReactionSlack(SlackClient):
+            def __init__(self) -> None:
+                pass
+
+            async def call(
+                self, method: str, data: Mapping[str, Any], *, sending: bool = False
+            ) -> dict[str, Any]:
                 if method == "emoji.list":
                     return {"emoji": {}}
                 assert method == "reactions.get"
@@ -295,7 +302,7 @@ class TestChatVisibility:
 
         await process_event(
             db=db_session,
-            client=ReactionSlack(),  # type: ignore[arg-type]
+            client=ReactionSlack(),
             connection=connection,
             payload={
                 "event": {
@@ -424,3 +431,68 @@ class TestChatVisibility:
         await db_session.commit()
         rows = await chats.list_messages(db_session, chat=chat)
         assert [row.content for row in rows] == ["Новое сообщение"]
+
+
+class TestIncomingMessages:
+    @pytest.mark.parametrize("history", [False, True])
+    async def test_own_message(
+        self, db_session: AsyncSession, current_user: User, history: bool
+    ) -> None:
+        chat, connection = await hidden_chat(db_session, current_user)
+        event = {**message("Собственное сообщение", 5), "user": "U1"}
+        await deliver(db_session, connection, event, history=history)
+        await db_session.refresh(chat)
+        assert chat.hidden
+        assert chat.unread_at is None
+
+    @pytest.mark.parametrize("mention", [False, True])
+    async def test_channel_mention(
+        self, db_session: AsyncSession, current_user: User, mention: bool
+    ) -> None:
+        chat, connection = await hidden_chat(db_session, current_user)
+        chat.slack_channel_id = "C1"
+        chat.slack_thread_ts = timestamp(-10)
+        await db_session.commit()
+        event = {
+            **message("<@U1> Ответь" if mention else "Обычный ответ", 5),
+            "channel": "C1",
+            "channel_type": "channel",
+            "thread_ts": timestamp(-10),
+        }
+        await deliver(db_session, connection, event)
+        await db_session.refresh(chat)
+        assert chat.hidden is not mention
+
+    async def test_delayed_receipt(self, db_session: AsyncSession, current_user: User) -> None:
+        chat, connection = await hidden_chat(db_session, current_user)
+        chat.hidden = False
+        chat.created_at = BASE - timedelta(days=1)
+        chat.read_at = datetime.now(UTC) - timedelta(seconds=1)
+        await db_session.commit()
+        await deliver(db_session, connection, message("Пришло с задержкой", 5))
+        await db_session.refresh(chat)
+        assert chat.read_at is not None and chat.unread_at is not None
+        assert chat.unread_at > chat.read_at
+        first_unread = chat.unread_at
+        await deliver(db_session, connection, message("Пришло с задержкой", 5))
+        await db_session.refresh(chat)
+        assert chat.unread_at == first_unread
+
+    async def test_first_edited_snapshot(
+        self, db_session: AsyncSession, current_user: User
+    ) -> None:
+        chat, connection = await hidden_chat(db_session, current_user)
+        chat.created_at = BASE - timedelta(days=1)
+        await db_session.commit()
+        item = {**message("Новое исправленное сообщение", 20), "edited": {"ts": timestamp(30)}}
+        await _save_message(db=db_session, client=FakeSlack(), chat=chat, item=item)  # type: ignore[arg-type]
+        await db_session.commit()
+        await db_session.refresh(chat)
+        assert not chat.hidden and chat.unread_at is not None
+        await chats.set_visibility(db_session, user=current_user, chat_id=chat.id, hidden=True)
+        item["text"] = "Ещё одна правка"
+        item["edited"] = {"ts": timestamp(40)}
+        await _save_message(db=db_session, client=FakeSlack(), chat=chat, item=item)  # type: ignore[arg-type]
+        await db_session.commit()
+        await db_session.refresh(chat)
+        assert chat.hidden

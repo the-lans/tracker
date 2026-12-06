@@ -1,7 +1,7 @@
 """Личные секреты Slack и изоляция подключений одного workspace."""
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -11,7 +11,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.slack import router as slack_router
-from clients.slack import SlackError, SlackIdentity
+from clients.slack import SlackClient, SlackError, SlackIdentity
 from db.models.chats import SlackConnection, SlackEvent
 from db.models.users import User
 from services import slack_delivery
@@ -27,8 +27,13 @@ from tests.test_slack_events import signed
 def slack_identity(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> list[str]:
     seen: list[str] = []
 
-    class Client:
-        async def call(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
+    class Client(SlackClient):
+        def __init__(self) -> None:
+            pass
+
+        async def call(
+            self, method: str, data: Mapping[str, Any], *, sending: bool = False
+        ) -> dict[str, Any]:
             assert method == "users.info" and data == {"user": "U1"}
             return {
                 "user": {
@@ -158,14 +163,19 @@ async def test_shared_secret_respects_personal_channel_access(
     await db_session.commit()
     called: list[bool] = []
 
-    class Client:
+    class Client(SlackClient):
+        def __init__(self) -> None:
+            pass
+
         async def identity(self) -> SlackIdentity:
             return SlackIdentity(team_id="T1", user_id="U1")
 
         async def direct_conversations(self) -> list[dict[str, str]]:
             return [{"id": "D1"}] if has_access else [{"id": "D2"}]
 
-        async def call(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
+        async def call(
+            self, method: str, data: Mapping[str, Any], *, sending: bool = False
+        ) -> dict[str, Any]:
             if method == "users.info":
                 return {"user": {"id": data["user"], "profile": {}}}
             assert method == "conversations.history" and data["channel"] == "C1"

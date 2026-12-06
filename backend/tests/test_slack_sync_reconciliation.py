@@ -1,5 +1,6 @@
 """Полнота единственного обхода ЛС: реакции и адресная сверка отсутствующих сообщений."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
@@ -16,7 +17,7 @@ from services.slack_events import MISSING_SLACK_CONTENT
 from services.slack_sync import _sync_contents
 
 
-class SnapshotSlack:
+class SnapshotSlack(SlackClient):
     def __init__(self, *, listed: bool = True) -> None:
         self.listed = listed
         self.history: list[dict[str, Any]] = []
@@ -35,7 +36,9 @@ class SnapshotSlack:
     async def messages(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         return self.history
 
-    async def call(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
+    async def call(
+        self, method: str, data: Mapping[str, Any], *, sending: bool = False
+    ) -> dict[str, Any]:
         assert method == "reactions.get" and data["channel"] == "D1"
         timestamp = data["timestamp"]
         self.checked.append(timestamp)

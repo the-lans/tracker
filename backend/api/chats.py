@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Annotated, Literal
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
@@ -21,9 +22,11 @@ from db.models.chats import Chat, ChatMessage, SlackConnection, SlackMetadata
 from db.models.users import User
 from db.session import get_session
 from services import chats
+from services.chat_activity import read_chat_activity
 from services.chat_generation import queue_generation
 from services.chat_history_policy import history_window
 from services.chat_prompts import chat_commands, chat_variables, render_chat_prompt
+from services.chat_read_state import expired_unread_at, mark_read
 from services.chat_titles import MAX_CHAT_TITLE_LENGTH, short_chat_title
 from services.errors import NotFoundError, ValidationError
 from services.slack_delivery import resolve_delivery, send_slack_draft
@@ -53,6 +56,17 @@ class ChatResponse(BaseModel):
     id: uuid.UUID
     title: str = Field(max_length=MAX_CHAT_TITLE_LENGTH)
     last_message_at: datetime | None = None
+    response_completed_at: datetime | None = None
+    unread_at: datetime | None = None
+    read_at: datetime | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def unread(self) -> bool:
+        return self.unread_at is not None and (
+            self.read_at is None or self.unread_at > self.read_at
+        )
+
     hidden: bool = False
     hidden_at: datetime | None = None
     context_started_at: datetime | None = None
@@ -62,6 +76,7 @@ class ChatResponse(BaseModel):
     slack_team_id: str | None
     slack_channel_id: str | None
     slack_thread_ts: str | None
+    generation_id: uuid.UUID | None = None
     generation_status: str
     generation_mode: str = "draft"
     generation_error: str | None
@@ -108,6 +123,7 @@ class MessageResponse(BaseModel):
     attachments: list[dict[str, str]]
     deleted: bool
     reactions: list[ReactionResponse] = Field(default_factory=list)
+    emoji: list[ReactionResponse] = Field(default_factory=list)
 
 
 class MessagePageResponse(BaseModel):
@@ -118,6 +134,7 @@ class MessagePageResponse(BaseModel):
     removed_ids: list[uuid.UUID] = Field(default_factory=list)
     history_days: int | None = None
     history_cutoff: datetime | None = None
+    expired_unread_at: datetime | None = None
 
 
 class OutputFileResponse(BaseModel):
@@ -174,6 +191,35 @@ async def create_chat(body: CreateChat, db: Db, user: CurrentUser) -> Chat:
 @router.get("/{chat_id}", response_model=ChatResponse)
 async def get_chat(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> Chat:
     return await chats.get_chat(db, user=user, chat_id=chat_id)
+
+
+class ReadRequest(BaseModel):
+    at: datetime
+
+    @field_validator("at")
+    @classmethod
+    def aware_timestamp(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            raise ValueError("Требуется время с часовым поясом")
+        return value
+
+
+@router.post("/{chat_id}/read", status_code=204)
+async def mark_chat_read(chat_id: uuid.UUID, body: ReadRequest, db: Db, user: CurrentUser) -> None:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    await mark_read(db, chat, body.at)
+
+
+@router.get("/{chat_id}/activity/{generation_id}")
+async def chat_activity(
+    chat_id: uuid.UUID,
+    generation_id: uuid.UUID,
+    db: Db,
+    user: CurrentUser,
+    after: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, object]:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    return await read_chat_activity(db, chat=chat, generation_id=generation_id, after=after)
 
 
 @router.post("/{chat_id}/reset-context", response_model=ChatResponse)
@@ -273,6 +319,7 @@ async def message_page(
 ) -> MessagePageResponse:
     chat = await chats.get_chat(db, user=user, chat_id=chat_id)
     days, cutoff = await history_window(db, chat)
+    expired_unread = await expired_unread_at(db, chat, cutoff)
     messages, more = await chats.message_page(
         db=db, chat=chat, limit=limit, before=before, after=after, cutoff=cutoff
     )
@@ -290,6 +337,7 @@ async def message_page(
         removed_ids=[identity for identity in identities if identity not in found],
         history_days=days,
         history_cutoff=cutoff,
+        expired_unread_at=expired_unread,
     )
 
 
@@ -318,6 +366,11 @@ async def _message_responses(
     reaction_names = {
         str(reaction["name"]) for message in messages for reaction in message.reactions
     }
+    reaction_names.update(
+        name
+        for message in messages
+        for name in re.findall(r":([A-Za-z0-9_+\-]+):", message.content)
+    )
     if chat.slack_team_id and reaction_names:
         cached_emoji = await db.scalars(
             sa.select(SlackMetadata).where(
@@ -352,6 +405,13 @@ async def _message_responses(
             if entry:
                 reaction.image_url = entry.avatar_url
                 reaction.emoji_name = entry.peer_id
+        item.emoji = [
+            ReactionResponse(
+                name=name, count=0, image_url=entry.avatar_url, emoji_name=entry.peer_id
+            )
+            for name, entry in emoji.items()
+            if f":{name}:" in message.content
+        ]
         result.append(item)
     return result
 

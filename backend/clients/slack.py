@@ -143,6 +143,41 @@ class SlackClient:
             )
         return body
 
+    async def user_info(self, user_id: str) -> dict[str, Any]:
+        data = await self.call("users.info", {"user": user_id})
+        user = data.get("user")
+        if not isinstance(user, dict) or user.get("id") != user_id:
+            raise SlackError("некорректный профиль пользователя")
+        return user
+
+    async def conversation_info(self, channel_id: str) -> dict[str, Any]:
+        data = await self.call("conversations.info", {"channel": channel_id})
+        channel = data.get("channel")
+        if not isinstance(channel, dict) or channel.get("id") != channel_id:
+            raise SlackError("некорректный профиль диалога")
+        return channel
+
+    async def emoji_catalog(self) -> dict[str, Any]:
+        data = await self.call("emoji.list", {})
+        catalog = data.get("emoji")
+        if not isinstance(catalog, dict):
+            raise SlackError("некорректный каталог emoji")
+        return catalog
+
+    async def message_snapshot(self, *, channel: str, timestamp: str) -> dict[str, Any]:
+        data = await self.call(
+            "reactions.get", {"channel": channel, "timestamp": timestamp, "full": True}
+        )
+        message = data.get("message")
+        if (
+            data.get("type") != "message"
+            or data.get("channel") != channel
+            or not isinstance(message, dict)
+            or message.get("ts") != timestamp
+        ):
+            raise SlackError("некорректный снимок сообщения", transient=True)
+        return message
+
     async def identity(self) -> SlackIdentity:
         data = await self.call("auth.test", {})
         team, user = data.get("team_id"), data.get("user_id")

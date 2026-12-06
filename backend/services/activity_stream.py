@@ -94,9 +94,9 @@ def safe_details(value: Any, secrets: tuple[str, ...]) -> tuple[str, bool]:
 
 
 class ActivityPublisher:
-    def __init__(self, redis: Redis, context: ActiveNodeContext) -> None:
+    def __init__(self, redis: Redis, context: ActiveNodeContext | None = None) -> None:
         self.redis = redis
-        self.context = context
+        self.context = context if context is not None else ActiveNodeContext()
         self.node_id: uuid.UUID | None = None
         self.pending: list[dict[str, Any]] = []
         self._queue: deque[tuple[uuid.UUID, uuid.UUID, dict[str, Any]]] = deque()
@@ -109,9 +109,12 @@ class ActivityPublisher:
     def expected_events(self, node_id: uuid.UUID) -> int | None:
         return self._expected.get(node_id)
 
+    def _active_ids(self) -> tuple[uuid.UUID | None, uuid.UUID | None]:
+        return self.context.node_log_id, self.context.task_id
+
     async def __call__(self, event: dict[str, Any]) -> None:
         # Только ограниченное помещение в очередь — никаких SQL/Redis в пути SDK.
-        node_id, task_id = self.context.node_log_id, self.context.task_id
+        node_id, task_id = self._active_ids()
         if node_id is None or task_id is None or event.get("kind") == "flush":
             return
         self._expected[node_id] = self._expected.get(node_id, 0) + 1

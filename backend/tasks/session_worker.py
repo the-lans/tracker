@@ -41,8 +41,6 @@ from db.models.enums import (
     TaskStatus,
 )
 from db.models.logs import NodeLog
-from db.models.mcp import McpServer
-from db.models.repositories import Repository, TemplateMcpServer
 from db.models.tasks import Task, TaskParentSummary, TaskRepository
 from db.models.users import User
 from db.session import async_session_factory
@@ -111,6 +109,7 @@ from services.refining_chat import (
     start_chat,
 )
 from services.remote_control import bridge_unavailable, record_bridge_status
+from services.repository_mcp import repository_mcp_servers
 from services.session_container import SESSION_CLI_PATH, build_session_cli_env
 from services.session_events import record_new_session
 from services.session_heartbeat import (
@@ -182,15 +181,12 @@ async def _resolve_mcp_servers_for_task(
     task: Task,
 ) -> dict[str, McpServerConfig]:
     """Раздел 10.5: MCP-серверы, доступные через шаблоны репозиториев задачи."""
-    stmt = (
-        sa.select(McpServer)
-        .join(TemplateMcpServer, TemplateMcpServer.mcp_server_id == McpServer.id)
-        .join(Repository, Repository.default_template_id == TemplateMcpServer.template_id)
-        .join(TaskRepository, TaskRepository.repository_id == Repository.id)
-        .where(TaskRepository.task_id == task.id)
-        .distinct()
+    repository_ids = list(
+        await db_session.scalars(
+            sa.select(TaskRepository.repository_id).where(TaskRepository.task_id == task.id)
+        )
     )
-    servers = (await db_session.execute(stmt)).scalars().all()
+    servers = await repository_mcp_servers(db_session, repository_ids)
     return {server.name: build_mcp_server_config(server, task=task) for server in servers}
 
 

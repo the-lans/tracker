@@ -71,7 +71,9 @@ def _auth_headers(mcp_server: McpServer) -> dict[str, str]:
     return {"X-Api-Key": token}
 
 
-def build_mcp_server_config(mcp_server: McpServer, *, task: Task) -> McpHttpServerConfig:
+def build_mcp_server_config(
+    mcp_server: McpServer, *, task: Task | None = None, workspace: str | None = None
+) -> McpHttpServerConfig:
     """Собирает итоговую конфигурацию одного MCP-сервера для `ClaudeAgentOptions.mcp_servers`."""
     headers = _auth_headers(mcp_server)
 
@@ -82,11 +84,26 @@ def build_mcp_server_config(mcp_server: McpServer, *, task: Task) -> McpHttpServ
             template = mcp_server.isolation_path_template
             validate_isolation_path_template(template)
             assert template is not None  # validate_isolation_path_template уже это проверило
-            rendered_path = render_isolation_path(template, task=task, mcp_server=mcp_server)
+            if task is not None:
+                rendered_path = render_isolation_path(template, task=task, mcp_server=mcp_server)
+            elif workspace is not None:
+                rendered_path = str(
+                    PurePosixPath(
+                        render_template(
+                            template,
+                            {
+                                "task.repos_path": workspace.rstrip("/") + "/",
+                                "mcp_server.name": mcp_server.name,
+                            },
+                        )
+                    )
+                )
+            else:
+                raise ValueError("Для изоляции MCP требуется рабочий каталог сессии")
             logger.info(
                 "mcp_isolation_path_rendered",
                 mcp_server_id=str(mcp_server.id),
-                task_code=task.code,
+                task_code=task.code if task else None,
                 rendered_path=rendered_path,
             )
             headers[_ISOLATION_PATH_HEADER] = rendered_path

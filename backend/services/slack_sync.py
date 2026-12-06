@@ -34,7 +34,7 @@ from services.slack_events import (
 from services.slack_message_refs import SEARCH_DATE_OVERLAP, thread_root
 from services.slack_metadata import refresh_chat_metadata
 from services.slack_preferences import complete_backfill
-from services.slack_reactions import message_snapshot, save_reactions
+from services.slack_reactions import save_reactions
 from services.slack_read_state import mark_read as _mark_read
 from services.slack_read_state import read_due as _read_due
 
@@ -148,8 +148,8 @@ async def _reconcile_missing(
         if not chat.slack_thread_ts:
             assert chat.slack_channel_id is not None and message.slack_ts is not None
             try:
-                snapshot = await message_snapshot(
-                    client, channel=chat.slack_channel_id, timestamp=message.slack_ts
+                snapshot = await client.message_snapshot(
+                    channel=chat.slack_channel_id, timestamp=message.slack_ts
                 )
             except SlackError as exc:
                 if exc.slack_code != "message_not_found":
@@ -179,6 +179,7 @@ async def _reconcile_missing(
                 )
                 continue
         message.content = MISSING_SLACK_CONTENT
+        message.slack_blocks = []
         message.deleted = True
         message.reactions = []
         changed = True

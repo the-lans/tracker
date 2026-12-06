@@ -1,3 +1,4 @@
+import { ChatActivity } from "./ChatActivity";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Maximize2, RotateCcw } from "lucide-react";
@@ -11,11 +12,11 @@ export interface DiscussionMessage {
   local_status?: string | null; local_error?: string | null; rendered_prompt?: string | null;
 }
 
-export function LocalDiscussion({ message, onRetry, retryDisabled = false }: { message: DiscussionMessage; onRetry?: () => void; retryDisabled?: boolean }) {
+export function LocalDiscussion({ chatId, message, onRetry, retryDisabled = false }: { chatId?: string; message: DiscussionMessage; onRetry?: () => void; retryDisabled?: boolean }) {
   const [open, setOpen] = useState(false);
   const pending = ["queued", "running", "awaiting_limit"].includes(message.local_status ?? "");
   const sections: OutputSection[] = [{title: "Промт", text: message.local_prompt ?? "", view: "plain"}];
-  if (message.rendered_prompt) sections.push({title: "Полный запрос к модели", text: message.rendered_prompt, view: "plain"});
+  if (message.rendered_prompt) sections.push({title: "Полный запрос к модели", text: message.rendered_prompt, view: "plain", collapsed: true});
   if (message.content) sections.push({title: "Ответ LLM", text: message.content, view: "agent"});
   if (message.local_error) sections.push({title: "Ошибка", text: message.local_error, view: "plain"});
   return <div className="@container flex min-w-0 flex-col gap-3" aria-label="Локальное обсуждение">
@@ -25,6 +26,7 @@ export function LocalDiscussion({ message, onRetry, retryDisabled = false }: { m
         onClick={() => setOpen(true)}><Maximize2 className="size-3" /> Полный вывод</button>
     </div>
     <MessageBubble role="user" text={message.local_prompt ?? ""} caption={<span className="flex flex-wrap items-center gap-2">{message.author}<MessageTime value={message.created_at} /></span>} />
+    {pending && chatId && <ChatActivity chatId={chatId} generationId={message.id} active />}
     {pending && <MessageBubble role="llm" text="" thinking
       caption={message.local_status === "awaiting_limit" ? "Ожидание лимита" : undefined} />}
     {message.content && <MessageBubble role="llm" text={message.content} />}
@@ -35,6 +37,6 @@ export function LocalDiscussion({ message, onRetry, retryDisabled = false }: { m
       </Button>
     </div>}
     <ConversationOutputSheet sections={sections} title="Локальное обсуждение" filename={`chat-discussion-${message.id}.md`}
-      open={open} onOpenChange={setOpen} />
+      open={open} onOpenChange={setOpen}>{chatId && open && <ChatActivity chatId={chatId} generationId={message.id} active={pending} history />}</ConversationOutputSheet>
   </div>;
 }

@@ -11,6 +11,7 @@ interface MessagePage<T> {
   removed_ids?: string[];
   history_days?: number | null;
   history_cutoff?: string | null;
+  expired_unread_at?: string | null;
 }
 interface Timeline<T> extends MessagePage<T> { catchingUp: boolean; refreshOffset: number; resetHistory: boolean }
 const PAGE_SIZE = 50;
@@ -131,7 +132,7 @@ export function useChatMessages<T extends TimelineMessage>(chatId: string, activ
       }
     },
   });
-  return { ...query, data: query.data?.items, hasOlder: Boolean(query.data?.older_cursor),
+  return { ...query, data: query.data?.items, catchingUp: query.data?.catchingUp ?? false, expiredUnreadAt: query.data?.expired_unread_at, hasOlder: Boolean(query.data?.older_cursor),
     loadOlder: () => {
       if (olderRequest.current) return;
       olderRequest.current = true;

@@ -340,6 +340,12 @@ class TestSyncResilience:
             ) -> list[dict[str, Any]]:
                 return []
 
+            async def message_snapshot(self, *, channel: str, timestamp: str) -> dict[str, Any]:
+                result = await self.call(
+                    "reactions.get", {"channel": channel, "timestamp": timestamp}
+                )
+                return cast(dict[str, Any], result["message"])
+
             async def call(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
                 assert method == "reactions.get"
                 return {

@@ -18,6 +18,7 @@ from db.models.activity import AgentActivityEvent, AgentActivityJournal, AgentAc
 from db.models.agent_prompts import AgentPromptOverride
 from db.models.backups import BackupRun
 from db.models.categories import TaskCategory, TaskCategoryLibraryPrompt
+from db.models.chat_activity import ChatActivityEvent, ChatActivityJournal
 from db.models.chats import Chat, ChatMessage, SlackConnection, SlackEvent
 from db.models.daily import (
     DailyEvent,
@@ -47,6 +48,8 @@ from db.models.users import AllowedEmail, User
 
 __all__ = [
     "DockerImageState",
+    "ChatActivityEvent",
+    "ChatActivityJournal",
     "AgentActivityEvent",
     "AgentActivityJournal",
     "AgentActivityUsage",

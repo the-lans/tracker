@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { InlinePart, TableAlign } from "@/lib/agentMarkdown";
 import { cn } from "@/lib/utils";
 import { AgentInline } from "@/components/common/feedback/AgentInline";
@@ -13,10 +14,11 @@ const CELL_CLASS = "border border-border px-2.5 py-1 align-top";
 // широкой ленте таблица помещается, на узкой не сжимается до столбика слов.
 const CELL_TEXT_CLASS = "max-w-[max(28ch,40cqw)] [overflow-wrap:anywhere]";
 
-interface AgentMarkdownTableProps {
+interface MarkdownTableProps {
   align: TableAlign[];
   header: InlinePart[][];
   rows: InlinePart[][][];
+  renderCell?: (parts: InlinePart[]) => ReactNode;
 }
 
 /**
@@ -25,7 +27,7 @@ interface AgentMarkdownTableProps {
  * прокручивается в своём блоке, а не растягивает страницу. Ширина колонки —
  * по тексту, с пределом под ширину ленты; длинный текст переносится в ячейке.
  */
-export function AgentMarkdownTable({ align, header, rows }: AgentMarkdownTableProps) {
+export function MarkdownTable({ align, header, rows, renderCell }: MarkdownTableProps) {
   return (
     <div className="@container max-w-full overflow-x-auto">
       <table className="w-max min-w-full border-collapse font-mono text-small">
@@ -34,7 +36,7 @@ export function AgentMarkdownTable({ align, header, rows }: AgentMarkdownTablePr
             {header.map((cell, column) => (
               <th key={column} scope="col" className={cn(CELL_CLASS, "font-bold text-text", ALIGN_CLASS[align[column]])}>
                 <div className={CELL_TEXT_CLASS}>
-                  <AgentInline parts={cell} />
+                  {renderCell ? renderCell(cell) : <AgentInline parts={cell} />}
                 </div>
               </th>
             ))}
@@ -46,7 +48,7 @@ export function AgentMarkdownTable({ align, header, rows }: AgentMarkdownTablePr
               {row.map((cell, column) => (
                 <td key={column} className={cn(CELL_CLASS, ALIGN_CLASS[align[column]])}>
                   <div className={CELL_TEXT_CLASS}>
-                    <AgentInline parts={cell} />
+                    {renderCell ? renderCell(cell) : <AgentInline parts={cell} />}
                   </div>
                 </td>
               ))}

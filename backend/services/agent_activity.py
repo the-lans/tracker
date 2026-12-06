@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.activity import AgentActivityEvent, AgentActivityJournal, AgentActivityUsage
+from db.models.chat_activity import ChatActivityJournal
 from db.models.enums import NodeLogStatus
 from db.models.logs import NodeLog
 from db.models.settings import (
@@ -114,7 +115,10 @@ async def _prune(
         journal.payload_bytes = 0
         journal.deleted = True
         count += 1
-    return count
+    # Поздний импорт разрывает цикл двух хранилищ с общим бюджетом.
+    from services.chat_activity import prune_chat_activity
+
+    return count + await prune_chat_activity(db, usage, target)
 
 
 async def cleanup_activity(db: AsyncSession) -> int:
@@ -125,6 +129,12 @@ async def cleanup_activity(db: AsyncSession) -> int:
             sa.select(
                 sa.func.coalesce(sa.func.sum(AgentActivityJournal.payload_bytes), 0),
             )
+        )
+        or 0
+    )
+    usage.payload_bytes += int(
+        await db.scalar(
+            sa.select(sa.func.coalesce(sa.func.sum(ChatActivityJournal.payload_bytes), 0))
         )
         or 0
     )

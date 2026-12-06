@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import sqlalchemy as sa
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny, RateLimitInfo
-from claude_agent_sdk.types import ToolPermissionContext
+from claude_agent_sdk.types import McpServerConfig, ToolPermissionContext
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +27,7 @@ from db.session import async_session_factory
 from prompts.catalog import PromptTexts, prompt_text
 from services.account_router import RATE_LIMIT
 from services.agent_prompts import load_prompt_texts
+from services.chat_activity import ChatActivityPublisher
 from services.chat_history_policy import (
     direct_cutoff,
     prepare_direct_session,
@@ -48,7 +49,9 @@ from services.llm_account_choice import LlmLimitWaitError
 from services.llm_accounts import mark_account_rate_limited
 from services.llm_routing import TurnRoute, llm_session_token, publish_route
 from services.maintenance import ensure_not_in_maintenance, work_admission
+from services.mcp_config import build_mcp_server_config
 from services.redis_connection import redis_connection
+from services.repository_mcp import repository_mcp_servers
 from services.session_container import SESSION_CLI_PATH
 
 logger = get_logger("chat_generation")
@@ -159,7 +162,7 @@ def output_permission(
     async def can_use_tool(
         tool_name: str, tool_input: dict[str, Any], _context: ToolPermissionContext
     ) -> PermissionResultAllow | PermissionResultDeny:
-        if tool_name in {"Read", "Glob", "Grep"}:
+        if tool_name in {"Read", "Glob", "Grep", "Bash"} or tool_name.startswith("mcp__"):
             return PermissionResultAllow()
         if tool_name in {"Write", "Edit"}:
             raw = tool_input.get("file_path")
@@ -346,6 +349,22 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     if previous_session and claimed.session_system_prompt is not None
                     else prompt_text("system.chat", texts)
                 )
+                repository_ids = [version.repository_id for version in versions]
+                servers = await repository_mcp_servers(db, repository_ids)
+                http_configs = {
+                    server.name: build_mcp_server_config(
+                        server, workspace=str(session_directory(chat_id))
+                    )
+                    for server in servers
+                }
+                mcp_servers: dict[str, McpServerConfig] = {
+                    name: config for name, config in http_configs.items()
+                }
+                header_secrets = tuple(
+                    value.removeprefix("Bearer ")
+                    for config in http_configs.values()
+                    for value in config.get("headers", {}).values()
+                )
                 request = _prompt(prompt, rows, records, texts, discussion=is_discussion)
                 display_request = _prompt(
                     display_prompt, rows, records, texts, discussion=is_discussion
@@ -365,7 +384,7 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     prompt_texts=texts,
                     cwd=str(cwd),
                     permission_mode="default",
-                    mcp_servers={},
+                    mcp_servers=mcp_servers,
                     claude_config_dir=str(config),
                     enable_remote_control=False,
                     can_use_tool=output_permission(
@@ -375,7 +394,7 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     cli_path=str(SESSION_CLI_PATH),
                     cli_env=cli_env,
                 )
-                options.tools = ["Read", "Glob", "Grep", "Write", "Edit"]
+                options.tools = ["Read", "Glob", "Grep", "Write", "Edit", "Bash"]
                 options.max_turns = 50
                 directories = (
                     f"\nКаталог входящих вложений: {incoming}. "
@@ -403,10 +422,18 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     async with async_session_factory() as db:
                         await mark_account_rate_limited(db, route.account_id, resets_at=reset)
 
+                activity = ChatActivityPublisher(
+                    redis,
+                    chat_id=chat_id,
+                    generation_id=generation_id,
+                    secrets=(*header_secrets, token),
+                )
                 rejected_accounts: set[uuid.UUID] = set()
                 while True:
                     session = ClaudeCodeSession(
-                        TrackerSdkClient(options=options), on_rate_limit=rate_limit
+                        TrackerSdkClient(options=options),
+                        on_rate_limit=rate_limit,
+                        on_activity=activity,
                     )
                     if heartbeat.done():
                         heartbeat.result()
@@ -421,7 +448,10 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                             await turn
                         heartbeat.result()
                         raise RuntimeError("Потерян контроль сессии чата")
-                    result = await turn
+                    try:
+                        result = await turn
+                    finally:
+                        await activity.drain()
                     if not result.is_error and result.text.strip():
                         break
                     if result.assistant_error not in ACCOUNT_ROUTE_ERRORS:
@@ -460,6 +490,10 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                             session_id=result.session_id,
                             session_system_prompt=system_prompt,
                             llm_account_id=route.account_id,
+                            response_completed_at=sa.func.statement_timestamp(),
+                            unread_at=sa.func.greatest(
+                                Chat.unread_at, sa.func.statement_timestamp()
+                            ),
                             generation_status="idle",
                             generation_error=None,
                             generation_started_at=None,

@@ -3,6 +3,9 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } f
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Braces, Eye, Hash, MessageCircle, MessagesSquare, Save, Send, Sparkles, Plus, MessageSquarePlus, Check, X } from "lucide-react";
 import { ChatPromptInput, type ChatPromptControls } from "@/components/chats/ChatPromptInput";
+import { CollapsibleSection } from "@/components/common/feedback/CollapsibleSection";
+import { ChatActivityHistory } from "@/components/chats/ChatActivityHistory";
+import { ChatActivity } from "@/components/chats/ChatActivity";
 import { LocalDiscussion } from "@/components/chats/LocalDiscussion";
 import { LlmAccountBadge } from "@/components/common/feedback/LlmAccountBadge";
 import { ResetContextButton } from "@/components/common/actions/ResetContextButton";
@@ -45,12 +48,16 @@ interface Chat {
   id: string;
   title: string;
   last_message_at?: string | null;
+  unread?: boolean;
+  unread_at?: string | null;
+  response_completed_at?: string | null;
   hidden?: boolean;
   context_started_at?: string | null;
   draft: string;
   llm_account_id?: string | null;
   slack_team_id: string | null;
   slack_thread_ts: string | null;
+  generation_id?: string | null;
   generation_status: string;
   generation_mode?: "draft" | "discussion";
   generation_error: string | null;
@@ -60,15 +67,16 @@ interface Chat {
   repository_versions: { repository_id: string; name: string; commit: string }[];
 }
 interface Attachment { id: string; name: string; path: string; status: string; error?: string }
-interface Message { id: string; received_at?: string; created_at?: string; author: string; author_name?: string | null; author_avatar_url?: string | null; content: string; content_parts?: MessageTextPart[]; local_prompt?: string | null; local_status?: string | null; local_error?: string | null; rendered_prompt?: string | null; attachments: Attachment[]; deleted: boolean; reactions?: MessageReaction[] }
+interface Message { id: string; received_at?: string; created_at?: string; author: string; author_name?: string | null; author_avatar_url?: string | null; content: string; content_parts?: MessageTextPart[]; local_prompt?: string | null; local_status?: string | null; local_error?: string | null; rendered_prompt?: string | null; attachments: Attachment[]; deleted: boolean; reactions?: MessageReaction[]; emoji?: MessageReaction[] }
 interface OutputFile { path: string; name: string }
 const ACTIVE = ["queued", "running", "awaiting_limit"];
 const textareaClass = "min-h-28 w-full rounded-md border border-border bg-surface p-3 text-text disabled:opacity-60";
 
-function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, contextStartedAt, contextAction, info, children, hasOlder, loadingOlder, olderError, loadOlder, onRetryDiscussion, retryDisabled }: {
+function ChatMessageFeed({ unreadAt, chatId, fullscreen, fixedComposer, docked, messages, contextStartedAt, contextAction, info, children, hasOlder, loadingOlder, olderError, loadOlder, onRetryDiscussion, retryDisabled }: {
   chatId: string;
   onRetryDiscussion: (prompt: string) => void;
   retryDisabled: boolean;
+  unreadAt?: string | null;
   fullscreen: boolean;
   messages: Message[] | undefined;
   hasOlder: boolean;
@@ -84,6 +92,31 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
 }) {
   const { ref, contentRef, onScroll, following, awayFromBottom, hasUnseen, scrollToBottom, refreshPosition } = useStickToBottom<HTMLDivElement>(messages, messages?.[0]?.id);
   useLayoutEffect(refreshPosition, [fullscreen, refreshPosition]);
+  const queryClient = useQueryClient();
+  const readSnapshot = useRef<string | null>(null);
+  useEffect(() => {
+    async function read() {
+      if (!unreadAt || readSnapshot.current === unreadAt || !following || document.visibilityState !== "visible" || !ref.current?.clientHeight) return;
+      const bounds = ref.current.getBoundingClientRect();
+      const viewportBottom = (window.visualViewport?.height ?? window.innerHeight) + (window.visualViewport?.offsetTop ?? 0);
+      if (bounds.bottom <= 0 || bounds.top >= viewportBottom || bounds.bottom > viewportBottom + 2) return;
+      readSnapshot.current = unreadAt;
+      try {
+        await api.post(`/chats/${chatId}/read`, { at: unreadAt });
+        await queryClient.invalidateQueries({ queryKey: ["chats"] });
+      } catch { readSnapshot.current = null; }
+    }
+    void read();
+    document.addEventListener("visibilitychange", read);
+    window.addEventListener("scroll", read, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => { void read(); });
+    if (ref.current) observer?.observe(ref.current);
+    return () => {
+      document.removeEventListener("visibilitychange", read);
+      window.removeEventListener("scroll", read);
+      observer?.disconnect();
+    };
+  }, [chatId, unreadAt, following, messages, queryClient, ref]);
   const markerIndex = contextStartedAt
     ? (messages ?? []).findIndex((message) => {
       const timestamp = message.created_at ?? message.received_at;
@@ -133,7 +166,7 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
               && <DateSeparator at={Date.parse(message.created_at)} className="py-3" />}
             {index === markerIndex && contextAction}
             {message.local_prompt !== undefined && message.local_prompt !== null ? (
-            <div key={message.id} className="min-w-0 border-t border-border py-3"><LocalDiscussion message={message} onRetry={() => onRetryDiscussion(message.local_prompt ?? "")} retryDisabled={retryDisabled} /></div>
+            <div key={message.id} className="min-w-0 border-t border-border py-3"><LocalDiscussion chatId={chatId} message={message} onRetry={() => onRetryDiscussion(message.local_prompt ?? "")} retryDisabled={retryDisabled} /></div>
           ) : (
             <div key={message.id} className={cn("min-w-0 first:pt-0", continuesMessageGroup(message, messages[index - 1], index === markerIndex) ? "py-1" : "border-t border-border py-3")} >
               {!continuesMessageGroup(message, messages[index - 1], index === markerIndex) && <div className="mb-2 flex min-w-0 items-center gap-2.5">
@@ -141,7 +174,7 @@ function ChatMessageFeed({ chatId, fullscreen, fixedComposer, docked, messages, 
                 <span className="min-w-0 break-words text-small font-semibold text-text-2">{message.author_name || message.author}</span>
                 <MessageTime value={message.created_at} />
               </div>}
-              <MessageText content={message.content} parts={message.content_parts} />
+              <MessageText emoji={message.emoji} content={message.content} parts={message.content_parts} />
               {message.attachments?.map((file) => {
                 const url = `/api/chats/${chatId}/files?path=${encodeURIComponent(file.path)}`;
                 if (file.status === "available" && previewKindOf(file.path) === "image" && canOpenInNewTab(file.path)) {
@@ -296,7 +329,14 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
   const uncertain = ["sending", "unknown"].includes(chat.data.delivery_status ?? "");
   const canResetContext = !chat.data.slack_team_id || !chat.data.slack_thread_ts;
   const busy = resetContext.isPending || active || uncertain || save.isPending || generate.isPending || discuss.isPending || send.isPending;
+  const lastLoadedAt = (messages.data ?? []).reduce((latest, item) => Math.max(latest, Date.parse(item.created_at ?? "") || 0, Date.parse(item.received_at ?? "") || 0), 0);
+  const latestResponseLoaded = chat.data.unread_at === chat.data.response_completed_at
+    && (chat.data.generation_mode !== "discussion" || messages.data?.some(item => item.id === chat.data.generation_id && item.local_status === "idle"));
+  const readyToRead = Boolean(messages.data && !messages.catchingUp && !messages.isError
+    && (latestResponseLoaded || (chat.data.unread_at != null && messages.expiredUnreadAt === chat.data.unread_at) || Date.parse(chat.data.unread_at ?? "") <= lastLoadedAt));
   const chatInfo = <div className="space-y-3 break-words [overflow-wrap:anywhere]">
+      {chat.data.generation_id && ACTIVE.includes(chat.data.generation_status) && chat.data.generation_mode !== "discussion" && <ChatActivity chatId={chatId} generationId={chat.data.generation_id} active />}
+      {chat.data.generation_id && !ACTIVE.includes(chat.data.generation_status) && chat.data.generation_mode !== "discussion" && <ChatActivityHistory chatId={chatId} generationId={chat.data.generation_id} />}
       {messages.isLoading && <p role="status">Загрузка сообщений…</p>}
       {messages.isError && <p role="alert">Не удалось загрузить сообщения</p>}
       {chat.data.repository_versions.length > 0 && (
@@ -351,7 +391,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
           onReset={() => resetContext.mutate()} />}
         <FullscreenButton fullscreen={fullscreen} onClick={() => setFullscreen((prev) => !prev)} className="size-7 min-h-0! min-w-0!" />
       </div>
-      <ChatMessageFeed onRetryDiscussion={(text) => discuss.mutate({ text })} retryDisabled={busy} info={chatInfo} chatId={chatId} docked={docked} fullscreen={fullscreen} fixedComposer={docked || syncComposerHeight} messages={messages.data}
+      <ChatMessageFeed unreadAt={readyToRead ? chat.data.unread_at : undefined} onRetryDiscussion={(text) => discuss.mutate({ text })} retryDisabled={busy} info={chatInfo} chatId={chatId} docked={docked} fullscreen={fullscreen} fixedComposer={docked || syncComposerHeight} messages={messages.data}
         hasOlder={messages.hasOlder} loadingOlder={messages.loadingOlder} olderError={messages.olderError} loadOlder={() => messages.loadOlder()}
         contextStartedAt={chat.data.context_started_at}
         contextAction={canResetContext && <ContextResetMarker
@@ -427,10 +467,7 @@ function ChatListGroup({ title, chats, selected, onSelect, onVisibilityChange, v
   visibilityPending: boolean;
 }) {
   return (
-    <section aria-label={title} className="flex min-w-0 flex-col gap-1">
-      <h2 className="flex items-center justify-between px-2 py-2 text-caption font-bold uppercase tracking-wide text-text-3">
-        {title}<Badge>{chats.length}</Badge>
-      </h2>
+    <CollapsibleSection title={title} count={chats.length} storageKey={`chat-group:${title}`}>
       {chats.length === 0 && <p className="px-2 py-2 text-small text-text-3">Нет чатов</p>}
       {chats.map((chat) => {
         const Icon = chat.slack_team_id && chat.slack_thread_ts ? Hash : MessageCircle;
@@ -442,6 +479,7 @@ function ChatListGroup({ title, chats, selected, onSelect, onVisibilityChange, v
                 selected === chat.id && "bg-accent-tint text-accent hover:bg-accent-tint hover:text-accent")}
               onClick={() => onSelect(chat.id)}>
               <Icon aria-hidden="true" />
+              {chat.unread && <span aria-label="Непрочитанные сообщения" className="size-2 shrink-0 rounded-full bg-red-500" />}
               <span className="flex min-w-0 flex-1 flex-col items-start gap-1">
                 <span title={chat.title} className="min-w-0 line-clamp-2 [overflow-wrap:anywhere]">{chat.slack_team_id && chat.slack_thread_ts ? chat.title.replace(/^#/, "") : chat.title}</span>
                 <MessageTime value={chat.last_message_at} withDate />
@@ -454,7 +492,7 @@ function ChatListGroup({ title, chats, selected, onSelect, onVisibilityChange, v
           </div>
         );
       })}
-    </section>
+    </CollapsibleSection>
   );
 }
 

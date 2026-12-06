@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import { ScriptOutputText } from "@/components/tasks/ScriptOutputText";
 import { AgentMessageText } from "@/components/tasks/AgentMessageText";
 
-export interface OutputSection { title: string; text: string; view: "plain" | "agent" | "script" }
+export interface OutputSection { title: string; text: string; view: "plain" | "agent" | "script"; collapsed?: boolean }
 
 export function ConversationOutputSheet({ sections, title, filename, metadata, children, childrenAfterSections = 0, open, onOpenChange }: {
   sections: OutputSection[]; title: string; filename: string; metadata?: ReactNode; children?: ReactNode; childrenAfterSections?: number;
@@ -35,13 +35,16 @@ export function ConversationOutputSheet({ sections, title, filename, metadata, c
         </div>
         <div className="mt-4 flex flex-col gap-4">
           {childrenAfterSections === 0 && children}
-          {sections.length === 0 && <div className="text-note text-text-3">Вывода нет</div>}
-          {sections.map((section, index) => (
+          {sections.length === 0 && !children && <div className="text-note text-text-3">Вывода нет</div>}
+          {sections.map((section, index) => {
+            const Container = section.collapsed === undefined ? "section" : "details";
+            const Heading = section.collapsed === undefined ? "div" : "summary";
+            return (
             <Fragment key={section.title}>
-            <section>
-              <div className="mb-1 text-caption font-extrabold uppercase tracking-wider text-text-3">
+            <Container {...(section.collapsed === undefined ? {} : { open: !section.collapsed })}>
+              <Heading className={cn("mb-1 text-caption font-extrabold uppercase tracking-wider text-text-3", section.collapsed !== undefined && "cursor-pointer")}>
                 {section.title}
-              </div>
+              </Heading>
               <div
                 className={cn(
                   "whitespace-pre-wrap rounded-lg p-3 leading-relaxed [overflow-wrap:anywhere]",
@@ -54,10 +57,10 @@ export function ConversationOutputSheet({ sections, title, filename, metadata, c
                 {section.view === "agent" && <AgentMessageText text={section.text} />}
                 {section.view === "plain" && section.text}
               </div>
-            </section>
+            </Container>
             {index + 1 === childrenAfterSections && children}
             </Fragment>
-          ))}
+          ); })}
         </div>
       </SheetContent>
     </Sheet>

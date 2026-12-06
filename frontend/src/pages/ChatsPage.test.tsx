@@ -748,3 +748,47 @@ test.for(["queued", "awaiting_limit"] as const)("обе кнопки сброс�
   expect(buttons).toHaveLength(2);
   for (const button of buttons) expect(button).toBeDisabled();
 });
+
+test("группы чатов сворачиваются независимо", async ({ api }) => {
+  localStorage.removeItem("chat-group:Личные");
+  localStorage.removeItem("chat-group:Каналы");
+  api.respond("GET /chats", [{ ...chat, slack_thread_ts: "123.456" }, { ...chat, id: "dm", title: "Личная переписка", slack_thread_ts: "" }]);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await screen.findByRole("button", { name: "Обсуждение" });
+  const personal = screen.getByRole("region", { name: "Личные" });
+  const channels = screen.getByRole("region", { name: "Каналы" });
+  await user.click(within(personal).getByRole("button", { expanded: true }));
+  expect(within(personal).queryByRole("button", { name: "Личная переписка" })).toBeNull();
+  expect(within(channels).getByRole("button", { name: "Обсуждение" })).toBeVisible();
+  await user.click(within(personal).getByRole("button", { expanded: false }));
+  expect(within(personal).getByRole("button", { name: "Личная переписка" })).toBeVisible();
+  localStorage.removeItem("chat-group:Личные");
+});
+
+test("список отмечает непрочитанные без автоматического прочтения", async ({ api }) => {
+  api.respond("GET /chats", [{ ...chat, unread: true, unread_at: "2026-12-06T14:00:00Z" }]);
+  renderWithProviders(<ChatsPage />);
+  expect(await screen.findByLabelText("Непрочитанные сообщения")).toBeVisible();
+  expect(api.mutations().filter(m => m.path.endsWith("/read"))).toHaveLength(0);
+});
+
+test.for([true, false])("снимает только совпадающий снимок устаревшего непрочитанного: %s", async (matches, { api }) => {
+  const expiredAt = "2026-11-20T12:00:00Z";
+  const unreadAt = matches ? expiredAt : "2026-12-07T12:00:00Z";
+  const direct = { ...chat, slack_thread_ts: "", unread: true, unread_at: unreadAt };
+  api.respond("GET /chats", [direct]);
+  api.respond("GET /chats/c1", direct);
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("GET /chats/c1/messages/page", { ...messagePage([]), expired_unread_at: expiredAt });
+  api.respond("POST /chats/c1/read", {});
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 390, 300));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await screen.findByText("Сообщений пока нет");
+  if (matches) {
+    await waitFor(() => expect(api.mutations()).toContainEqual({ method: "POST", path: "/chats/c1/read", body: { at: expiredAt } }));
+  } else {
+    expect(api.mutations().filter(value => value.path.endsWith("/read"))).toHaveLength(0);
+  }
+});
