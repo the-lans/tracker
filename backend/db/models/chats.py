@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB
@@ -57,6 +58,9 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
         sa.String(20), default="draft", server_default="draft"
     )
     generation_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid())
+    response_completed_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    unread_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    read_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     generation_error: Mapped[str | None] = mapped_column(sa.Text)
     generation_input_encrypted: Mapped[str | None] = mapped_column(sa.Text)
     generation_prompt: Mapped[str | None] = mapped_column(sa.Text)
@@ -90,6 +94,9 @@ class ChatMessage(UUIDPrimaryKeyMixin, Base):
     content: Mapped[str] = mapped_column(sa.Text)
     author: Mapped[str] = mapped_column(sa.String(200))
     slack_ts: Mapped[str | None] = mapped_column(sa.String(32))
+    slack_blocks: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default=sa.text("'[]'::jsonb")
+    )
     slack_revision: Mapped[Decimal | None] = mapped_column(sa.Numeric(24, 6))
     deleted: Mapped[bool] = mapped_column(sa.Boolean, default=False, server_default=sa.false())
     attachments: Mapped[list[dict[str, str]]] = mapped_column(

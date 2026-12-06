@@ -83,3 +83,26 @@ test("сохраняет несколько блоков кода и текст 
   expect(container).toHaveTextContent("Между");
   expect(container).toHaveTextContent("Последний");
 });
+
+test("отображает emoji и inline-код, не меняя код", () => {
+  const { container } = render(<MessageText content={":smiling_face_with_tear: `:smile: https://example.com`"} />);
+  expect(container).toHaveTextContent("🥲");
+  expect(container.querySelector("code")?.textContent).toBe(":smile: https://example.com");
+  expect(container.querySelector("code a")).toBeNull();
+});
+
+test("показывает таблицу отдельным элементом", () => {
+  render(<MessageText content={"Итоги\n\n| Имя | Число |\n| --- | --- |\n| Кейс | 10 |"} />);
+  expect(screen.getByRole("table")).toHaveTextContent("Кейс");
+  expect(screen.getByRole("columnheader", {name: "Имя"})).toBeInTheDocument();
+});
+
+test("inline-код охватывает несколько частей, включая упоминание", () => {
+  const { container } = render(<MessageText content="До `@Илья` после" parts={[
+    { text: "До `" }, { text: "@Илья", user_id: "U1", is_self: true }, { text: "` после" },
+  ]} />);
+  expect(container.querySelector("code")?.textContent).toBe("@Илья");
+  expect(screen.queryByTitle("Упоминание вас")).toBeNull();
+  expect(container.querySelectorAll("p")).toHaveLength(1);
+  expect(container).toHaveTextContent("До @Илья после");
+});

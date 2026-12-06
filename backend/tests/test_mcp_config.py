@@ -147,3 +147,19 @@ def test_render_isolation_path_substitutes_both_variables(
     )
 
     assert rendered == "/data/repos/RR-00042/.mcp-profiles/browser-tools"
+
+
+class TestChatMcpConfig:
+    def test_workspace_isolation(self) -> None:
+        server = _make_mcp_server(
+            has_stateful_resource=True,
+            isolation_mode=McpIsolationMode.PER_TASK_DATA_DIR,
+            isolation_path_template="{{task.repos_path}}/mcp/{{mcp_server.name}}",
+        )
+        first = build_mcp_server_config(server, workspace="/chats/first")
+        second = build_mcp_server_config(server, workspace="/chats/second")
+        assert first["headers"]["X-Tracker-Isolation-Path"] == "/chats/first/mcp/playwright"
+        assert (
+            second["headers"]["X-Tracker-Isolation-Path"]
+            != first["headers"]["X-Tracker-Isolation-Path"]
+        )

@@ -1,5 +1,6 @@
 """Каталог emoji Slack: алиасы, кеш, обновления и личные границы."""
 
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -8,7 +9,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.slack import SlackError, SlackIdentity
+from clients.slack import SlackClient, SlackError, SlackIdentity
 from db.models.chats import Chat, ChatMessage, SlackConnection, SlackEvent, SlackMetadata
 from db.models.users import User
 from services.slack_emoji import refresh_emoji_catalog, resolve_custom_emoji
@@ -18,7 +19,7 @@ from tests.test_plan_mode import _non_closing_session_factory
 URL = "https://emoji.slack-edge.com/T1/release_ready/example.png"
 
 
-class Client:
+class Client(SlackClient):
     def __init__(self) -> None:
         self.catalog: dict[str, str] = {
             "release_ready": URL,
@@ -28,7 +29,9 @@ class Client:
         self.calls = 0
         self.fail = False
 
-    async def call(self, method: str, data: Any) -> dict[str, Any]:
+    async def call(
+        self, method: str, data: Mapping[str, Any], *, sending: bool = False
+    ) -> dict[str, Any]:
         assert method == "emoji.list"
         self.calls += 1
         if self.fail:
@@ -79,7 +82,7 @@ async def test_catalog_is_cached_and_custom_reactions_are_enriched(
     own = await connection(db_session, current_user)
     client = Client()
     for _ in range(2):
-        await refresh_emoji_catalog(db_session, client, connection=own)  # type: ignore[arg-type]
+        await refresh_emoji_catalog(db_session, client, connection=own)
     assert client.calls == 1
     chat = Chat(user_id=current_user.id, title="Чат", slack_team_id="T1")
     db_session.add(chat)
@@ -104,16 +107,16 @@ async def test_failed_refresh_preserves_catalog_and_success_removes_deleted_name
 ) -> None:
     own = await connection(db_session, current_user)
     client = Client()
-    await refresh_emoji_catalog(db_session, client, connection=own)  # type: ignore[arg-type]
+    await refresh_emoji_catalog(db_session, client, connection=own)
     client.fail = True
-    await refresh_emoji_catalog(db_session, client, connection=own, force=True)  # type: ignore[arg-type]
-    await refresh_emoji_catalog(db_session, client, connection=own)  # type: ignore[arg-type]
+    await refresh_emoji_catalog(db_session, client, connection=own, force=True)
+    await refresh_emoji_catalog(db_session, client, connection=own)
     assert client.calls == 2
     cached = await db_session.get(SlackMetadata, (current_user.id, "T1", "emoji", "release_ready"))
     assert cached is not None and cached.avatar_url == URL
     client.fail = False
     client.catalog = {}
-    await refresh_emoji_catalog(db_session, client, connection=own, force=True)  # type: ignore[arg-type]
+    await refresh_emoji_catalog(db_session, client, connection=own, force=True)
     assert (
         await db_session.get(
             SlackMetadata, (current_user.id, "T1", "emoji", "release_ready"), populate_existing=True
@@ -161,7 +164,7 @@ async def test_emoji_changed_event_refreshes_fresh_catalog(
 ) -> None:
     own = await connection(db_session, current_user)
     client = Client()
-    await refresh_emoji_catalog(db_session, client, connection=own)  # type: ignore[arg-type]
+    await refresh_emoji_catalog(db_session, client, connection=own)
     client.catalog = {"new_emoji": URL}
     db_session.add(
         SlackEvent(

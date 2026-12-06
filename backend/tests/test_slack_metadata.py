@@ -1,6 +1,7 @@
 """Профили Slack, названия тредов и кеш в пределах владельца чата."""
 
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -20,14 +21,16 @@ from tasks import slack
 from tests.test_plan_mode import _non_closing_session_factory
 
 
-class MetadataClient:
+class MetadataClient(SlackClient):
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
         self.name = "Анна Иванова"
         self.channel = "разработка"
         self.error = False
 
-    async def call(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
+    async def call(
+        self, method: str, data: Mapping[str, Any], *, sending: bool = False
+    ) -> dict[str, Any]:
         if method == "emoji.list":
             return {"emoji": {}}
         identity = data.get("user") or data["channel"]
@@ -94,7 +97,7 @@ async def test_names_avatars_and_root_title_are_cached(
     connection, direct, thread = await make_chats(db_session, current_user)
     activity = thread.updated_at
     client = MetadataClient()
-    await refresh_chat_metadata(db_session, client, connection=connection)  # type: ignore[arg-type]
+    await refresh_chat_metadata(db_session, client, connection=connection)
     await db_session.commit()
     await db_session.refresh(direct)
     await db_session.refresh(thread)
@@ -102,7 +105,7 @@ async def test_names_avatars_and_root_title_are_cached(
     assert thread.title == "#разработка: Иван Петров Проверка релиза"
     assert thread.updated_at == activity
     calls = len(client.calls)
-    await refresh_chat_metadata(db_session, client, connection=connection)  # type: ignore[arg-type]
+    await refresh_chat_metadata(db_session, client, connection=connection)
     assert len(client.calls) == calls
     response = await authed_client.get(f"/chats/{direct.id}/messages")
     assert response.status_code == 200
@@ -117,20 +120,20 @@ async def test_expired_profiles_refresh_and_errors_preserve_known_names(
 ) -> None:
     connection, direct, _ = await make_chats(db_session, current_user)
     client = MetadataClient()
-    await refresh_chat_metadata(db_session, client, connection=connection)  # type: ignore[arg-type]
+    await refresh_chat_metadata(db_session, client, connection=connection)
     profile = await db_session.get(SlackMetadata, (current_user.id, "T1", "user", "U2"))
     assert profile is not None
     profile.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     client.name = "Новое имя"
-    await refresh_chat_metadata(db_session, client, connection=connection)  # type: ignore[arg-type]
+    await refresh_chat_metadata(db_session, client, connection=connection)
     await db_session.refresh(direct)
     assert direct.title == "Новое имя"
     profile.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     client.error = True
-    await refresh_chat_metadata(db_session, client, connection=connection)  # type: ignore[arg-type]
+    await refresh_chat_metadata(db_session, client, connection=connection)
     assert profile.name == "Новое имя"
     count = len(client.calls)
-    await refresh_chat_metadata(db_session, client, connection=connection)  # type: ignore[arg-type]
+    await refresh_chat_metadata(db_session, client, connection=connection)
     assert len(client.calls) == count
 
 
@@ -142,7 +145,7 @@ async def test_unavailable_profiles_do_not_break_messages(
     connection, direct, _ = await make_chats(db_session, current_user)
     client = MetadataClient()
     client.error = True
-    await refresh_chat_metadata(db_session, client, connection=connection)  # type: ignore[arg-type]
+    await refresh_chat_metadata(db_session, client, connection=connection)
     await db_session.commit()
     message = (await authed_client.get(f"/chats/{direct.id}/messages")).json()[0]
     assert message["author"] == "U2" and message["author_name"] is None
@@ -220,7 +223,7 @@ async def test_event_worker_enriches_message_and_thread_name(
 
     class Client(MetadataClient):
         async def search_conversation(
-            self, channel: str, *, after_date: str
+            self, channel: str, *, after_date: str, mention_user_id: str | None = None
         ) -> list[dict[str, Any]]:
             return []
 
@@ -228,7 +231,7 @@ async def test_event_worker_enriches_message_and_thread_name(
             return SlackIdentity(team_id="T1", user_id="U1")
 
         async def messages(
-            self, channel: str, *, thread_ts: str | None = None
+            self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
         ) -> list[dict[str, Any]]:
             return [item]
 
@@ -260,7 +263,7 @@ async def test_mentions_and_own_profile_are_readable(
         )
     )
     await db_session.flush()
-    await refresh_chat_metadata(db_session, MetadataClient(), connection=connection)  # type: ignore[arg-type]
+    await refresh_chat_metadata(db_session, MetadataClient(), connection=connection)
     await db_session.commit()
     messages = (await authed_client.get(f"/chats/{direct.id}/messages")).json()
     message = next(item for item in messages if item["content"].endswith(", привет"))

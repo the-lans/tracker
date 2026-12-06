@@ -2,7 +2,7 @@ import { CodeBlock } from "@/components/common/feedback/CodeBlock";
 import { parseMarkdown } from "@/lib/agentMarkdown";
 import { cn } from "@/lib/utils";
 import { AgentInline } from "@/components/common/feedback/AgentInline";
-import { AgentMarkdownTable } from "@/components/tasks/AgentMarkdownTable";
+import { MarkdownTable } from "@/components/common/feedback/MarkdownTable";
 
 /** Ответ агента в ленте: markdown-оформление, таблицы и подсветка блоков кода. */
 export function AgentMessageText({ text }: { text: string }) {
@@ -44,7 +44,7 @@ export function AgentMessageText({ text }: { text: string }) {
               <CodeBlock key={index} code={block.code} language={block.language} />
             );
           case "table":
-            return <AgentMarkdownTable key={index} align={block.align} header={block.header} rows={block.rows} />;
+            return <MarkdownTable key={index} align={block.align} header={block.header} rows={block.rows} />;
           default:
             return (
               <p key={index} className="whitespace-pre-wrap">

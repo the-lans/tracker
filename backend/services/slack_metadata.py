@@ -54,10 +54,7 @@ async def lookup_metadata(
     try:
         async with asyncio.timeout(_LOOKUP_TIMEOUT):
             if kind == "user":
-                result = await client.call("users.info", {"user": slack_id})
-                user = result.get("user")
-                if not isinstance(user, dict) or user.get("id") != slack_id:
-                    raise SlackError("некорректный профиль пользователя")
+                user = await client.user_info(slack_id)
                 profile = user.get("profile")
                 profile = profile if isinstance(profile, dict) else {}
                 name = _name(
@@ -70,10 +67,7 @@ async def lookup_metadata(
                     profile.get("image_48")
                 )
             else:
-                result = await client.call("conversations.info", {"channel": slack_id})
-                channel = result.get("channel")
-                if not isinstance(channel, dict) or channel.get("id") != slack_id:
-                    raise SlackError("некорректный профиль диалога")
+                channel = await client.conversation_info(slack_id)
                 name = _name(channel.get("name"))
                 peer_value = channel.get("user")
                 peer = (

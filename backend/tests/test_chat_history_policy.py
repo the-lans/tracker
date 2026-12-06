@@ -1,5 +1,6 @@
 """Регрессии единой политики личной истории и исключений разговоров."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -8,7 +9,7 @@ import sqlalchemy as sa
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.slack import SlackError
+from clients.slack import SlackClient, SlackError
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.users import User
 from services import chat_generation, chat_history_policy, chats, slack_events, slack_sync
@@ -294,24 +295,29 @@ class TestExclusions:
         db_session.add(connection)
         await db_session.commit()
 
-        class Slack:
+        class Slack(SlackClient):
             calls = 0
+
+            def __init__(self) -> None:
+                pass
 
             async def conversations(self, *, types: str) -> list[dict[str, Any]]:
                 return [{"id": "D1", "user": "U2"}, {"id": "C1", "name": "deploy-backend"}]
 
-            async def call(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
+            async def call(
+                self, method: str, data: Mapping[str, Any], *, sending: bool = False
+            ) -> dict[str, Any]:
                 self.calls += 1
                 return {"user": {"id": "U2", "profile": {"display_name": "Deploy Bot"}}}
 
         client = Slack()
-        choices = await conversation_choices(db_session, client, connection=connection)  # type: ignore[arg-type]
+        choices = await conversation_choices(db_session, client, connection=connection)
         assert {item["id"]: item["name"] for item in choices} == {
             "D1": "Deploy Bot",
             "C1": "#deploy-backend",
             "D404": "D404",
         }
-        await conversation_choices(db_session, client, connection=connection)  # type: ignore[arg-type]
+        await conversation_choices(db_session, client, connection=connection)
         assert client.calls == 1
 
 

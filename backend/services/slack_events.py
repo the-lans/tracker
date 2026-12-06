@@ -18,8 +18,10 @@ from app_logging.config import get_logger
 from clients.slack import SlackClient, SlackError
 from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackConnection
 from services import chat_history_policy
+from services.chat_read_state import mark_unread
 from services.chat_titles import short_chat_title
 from services.slack_errors import SlackReadIssue, object_unavailable
+from services.slack_message_content import message_content
 from services.slack_message_refs import SEARCH_DATE_OVERLAP, thread_root
 from services.slack_reactions import process_reaction_event, save_reactions
 from services.task_artifacts import resolve_user_files_root
@@ -204,16 +206,24 @@ async def _save_message(
         db, chat, datetime.fromtimestamp(float(timestamp), UTC)
     ):
         return False
-    text = item.get("text")
     author = _id(item.get("user")) or _id(item.get("bot_id")) or "Slack"
     edited = item.get("edited")
     modified = edited.get("ts") if isinstance(edited, dict) else None
     version = _timestamp(revision) or _timestamp(modified) or timestamp
-    previous = await db.scalar(
-        sa.select(ChatMessage.attachments).where(
-            ChatMessage.chat_id == chat.id, ChatMessage.slack_ts == ts
-        )
+    previous_message = await db.scalar(
+        sa.select(ChatMessage)
+        .where(ChatMessage.chat_id == chat.id, ChatMessage.slack_ts == ts)
+        .execution_options(populate_existing=True)
     )
+    previous = previous_message.attachments if previous_message else None
+    blocks = item.get("blocks")
+    if not isinstance(blocks, list):
+        blocks = (
+            previous_message.slack_blocks
+            if previous_message and previous_message.slack_revision == version
+            else []
+        )
+    normalized = {**item, "blocks": blocks}
     expired = {
         entry["id"]: entry
         for entry in previous or []
@@ -227,7 +237,8 @@ async def _save_message(
     values = {
         "id": uuid.uuid4(),
         "chat_id": chat.id,
-        "content": text if isinstance(text, str) else "",
+        "content": message_content(normalized),
+        "slack_blocks": blocks,
         "author": author,
         "slack_ts": ts,
         "slack_revision": version,
@@ -241,6 +252,7 @@ async def _save_message(
             constraint="uq_chat_messages_slack_ts",
             set_={
                 "content": stmt.excluded.content,
+                "slack_blocks": stmt.excluded.slack_blocks,
                 "author": stmt.excluded.author,
                 "attachments": stmt.excluded.attachments,
                 "slack_revision": stmt.excluded.slack_revision,
@@ -260,6 +272,7 @@ async def _save_message(
                 ),
                 sa.or_(
                     ChatMessage.content.is_distinct_from(stmt.excluded.content),
+                    ChatMessage.slack_blocks.is_distinct_from(stmt.excluded.slack_blocks),
                     ChatMessage.author.is_distinct_from(stmt.excluded.author),
                     ChatMessage.attachments.is_distinct_from(stmt.excluded.attachments),
                     ChatMessage.slack_revision.is_distinct_from(stmt.excluded.slack_revision),
@@ -268,6 +281,20 @@ async def _save_message(
             ),
         ).returning(ChatMessage.id)
     )
+    if result is not None and (previous_message is None or (not modified and revision is None)):
+        connection = await db.get(SlackConnection, chat.user_id)
+        sent_at = datetime.fromtimestamp(float(timestamp), UTC)
+        if connection and author != connection.slack_user_id:
+            if not chat.slack_thread_ts and chat.hidden_at and sent_at > chat.hidden_at:
+                chat.hidden = False
+            if sent_at > chat.created_at:
+                received_at = await db.scalar(
+                    sa.select(ChatMessage.received_at).where(
+                        ChatMessage.chat_id == chat.id, ChatMessage.slack_ts == ts
+                    )
+                )
+                if received_at is not None:
+                    await mark_unread(db, chat, received_at)
     reactions_changed = False
     if include_reactions:
         reactions_changed = await save_reactions(
@@ -410,6 +437,7 @@ async def process_event(
             )
             .values(
                 content="Сообщение удалено в Slack",
+                slack_blocks=[],
                 deleted=True,
                 slack_revision=version,
                 reactions=[],
@@ -572,5 +600,17 @@ async def process_event(
             item=item,
             previous_text=previous_text,
         )
+    if (created or changed_message) and (
+        _id(item.get("user")) or _id(item.get("bot_id"))
+    ) != connection.slack_user_id:
+        sent_at = datetime.fromtimestamp(float(_timestamp(ts) or 0), UTC)
+        if subtype != "message_changed" and (not from_history or sent_at > chat.created_at):
+            received_at = await db.scalar(
+                sa.select(ChatMessage.received_at).where(
+                    ChatMessage.chat_id == chat.id, ChatMessage.slack_ts == ts
+                )
+            )
+            if received_at is not None:
+                await mark_unread(db, chat, received_at)
     if created or changed_message:
         chat.updated_at = datetime.now(UTC)

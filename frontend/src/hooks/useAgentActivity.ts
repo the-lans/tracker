@@ -4,9 +4,9 @@ import type { ActivityPage } from "@/lib/agentActivity";
 
 export const activityKey = (taskId: string) => ["agent-activity", taskId] as const;
 
-export function useAgentActivity(taskId: string, nodeLogId: string, enabled = true) {
+export function useAgentActivity(taskId: string, nodeLogId: string, enabled = true, endpoint?: string) {
   const client = useQueryClient();
-  const key = [...activityKey(taskId), nodeLogId];
+  const key = endpoint ? ["chat-activity", endpoint] : [...activityKey(taskId), nodeLogId];
   return useQuery({
     queryKey: key,
     enabled,
@@ -17,7 +17,7 @@ export function useAgentActivity(taskId: string, nodeLogId: string, enabled = tr
       let page: ActivityPage;
       let pages = 0;
       do {
-        page = await api.get<ActivityPage>(`/tasks/${taskId}/node-logs/${nodeLogId}/activity`, { after });
+        page = await api.get<ActivityPage>(endpoint ?? `/tasks/${taskId}/node-logs/${nodeLogId}/activity`, { after });
         if (page.state === "deleted" || page.state === "absent") events.clear();
         for (const event of page.events) events.set(event.sequence, event);
         if (page.has_more && page.next_after <= after) throw new Error("Некорректный порядок активности");

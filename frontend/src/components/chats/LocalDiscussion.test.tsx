@@ -13,6 +13,8 @@ test("промпт и ответ сворачиваются, полный выв
   expect(screen.getByRole("button", { name: "Свернуть" })).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Полный вывод" }));
   const dialog = screen.getByRole("dialog");
+  expect(within(dialog).getByText("Полный запрос и контекст")).not.toBeVisible();
+  await user.click(within(dialog).getByText("Полный запрос к модели"));
   expect(within(dialog).getByText("Полный запрос и контекст")).toBeVisible();
   expect(within(dialog).getByText(/Строка ответа 79/)).toBeVisible();
   await user.keyboard("{Escape}");

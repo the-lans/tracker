@@ -19,6 +19,7 @@ from services.session_container import (
     SESSION_DOCKER_SPEC_ENV,
     SESSION_IMAGE_ENV,
     _isolation_args,
+    kubernetes_args,
 )
 from services.slack_events import chat_artifact_dir
 from services.task_artifacts import resolve_user_files_root
@@ -56,6 +57,7 @@ async def build_chat_cli_env(
     isolation[1] = f"tracker.chat={chat_id}"
     args = [
         *isolation,
+        *kubernetes_args(),
         *await mapped_mount_args(workspace, resolve_repos_root(), cwd, readonly=True),
         *await mapped_mount_args(incoming, resolve_user_files_root(), incoming, readonly=True),
         *await mapped_mount_args(output, resolve_user_files_root(), output, readonly=False),

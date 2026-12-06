@@ -67,10 +67,7 @@ async def refresh_emoji_catalog(
     expires = now + _CACHE_TTL
     try:
         async with asyncio.timeout(5):
-            response = await client.call("emoji.list", {})
-        catalog = response.get("emoji")
-        if not isinstance(catalog, dict):
-            raise SlackError("некорректный каталог emoji")
+            catalog = await client.emoji_catalog()
     except (SlackError, TimeoutError) as exc:
         logger.warning(
             "slack_cache_refresh_failed",

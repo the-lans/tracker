@@ -22,10 +22,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.agent_prompts import AgentPromptOverride
 from db.models.chats import Chat, ChatMessage, SlackConnection
-from db.models.enums import ReasoningEffort
+from db.models.enums import McpAuthType, McpIsolationMode, ReasoningEffort
+from db.models.mcp import McpServer
+from db.models.repositories import Template, TemplateMcpServer
 from db.models.users import User
 from prompts.catalog import prompt_text
 from services import chat_generation
+from services.chat_paths import session_directory
 from services.chat_workspace import RepositoryVersion
 from services.chats import create_chat, list_messages
 from services.chats import reset_context as reset_chat_context
@@ -36,7 +39,7 @@ from services.llm_account_choice import LlmLimitWaitError
 from services.llm_routing import TurnRoute
 from services.maintenance import MAINTENANCE_KEY
 from tasks import chat_generation as task
-from tests.factories import make_llm_account
+from tests.factories import make_llm_account, make_repository
 from tests.test_deploy_sessions import _deploy
 from tests.test_plan_mode import _non_closing_session_factory
 
@@ -129,7 +132,8 @@ async def test_write_permissions_are_limited_to_output(tmp_path: Path) -> None:
         PermissionResultDeny,
     )
     assert isinstance(
-        await callback("Bash", {"command": "echo x"}, ToolPermissionContext()), PermissionResultDeny
+        await callback("Bash", {"command": "echo x"}, ToolPermissionContext()),
+        PermissionResultAllow,
     )
 
 
@@ -195,6 +199,8 @@ async def _check_generation(
     slack_direct: bool = False,
     account_error: str | None = None,
     failover_outcome: str = "success",
+    with_mcp: bool = False,
+    newer_unread: bool = False,
 ) -> None:
     account = await make_llm_account(db_session, owner_id=current_user.id)
     backup = await make_llm_account(db_session, owner_id=current_user.id) if account_error else None
@@ -276,6 +282,29 @@ async def _check_generation(
         chat.generation_input_encrypted = encrypt("Ответь SECRET_RUNTIME")
         chat.generation_prompt = "Ответь ••••••"
         await db_session.commit()
+    latest_unread = datetime.now(UTC) + timedelta(minutes=1)
+    if newer_unread:
+        chat.unread_at = latest_unread
+        await db_session.commit()
+    repository_id = uuid.uuid4()
+    if with_mcp:
+        repository = await make_repository(db_session, name="service")
+        repository_id = repository.id
+        template = Template(name="MCP для чата", files={}, created_by=current_user.id)
+        server = McpServer(
+            name="cluster",
+            url="https://mcp.example/cluster",
+            auth_type=McpAuthType.NONE,
+            auth_config_encrypted=encrypt(""),
+            has_stateful_resource=True,
+            isolation_mode=McpIsolationMode.PER_TASK_DATA_DIR,
+            isolation_path_template="{{task.repos_path}}/mcp/{{mcp_server.name}}",
+        )
+        db_session.add_all([template, server])
+        await db_session.flush()
+        repository.default_template_id = template.id
+        db_session.add(TemplateMcpServer(template_id=template.id, mcp_server_id=server.id))
+        await db_session.commit()
     observed: dict[str, Any] = {}
     monkeypatch.setattr(
         chat_generation, "async_session_factory", _non_closing_session_factory(db_session)
@@ -309,7 +338,7 @@ async def _check_generation(
             await db_session.commit()
         observed["workspace_open"] = True
         try:
-            yield [RepositoryVersion(uuid.uuid4(), "service", "abc123")]
+            yield [RepositoryVersion(repository_id, "service", "abc123")]
         finally:
             assert observed.get("disconnected")
             observed["workspace_open"] = False
@@ -357,6 +386,7 @@ async def _check_generation(
             observed["disconnected"] = True
 
     def options(**kwargs: Any) -> Any:
+        observed["mcp_servers"] = kwargs["mcp_servers"]
         observed["resume"] = kwargs["resume_session_id"]
         observed["system"] = kwargs["additional_system_prompt"]
         return SimpleNamespace(tools=None, max_turns=None)
@@ -375,6 +405,16 @@ async def _check_generation(
     monkeypatch.setattr(chat_generation, "ensure_history_retention", lambda *args, **kwargs: None)
     retry_at = await chat_generation.execute_generation(chat.id, generation_id)
     await db_session.refresh(chat)
+    if newer_unread:
+        assert chat.unread_at == latest_unread
+        assert chat.response_completed_at is not None and chat.response_completed_at < latest_unread
+    if with_mcp:
+        config = observed["mcp_servers"]["cluster"]
+        assert config["url"] == "https://mcp.example/cluster"
+        assert (
+            config["headers"]["X-Tracker-Isolation-Path"]
+            == f"{session_directory(chat.id)}/mcp/cluster"
+        )
     if failover_outcome != "success":
         waiting = failover_outcome == "wait"
         assert (retry_at is not None) is waiting
@@ -630,3 +670,30 @@ class TestExcludedChats:
         await db_session.refresh(chat)
         assert chat.generation_status == "failed"
         assert chat.generation_error == "Чат исключён из подключения Slack"
+
+
+class TestChatSession:
+    @pytest.mark.parametrize("fresh_session", [False, True])
+    async def test_template_mcp(
+        self, generation_check: GenerationCheck, fresh_session: bool
+    ) -> None:
+        await generation_check(
+            prompt="Ответь",
+            fails=False,
+            overridden=False,
+            discussion=False,
+            reset_context=False,
+            fresh_session=fresh_session,
+            with_mcp=True,
+        )
+
+    async def test_completion_boundary(self, generation_check: GenerationCheck) -> None:
+        await generation_check(
+            prompt="Ответь",
+            fails=False,
+            overridden=False,
+            discussion=False,
+            reset_context=False,
+            fresh_session=True,
+            newer_unread=True,
+        )
