@@ -40,7 +40,6 @@ from services.activity_stream import (
     DETAIL_BYTES,
     QUEUE_LIMIT,
     QUEUED_DETAILS_BYTES,
-    SENSITIVE_FILE_DETAILS,
     ActivityPublisher,
     safe_details,
     safe_text,
@@ -427,7 +426,7 @@ class TestActivityDelivery:
         assert json.loads(notifications[0])["type"] == "activity_changed"
         assert "sensitive-value" not in notifications[0]
 
-        # Неизвестный секрет из файла не входит в окружение маскирования.
+        # Неизвестное значение распознаётся по имени поля в содержимом файла.
         await publisher(
             {**event(2), "tool_call_id": "secret-read", "details": {"file_path": "/tmp/.env.local"}}
         )
@@ -435,7 +434,7 @@ class TestActivityDelivery:
             {
                 **event(3, kind="tool_finish"),
                 "tool_call_id": "secret-read",
-                "details": "bare-unknown-secret",
+                "details": "API_KEY=bare-unknown-secret",
             }
         )
         await publisher(
@@ -517,20 +516,20 @@ class TestActivityDelivery:
             {
                 **event(101, kind="tool_finish"),
                 "tool_call_id": "secret-read",
-                "details": "opaque-private-value",
+                "details": "password=opaque-private-value\nBuild passed",
             }
         )
         await publisher.drain()
         response = await read_activity(db_session, node=node, after=0)
         assert not any(e["kind"] == "tool_start" for e in response["events"])
-        assert response["events"][-1]["details"] == SENSITIVE_FILE_DETAILS
+        assert response["events"][-1]["details"] == "password=***\nBuild passed"
         rows = (await db_session.scalars(sa.select(AgentActivityEvent))).all()
         assert "opaque-private-value" not in json.dumps([row.payload for row in rows])
         api_response = await admin_client.get(
             f"/tasks/{node.task_id}/node-logs/{node.id}/activity",
         )
         assert api_response.status_code == 200
-        assert api_response.json()["events"][-1]["details"] == SENSITIVE_FILE_DETAILS
+        assert api_response.json()["events"][-1]["details"] == "password=***\nBuild passed"
         assert "opaque-private-value" not in api_response.text
 
     @pytest.mark.parametrize("source", ["unknown", "secret", "safe", "oversized", "missing"])
@@ -560,7 +559,7 @@ class TestActivityDelivery:
         )
         await publisher.drain()
         response = await read_activity(db_session, node=node, after=0)
-        assert response["events"][-1]["details"] == SENSITIVE_FILE_DETAILS
+        assert response["events"][-1]["details"] == "Содержимое файла"
 
     @pytest.mark.parametrize(
         "arguments",
@@ -605,17 +604,18 @@ class TestActivityDelivery:
         await publisher.drain()
         rows = (await db_session.scalars(sa.select(AgentActivityEvent))).all()
         assert len(rows) == 2
-        assert all(row.payload["details"] == SENSITIVE_FILE_DETAILS for row in rows)
+        assert json.loads(rows[0].payload["details"]) == arguments
+        assert rows[-1].payload["details"] == "DB_PASS=***"
         response = await admin_client.get(
             f"/tasks/{node.task_id}/node-logs/{node.id}/activity",
         )
         assert response.status_code == 200
-        assert all(e["details"] == SENSITIVE_FILE_DETAILS for e in response.json()["events"])
+        assert response.json()["events"][-1]["details"] == "DB_PASS=***"
         assert "opaque-private-value" not in response.text
 
     @pytest.mark.parametrize("tool", ["Bash", "Agent", "Task", "mcp__server__execute"])
     @pytest.mark.parametrize("kind", ["tool_finish", "tool_progress"])
-    async def test_untrusted_tool_details(
+    async def test_masked_tool_details(
         self,
         writer: tuple[ActivityPublisher, NodeLog],
         db_session: AsyncSession,
@@ -637,19 +637,20 @@ class TestActivityDelivery:
                 **event(101, kind=kind),
                 "tool_call_id": "bash",
                 "status": "success",
-                "details": "opaque-private-value",
+                "details": "password=opaque-private-value\nBuild passed",
             }
         )
         await publisher.drain()
         response = await read_activity(db_session, node=node, after=0)
-        assert all(e["details"] == SENSITIVE_FILE_DETAILS for e in response["events"])
+        assert json.loads(response["events"][0]["details"]) == {"command": 'cat "/tmp/README.md"'}
+        assert response["events"][-1]["details"] == "password=***\nBuild passed"
         assert response["events"][0]["summary"] == tool
         assert response["events"][0]["tool_call_id"] == "bash"
         assert response["events"][-1]["status"] == "success"
         assert "opaque-private-value" not in json.dumps(response)
 
     @pytest.mark.parametrize("tool", ["Read", "Grep", "Glob", "Edit", "Write"])
-    async def test_unverified_file_source(
+    async def test_file_content_is_masked(
         self,
         writer: tuple[ActivityPublisher, NodeLog],
         db_session: AsyncSession,
@@ -658,7 +659,7 @@ class TestActivityDelivery:
         tool: str,
     ) -> None:
         publisher, node = writer
-        secret = "opaque-file-value-not-in-environment"
+        secret = "password=opaque-file-value-not-in-environment"
         source = tmp_path / ".env"
         source.write_text(secret)
         alias = tmp_path / "notes.txt"
@@ -694,7 +695,7 @@ class TestActivityDelivery:
         )
         assert response.status_code == 200
         assert secret not in response.text
-        assert response.json()["events"][-1]["details"] == SENSITIVE_FILE_DETAILS
+        assert response.json()["events"][-1]["details"] == "password=***"
         assert response.json()["events"][-1]["status"] == "success"
         assert secret not in json.dumps(response.json()["events"][-1])
 
@@ -719,12 +720,12 @@ class TestActivityDelivery:
             {
                 **event(101, kind="tool_finish"),
                 "tool_call_id": "read",
-                "details": "opaque-private-value",
+                "details": "password=opaque-private-value\nBuild passed",
             }
         )
         await publisher.drain()
         response = await read_activity(db_session, node=second, after=0)
-        assert response["events"][0]["details"] == SENSITIVE_FILE_DETAILS
+        assert response["events"][0]["details"] == "password=***\nBuild passed"
 
     async def test_missing_secret_context(
         self,
@@ -1046,3 +1047,27 @@ class TestActivityApi:
             json={**body, "agent_activity_limit_mb": limit},
         )
         assert response.status_code == 422
+
+
+class TestSecretPatterns:
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "DB_PASS=unknown-secret",
+            'API_KEY="unknown-secret"',
+            "curl --token unknown-secret --verbose",
+            "tool --password 'unknown-secret' --dry-run",
+            "Authorization: Bearer unknown-secret",
+        ],
+    )
+    def test_mask_secret_patterns(self, raw: str) -> None:
+        masked, _ = safe_details({"stdout": raw, "nested": {"access_token": "unknown-secret"}}, ())
+        assert "unknown-secret" not in masked
+        assert "***" in masked
+
+    def test_secret_key(
+        self,
+    ) -> None:
+        masked, _ = safe_details({"opaque-value": "Build passed"}, ("opaque-value",))
+        assert "opaque-value" not in masked
+        assert "Build passed" in masked

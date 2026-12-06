@@ -38,7 +38,8 @@ _COMMAND_TTL_SECONDS = 24 * 60 * 60
 # Наблюдатель перепроверяет состояние не реже этого интервала, даже если
 # сигнал потерялся (опубликован между проверкой и подпиской).
 _STOP_POLL_SECONDS = 2.0
-_CONTROL_RETRY_DELAYS = (0.25, 0.5, 1.0)
+# Максимум 37,5 с с учётом I/O: меньше TTL владения сессией (90 с).
+_CONTROL_RETRY_DELAYS = (0.5, 1.0, 2.0, 3.0, 5.0, 5.0)
 _CONTROL_IO_TIMEOUT_SECONDS = 3.0
 
 
@@ -59,10 +60,18 @@ async def _control_call[T](operation: Callable[[], Awaitable[T]], *, task_id: uu
     for attempt in range(len(_CONTROL_RETRY_DELAYS) + 1):
         try:
             async with asyncio.timeout(_CONTROL_IO_TIMEOUT_SECONDS):
-                return await operation()
+                result = await operation()
+            if attempt:
+                logger.info(
+                    "task_control_redis_recovered", task_id=str(task_id), attempts=attempt + 1
+                )
+            return result
         except (RedisConnectionError, RedisTimeoutError, TimeoutError) as exc:
             logger.warning(
-                "task_control_redis_unavailable", task_id=str(task_id), attempt=attempt + 1
+                "task_control_redis_unavailable",
+                task_id=str(task_id),
+                attempt=attempt + 1,
+                error_type=type(exc).__name__,
             )
             if attempt == len(_CONTROL_RETRY_DELAYS):
                 raise TaskControlUnavailableError() from exc
@@ -220,7 +229,17 @@ async def run_stoppable[T](
             return await wait_for_task_signal(redis_client, task_id, timeout=_STOP_POLL_SECONDS)
 
         while not await _control_call(is_stop_requested, task_id=task_id):
-            await _control_call(wait_signal, task_id=task_id)
+            try:
+                async with asyncio.timeout(_CONTROL_IO_TIMEOUT_SECONDS):
+                    await wait_signal()
+            except (RedisConnectionError, RedisTimeoutError, TimeoutError) as exc:
+                # Pub/sub только ускоряет проверку: команду читаем напрямую.
+                logger.warning(
+                    "task_control_signal_unavailable",
+                    task_id=str(task_id),
+                    error_type=type(exc).__name__,
+                )
+                await asyncio.sleep(_STOP_POLL_SECONDS)
 
     watcher = asyncio.ensure_future(watch())
     try:

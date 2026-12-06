@@ -758,7 +758,11 @@ class TestCiSessionAccount:
             return route
 
         async def cli_env(**kwargs: Any) -> dict[str, str]:
-            return {"TRACKER_SESSION_DOCKER_SPEC": json.dumps({"docker_args": []})}
+            return {
+                "TRACKER_SESSION_DOCKER_SPEC": json.dumps(
+                    {"docker_args": ["--memory=4g", "--cpus=2.0"]}
+                )
+            }
 
         def server(**kwargs: Any) -> dict[str, Any]:
             tools.extend(kwargs["tools"])
@@ -777,6 +781,11 @@ class TestCiSessionAccount:
                 assert options.permission_mode == "default"
                 assert options.tools == []
                 assert options.allowed_tools == ["mcp__tracker-tests__execute"]
+                args = json.loads(options.cli_env["TRACKER_SESSION_DOCKER_SPEC"])["docker_args"]
+                assert "--memory=536870912" in args
+                assert "--memory-swap=536870912" in args
+                assert "--cpus=0.5" in args
+                assert "--memory=4g" not in args and "--cpus=2.0" not in args
 
             async def connect(self) -> None:
                 pass

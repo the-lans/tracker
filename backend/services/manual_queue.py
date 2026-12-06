@@ -64,7 +64,7 @@ from services.session_heartbeat import require_session_owner
 from services.system_settings import resolve_execution_settings, resolve_runner_image
 from services.task_control import clear_manual_stop, is_manual_stop_requested
 from services.task_launch import ensure_llm_for_request, requires_llm_account
-from services.task_status import SESSION_ACTIVE_STATUSES
+from services.task_status import SESSION_ACTIVE_STATUSES, transition_task_status
 from services.template_context import RenderedText, render_for_task
 from services.templating import (
     RenderScope,
@@ -570,6 +570,16 @@ async def _process_single_request(
     if claimed is None:
         return False
 
+    was_paused = task.status is TaskStatus.PAUSED
+    if was_paused:
+        await transition_task_status(
+            db_session=db_session,
+            task_id=task.id,
+            from_status=TaskStatus.PAUSED,
+            to_status=TaskStatus.IN_PROGRESS,
+        )
+        await db_session.refresh(task)
+
     if request.request_type is ManualRequestType.PARENT_SUMMARY:
         # Короткий ход без кнопки ■ (её нет у служебного запроса): «Остановить»
         # задачу подождёт его завершения, не дольше таймаута свободного промта.
@@ -601,6 +611,19 @@ async def _process_single_request(
             redis_client=redis_client,
             active_node_context=active_node_context,
         )
+    if was_paused:
+        await require_session_owner()
+        try:
+            await transition_task_status(
+                db_session=db_session,
+                task_id=task.id,
+                from_status=TaskStatus.IN_PROGRESS,
+                to_status=TaskStatus.PAUSED,
+            )
+        except ConflictError:
+            # Остановка или иной переход во время хода имеет приоритет.
+            pass
+        await db_session.refresh(task)
     await clear_manual_stop(redis_client, task.id, request.id)
 
     request.status = ManualRequestStatus.DONE

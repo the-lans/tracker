@@ -2,7 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect } from "vitest";
 import { AgentActivity } from "@/components/tasks/AgentActivity";
-import { activityRows, compactActivityRows, type ActivityEvent, type ActivityPage } from "@/lib/agentActivity";
+import { activityRows, compactActivityRows, currentActivityEvents, type ActivityEvent, type ActivityPage } from "@/lib/agentActivity";
 import { NodeLogStatus } from "@/lib/types";
 import { test } from "@/test/fixtures";
 import { renderWithProviders } from "@/test/renderWithProviders";
@@ -36,7 +36,7 @@ describe("Активность агента", () => {
     await waitFor(() => expect(parent.open).toBe(true));
     api.respond(path, page([event(3, { event_id: "parent", tool_call_id: "parent", kind: "tool_finish", status: "success" })]));
     fireEvent.click(screen.getByText("Обновить активность"));
-    await waitFor(() => expect(parent.querySelector(":scope > summary .animate-spin")).toBeNull());
+    await waitFor(() => expect(parent.querySelector(':scope > summary [class~="motion-safe:animate-spin"]')).toBeNull());
     expect(parent.open).toBe(true);
     expect(screen.getByText(/завершено действий: 1/)).toBeInTheDocument();
   });
@@ -45,7 +45,7 @@ describe("Активность агента", () => {
     let calls = 0;
     api.respond(path, () => ++calls === 1 ? page([event(1)], { has_more: true }) : page([event(1), event(2)]));
     const view = renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.RUNNING} history />);
-    await waitFor(() => expect(view.container.querySelectorAll("details")).toHaveLength(2));
+    await waitFor(() => expect(view.container.querySelectorAll("details > p")).toHaveLength(2));
     expect(calls).toBe(2);
     api.respond("GET /tasks/t1/node-logs/n2/activity", page([], { node_log_id: "n2", state: "absent" }));
     view.rerender(<AgentActivity taskId="t1" nodeLogId="n2" status={NodeLogStatus.SUCCESS} history />);
@@ -60,20 +60,20 @@ describe("Активность агента", () => {
       "Журнал активности для этого шага отсутствует");
   });
 
-  test("успех скрывает блок, остановка убирает индикатор работы и сохраняет события", async ({ api }) => {
+  test("история остановки доступна без индикатора, текущий блок скрыт после успеха", async ({ api }) => {
     api.respond(path, page([event(1)], { truncated: true, node_status: NodeLogStatus.STOPPED }));
-    const view = renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.STOPPED} />);
+    const view = renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.STOPPED} history />);
     await screen.findByText("Подробная активность сохранена не полностью");
-    expect(view.container.querySelector(".animate-spin")).toBeNull();
+    expect(view.container.querySelector('[class~="motion-safe:animate-spin"]')).toBeNull();
     view.rerender(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.SUCCESS} />);
     expect(screen.queryByLabelText("Активность агента")).not.toBeInTheDocument();
   });
 
   test("ожидание решения не завершает ход", async ({ api }) => {
     api.respond(path, page([event(1)], { node_status: NodeLogStatus.AWAITING_DECISION }));
-    const view = renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.AWAITING_DECISION} />);
+    const view = renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.AWAITING_DECISION} history />);
     await screen.findByText("Ожидает решения пользователя");
-    expect(view.container.querySelector(".animate-spin")).toBeNull();
+    expect(view.container.querySelector('[class~="motion-safe:animate-spin"]')).toBeNull();
   });
 
   test("связи строятся по идентификаторам; параллельные вызовы остаются разными", () => {
@@ -154,3 +154,96 @@ test("повторы SDK обновляют текущий текст блока
   await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(second));
   expect(screen.getByRole("status")).not.toHaveTextContent(first);
 });
+
+
+test.for([NodeLogStatus.SUCCESS, NodeLogStatus.FAILED, NodeLogStatus.STOPPED, NodeLogStatus.AWAITING_DECISION])(
+  "текущий блок скрыт при %s вопреки устаревшему статусу журнала", async (status, { api }) => {
+    api.respond(path, page([event(1)]));
+    const view = renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.RUNNING} />);
+    await screen.findByText("Выполняется…");
+    view.rerender(<AgentActivity taskId="t1" nodeLogId="n1" status={status} />);
+    expect(screen.queryByLabelText("Активность агента")).not.toBeInTheDocument();
+  },
+);
+
+test("все действия сворачиваются, индикатор остаётся видимым, пустых подробностей нет", async ({ api }) => {
+  api.respond(path, page([event(1, { kind: "status", summary: "Отправляю запрос к модели" })]));
+  renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.RUNNING} />);
+  expect(await screen.findByText("Выполняется…")).toBeVisible();
+  const summary = await screen.findByText("Действия агента");
+  const tree = summary.closest("details")!;
+  expect(tree.open).toBe(false);
+  fireEvent.click(summary);
+  await waitFor(() => expect(tree.open).toBe(true));
+  fireEvent.click(summary);
+  await waitFor(() => expect(tree.open).toBe(false));
+  expect(screen.getByText("Выполняется…")).toBeVisible();
+  expect(screen.queryByText("Подробностей нет")).not.toBeInTheDocument();
+});
+
+
+test.for([NodeLogStatus.SUCCESS, NodeLogStatus.FAILED, NodeLogStatus.STOPPED, NodeLogStatus.AWAITING_DECISION])(
+  "статус журнала %s скрывает блок до обновления ленты", async (status, { api }) => {
+    api.respond(path, page([event(1)], { node_status: status }));
+    renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.RUNNING} />);
+    await waitFor(() => expect(screen.queryByLabelText("Активность агента")).not.toBeInTheDocument());
+  },
+);
+
+
+test.for(["success", "failed", "stopped"] as const)(
+  "текущая фаза отсчитывается от последнего turn_end со статусом %s", (status) => {
+    const events = [event(1), event(2, { kind: "turn_end", status }),
+      event(3), event(4, { kind: "turn_end", status }), event(5)];
+    expect(currentActivityEvents(events)).toEqual([events[4]]);
+    expect(currentActivityEvents(events.slice(0, 4))).toEqual([]);
+    expect(currentActivityEvents(events.slice(0, 1))).toEqual([events[0]]);
+    expect(currentActivityEvents([])).toEqual([]);
+    expect(events).toHaveLength(5);
+  },
+);
+
+test("между фазами старые действия и счётчики исчезают, полный журнал сохраняется", async ({ api }) => {
+  api.respond(path, page([
+    event(1, { summary: "Действие планирования", status: "success" }),
+    event(2, { kind: "status", status: undefined, summary: "Старая фаза" }),
+  ]));
+  const view = renderWithProviders(<><Refresh /><AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.RUNNING} /></>);
+  await screen.findByText("Действие планирования");
+  expect(screen.getByRole("status")).toHaveTextContent("Старая фаза");
+  expect(screen.getByRole("status")).toHaveTextContent("завершено действий: 1");
+
+  api.respond(path, page([event(3, { kind: "turn_end", status: "success" })]));
+  fireEvent.click(screen.getByText("Обновить активность"));
+  await waitFor(() => expect(screen.queryByText("Действие планирования")).not.toBeInTheDocument());
+  expect(screen.queryByText("Действия агента")).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("Ожидаю события модели");
+  expect(screen.getByRole("status")).not.toHaveTextContent("завершено действий");
+
+  // Переключение статуса до ответа следующей фазы не возвращает старое дерево.
+  view.rerender(<><Refresh /><AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.AWAITING_DECISION} /></>);
+  view.rerender(<><Refresh /><AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.RUNNING} /></>);
+  expect(screen.queryByText("Действие планирования")).not.toBeInTheDocument();
+
+  // Продолжение приходит отдельной страницей: прежние события остаются в кеше.
+  api.respond(path, page([event(4, { summary: "Реализация плана" })]));
+  fireEvent.click(screen.getByText("Обновить активность"));
+  await screen.findAllByText("Реализация плана");
+  expect(screen.queryByText("Действие планирования")).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).not.toHaveTextContent("Старая фаза");
+
+  view.rerender(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.RUNNING} history />);
+  expect(await screen.findByText("Действие планирования")).toBeInTheDocument();
+  expect(screen.getAllByText("Реализация плана").length).toBeGreaterThan(0);
+});
+
+test.for([undefined, "Аргументы инструмента"])(
+  "значок операции с подробностями %s учитывает уменьшение анимации", async (details, { api }) => {
+    api.respond(path, page([event(1, { details })]));
+    const view = renderWithProviders(<AgentActivity taskId="t1" nodeLogId="n1" status={NodeLogStatus.RUNNING} />);
+    await screen.findAllByText("Чтение файла");
+    const icons = view.container.querySelectorAll('[class~="motion-safe:animate-spin"]');
+    expect(icons).toHaveLength(1);
+    expect(view.container.querySelector(".animate-spin")).toBeNull();
+  },
+);

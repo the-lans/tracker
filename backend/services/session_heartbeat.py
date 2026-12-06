@@ -41,6 +41,8 @@ logger = get_logger("session_heartbeat")
 SESSION_OWNER_WAIT_SECONDS = 30.0
 _ACQUIRE_POLL_SECONDS = 0.5
 _RELEASE_TIMEOUT_SECONDS = 2.0
+_HEARTBEAT_IO_TIMEOUT_SECONDS = 3.0
+_HEARTBEAT_RETRY_SECONDS = 1.0
 
 _RENEW_IF_OWNER = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -150,23 +152,27 @@ async def _keep_beating(
     failures = 0
     while True:
         await asyncio.sleep(
-            min(interval, max(0, lease.renewed_at + HEARTBEAT_TTL_SECONDS - loop.time()))
+            min(
+                _HEARTBEAT_RETRY_SECONDS if failures else interval,
+                max(0, lease.renewed_at + HEARTBEAT_TTL_SECONDS - loop.time()),
+            )
         )
         deadline = lease.renewed_at + HEARTBEAT_TTL_SECONDS
         if loop.time() >= deadline:
             reason = "deadline"
             break
         try:
-            async with asyncio.timeout_at(deadline):
+            async with asyncio.timeout(min(_HEARTBEAT_IO_TIMEOUT_SECONDS, deadline - loop.time())):
                 renewed = await _renew(lease.redis_client, lease.task_id, lease.token)
-        except RedisError:
+        except (RedisError, TimeoutError) as exc:
             failures += 1
             if failures == 1:
-                logger.warning("session_heartbeat_degraded", task_id=str(lease.task_id))
+                logger.warning(
+                    "session_heartbeat_degraded",
+                    task_id=str(lease.task_id),
+                    error_type=type(exc).__name__,
+                )
             continue
-        except TimeoutError:
-            reason = "deadline"
-            break
         if not renewed:
             reason = "token_lost"
             break

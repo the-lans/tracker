@@ -168,6 +168,10 @@ services:
       # Раздел 14.4: воркер очереди не запускает больше задач, чем процессов
       # воркера сессий (session-worker, `--concurrency`).
       SESSION_WORKER_CONCURRENCY: ${SESSION_WORKER_CONCURRENCY:-4}
+      # Бюджет всего Compose-прогона; меньшие лимиты репозитория сохраняются.
+      TRACKER_TEST_MEMORY_MB: ${TRACKER_TEST_MEMORY_MB:-1024}
+      TRACKER_TEST_CPUS: ${TRACKER_TEST_CPUS:-1}
+      TRACKER_TEST_PIDS_LIMIT: ${TRACKER_TEST_PIDS_LIMIT:-128}
       # Раздел 15.5: время развёртывания на странице «Мониторинг» — его пишет
       # install.sh; коммит (GIT_SHA) приходит в образ build-arg'ом.
       DEPLOYED_AT: ${DEPLOYED_AT:-}
@@ -241,12 +245,17 @@ services:
   # верхняя граница одновременно работающих задач.
   test-worker:
     <<: *worker
+    # Ограничиваем и подготовку снимков в Python, не только дочерние контейнеры.
+    mem_limit: ${TEST_WORKER_MEMORY_LIMIT:-512m}
+    memswap_limit: ${TEST_WORKER_MEMORY_LIMIT:-512m}
+    cpus: ${TEST_WORKER_CPUS:-0.25}
+    pids_limit: 256
     environment: &no_slack_env
       <<: *backend_env
       SLACK_USER_TOKEN: ""
       SLACK_SIGNING_SECRET: ""
       MY_SLACK_USER_ID: ""
-    command: ["celery", "-A", "tasks.celery_app", "worker", "-Q", "tests", "-O", "fair", "--concurrency", "4", "-l", "info"]
+    command: ["celery", "-A", "tasks.celery_app", "worker", "-Q", "tests", "-O", "fair", "--concurrency", "${TEST_WORKER_CONCURRENCY:-1}", "-l", "info"]
 
   session-worker:
     <<: *worker

@@ -79,6 +79,7 @@ from services.session_test_environment_worker import (
 from services.system_settings import get_llm_week_threshold
 from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import task_repos_path
+from services.test_resources import MIB, TestResourceBudget
 from services.test_run_output import (
     MCP_RESPONSE_BYTES,
     SUMMARY_BYTES,
@@ -100,6 +101,8 @@ from services.test_runs import (
 logger = get_logger("test_agent")
 
 CI_AGENT_ERROR_BYTES = 1024
+CI_AGENT_MEMORY_LIMIT = 512 * MIB
+CI_AGENT_BUDGET_DIVISOR = 2
 CI_AGENT_MAX_TURNS = 4
 CI_AGENT_HEARTBEAT_SECONDS = 5
 CI_AGENT_SHUTDOWN_TIMEOUT_SECONDS = 120
@@ -637,7 +640,23 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
                 artifacts_dir=task_artifacts_dir(task.code),
             )
             spec = json.loads(cli_env["TRACKER_SESSION_DOCKER_SPEC"])
-            spec["docker_args"].extend(["--label", f"tracker.test_agent={run_id}"])
+            budget = TestResourceBudget.from_environment()
+            memory = min(budget.memory // CI_AGENT_BUDGET_DIVISOR, CI_AGENT_MEMORY_LIMIT)
+            spec["docker_args"] = [
+                arg
+                for arg in spec["docker_args"]
+                if not arg.startswith(("--memory=", "--memory-swap=", "--cpus=", "--pids-limit="))
+            ]
+            spec["docker_args"].extend(
+                [
+                    f"--memory={memory}",
+                    f"--memory-swap={memory}",
+                    f"--cpus={budget.cpus / CI_AGENT_BUDGET_DIVISOR}",
+                    f"--pids-limit={budget.pids}",
+                    "--label",
+                    f"tracker.test_agent={run_id}",
+                ]
+            )
             cli_env["TRACKER_SESSION_DOCKER_SPEC"] = json.dumps(spec)
             async with async_session_factory() as prompt_db:
                 prompt_texts = await load_prompt_texts(prompt_db)
