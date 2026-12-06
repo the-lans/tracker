@@ -119,7 +119,15 @@ class TestMigrations:
         tmp_path: Path,
     ) -> None:
 
-        run_alembic(scratch_database, "upgrade", "fa1050000001")
+        run_alembic(scratch_database, "upgrade", "head")
+        engine = create_async_engine(scratch_database)
+        try:
+            async with engine.connect() as connection:
+                expected_revisions = set(
+                    await connection.scalars(text("SELECT version_num FROM alembic_version"))
+                )
+        finally:
+            await engine.dispose()
         root = tmp_path / "server"
         root.mkdir()
         # Фикстура прежней версии не зависит от refs, истории или глубины checkout.
@@ -132,16 +140,18 @@ class TestMigrations:
                 ),
             )
         shutil.copy2(ROOT / ".gitignore", root / ".gitignore")
-        migration = "alembic/versions/fa1050000001_deploy_telegram.py"
+        # Снимок предыдущего main содержит журнал активности, но не миграцию чатов.
         scripts = ScriptDirectory.from_config(Config(str(ROOT / "backend/alembic.ini")))
         previous_versions = {
             Path(revision.path).name
-            for revision in scripts.walk_revisions(base="base", head="d4a06fd8e70b")
+            for revision in scripts.walk_revisions(base="base", head="f106a71c9201")
         }
+        migrations: list[str] = []
         for path in (root / "alembic/versions").glob("*.py"):
             if path.name not in previous_versions:
+                migrations.append(str(path.relative_to(root)))
                 path.unlink()
-        # Прежняя ORM не знает столбцы Telegram и журнала активности.
+        # Прежняя ORM не знает новое поле периода личной переписки.
         model = root / "backend/db/models/settings.py"
         source = model.read_text()
         removed_lines: set[int] = set()
@@ -149,14 +159,11 @@ class TestMigrations:
             if (
                 isinstance(node, ast.AnnAssign)
                 and isinstance(node.target, ast.Name)
-                and (
-                    node.target.id.startswith("deploy_telegram_")
-                    or node.target.id == "agent_activity_limit_mb"
-                )
+                and node.target.id == "chat_direct_history_days"
             ):
                 assert node.end_lineno is not None
                 removed_lines.update(range(node.lineno, node.end_lineno + 1))
-        assert removed_lines, "В фикстуре не найдены ORM-поля миграции Telegram"
+        assert removed_lines, "В фикстуре не найдено ORM-поле миграции чатов"
         model.write_text(
             "".join(
                 line
@@ -179,8 +186,9 @@ class TestMigrations:
         previous = subprocess.check_output(
             ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
         ).strip()
-        shutil.copy2(ROOT / migration, root / migration)
-        subprocess.run(["git", "-C", str(root), "add", migration], check=True)
+        for migration in migrations:
+            shutil.copy2(ROOT / migration, root / migration)
+        subprocess.run(["git", "-C", str(root), "add", *migrations], check=True)
         subprocess.run(
             ["git", "-C", str(root), "commit", "-qm", "Совместимая миграция"], env=env, check=True
         )
@@ -193,6 +201,7 @@ class TestMigrations:
             INSTALL_DIR=str(root),
             UPDATE_TEST_REF=previous,
             REVIEW_INSTALL_SCRIPT=str(ROOT / "deploy/install.sh"),
+            TEST_SCHEMA_REVISIONS="\n".join(sorted(expected_revisions)),
         )
         # Проверяется настоящий step_fetch_code; Docker подменяет только чтение ревизии.
         result = subprocess.run(
@@ -200,7 +209,7 @@ class TestMigrations:
                 "bash",
                 "-c",
                 """source "$REVIEW_INSTALL_SCRIPT"
-        docker() { echo fa1050000001; }
+        docker() { printf '%s\n' "$TEST_SCHEMA_REVISIONS"; }
         UPDATE_REF="$UPDATE_TEST_REF"
         step_fetch_code
         """,
@@ -217,7 +226,7 @@ class TestMigrations:
             ).strip()
             == previous
         )
-        assert (root / migration).is_file()
+        assert all((root / migration).is_file() for migration in migrations)
         assert (
             subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"], text=True)
             == ""
@@ -253,8 +262,8 @@ class TestMigrations:
         try:
             async with engine.connect() as connection:
                 assert (
-                    await connection.scalar(text("SELECT version_num FROM alembic_version"))
-                    == "fa1050000001"
+                    set(await connection.scalars(text("SELECT version_num FROM alembic_version")))
+                    == expected_revisions
                 )
                 assert (
                     await connection.scalar(

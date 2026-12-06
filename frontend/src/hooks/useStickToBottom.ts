@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 /** Расстояние до конца ленты, в пределах которого она следует за новым содержимым. */
 export const NEAR_BOTTOM_PX = 120;
@@ -19,11 +19,14 @@ function distanceToBottom(feed: HTMLElement): number {
  */
 export function useStickToBottom<T extends HTMLElement>(
   contentSignal: unknown,
+  prependKey?: unknown,
 ) {
   const ref = useRef<T>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   // Начало работы с лентой — у конца: история открывается снизу.
   const stuck = useRef(true);
+  const previousPrependKey = useRef(prependKey);
+  const previousContent = useRef(contentSignal);
   const layout = useRef<{ height: number; viewport: number } | null>(null);
   const [following, setFollowing] = useState(true);
   const [hasUnseen, setHasUnseen] = useState(false);
@@ -66,6 +69,19 @@ export function useStickToBottom<T extends HTMLElement>(
   const onContentChange = useCallback(() => {
     const feed = ref.current;
     if (feed === null) return;
+    const sameContent = previousContent.current === contentSignal;
+    previousContent.current = contentSignal;
+    const prepended = previousPrependKey.current !== undefined
+      && previousPrependKey.current !== prependKey;
+    previousPrependKey.current = prependKey;
+    if (prepended && !stuck.current && layout.current) {
+      feed.scrollTop += feed.scrollHeight - layout.current.height;
+      layout.current = { height: feed.scrollHeight, viewport: feed.clientHeight };
+      setAwayFromBottom(distanceToBottom(feed) > JUMP_BUTTON_PX);
+      return;
+    }
+    // ResizeObserver повторно сообщает уже учтённую подгрузку: это не новая реплика.
+    if (sameContent && layout.current?.height === feed.scrollHeight) return;
     layout.current = { height: feed.scrollHeight, viewport: feed.clientHeight };
     // Без плавной прокрутки: она шлёт события прокрутки на полпути и «открепила» бы ленту.
     if (stuck.current) {
@@ -76,9 +92,9 @@ export function useStickToBottom<T extends HTMLElement>(
       setHasUnseen(true);
       setAwayFromBottom(distanceToBottom(feed) > JUMP_BUTTON_PX);
     }
-  }, []);
+  }, [prependKey, contentSignal]);
 
-  useEffect(onContentChange, [contentSignal, onContentChange]);
+  useLayoutEffect(onContentChange, [contentSignal, onContentChange]);
 
   useEffect(() => {
     const content = contentRef.current;

@@ -1,3 +1,4 @@
+import { SlackExclusions } from "@/components/profile/SlackExclusions";
 import { useState, type FormEvent } from "react";
 import { Link2, RotateCcw } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -13,6 +14,8 @@ import { api } from "@/lib/apiClient";
 import { toastError } from "@/lib/errors";
 
 interface SlackConnection {
+  excluded_channel_ids?: string[];
+  unavailable_conversations?: string[];
   connected: boolean;
   sync_warning?: string | null;
   scopes_checked?: boolean;
@@ -78,7 +81,11 @@ function ConnectionForm({ connection }: { connection: SlackConnection }) {
           Не хватает разрешений: {connection.missing_scopes.join(", ")}. Добавьте их в User Token Scopes,
           переустановите приложение Slack и сохраните актуальный токен.
         </p>}
-        {connection.sync_warning && <p role="status" className="text-small text-warning-text">Синхронизация с пропусками: {connection.sync_warning}</p>}
+        {!!connection.unavailable_conversations?.length && <div className="text-small text-text-3">
+          <p>Известные недоступные обсуждения (повторная проверка раз в сутки):</p>
+          {connection.unavailable_conversations.map(item => <p key={item} className="break-words">{item}</p>)}
+        </div>}
+        {connection.sync_warning && <p role="status" className="whitespace-pre-wrap break-words text-small text-warning-text">Синхронизация с пропусками: {connection.sync_warning}</p>}
         {connection.sync_error && <p role="alert" className="text-small text-danger-text">Ошибка синхронизации Slack: {connection.sync_error}</p>}
         {!!connection.failed_events && <div className="flex flex-wrap items-center gap-2">
           <Badge tone="danger">Ошибочных событий: {connection.failed_events}</Badge>
@@ -87,6 +94,7 @@ function ConnectionForm({ connection }: { connection: SlackConnection }) {
           </Button>
         </div>}
       </div>}
+      {connection.connected && <SlackExclusions key={(connection.excluded_channel_ids ?? []).join(",")} selected={connection.excluded_channel_ids ?? []} />}
       <div>
         <Label htmlFor="slack-user" required>Slack User ID</Label>
         <Input id="slack-user" required value={userId} disabled={busy}

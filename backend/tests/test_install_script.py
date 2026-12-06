@@ -95,6 +95,8 @@ case "$*" in
   *admission_lock*) [ -f "$STUB_DIR/legacy-admission" ] && exit 1 ;;
   *backup.sh*) [ -f "$STUB_DIR/fail-dump" ] && exit 1 ;;
   *seed_periodic_tasks*) [ -f "$STUB_DIR/fail-seed" ] && exit 1 ;;
+  "compose up -d --no-deps --force-recreate caddy")
+    [ -f "$STUB_DIR/fail-caddy-recreate" ] && exit 1 ;;
   *migrate_claude_sessions*) [ -f "$STUB_DIR/fail-migrate" ] && exit 1 ;;
   *"UPDATE tasks SET status"*) [ -f "$STUB_DIR/fail-reset" ] && exit 1 ;;
 esac
@@ -683,6 +685,28 @@ class TestUpdate:
         # Скрипт «полученного» коммита: заглушка git не меняет файлы.
         (install_dir / "deploy").mkdir()
         shutil.copy(_INSTALL_SCRIPT, install_dir / "deploy" / "install.sh")
+
+    def test_caddy_config_rebound(self, stubs: Path, install_dir: Path) -> None:
+        result = _update(stubs, install_dir)
+        assert result.returncode == 0, result.stdout + result.stderr
+        calls = _calls(stubs)
+        _assert_in_order(
+            calls,
+            [
+                "docker compose up -d cliproxy",
+                "docker compose up -d --no-deps --force-recreate caddy",
+                "inspect --format",
+                "redis-cli DEL maintenance:deploy",
+            ],
+        )
+        assert calls.count("docker compose up -d --no-deps --force-recreate caddy") == 1
+
+    def test_caddy_failure_stops_update(self, stubs: Path, install_dir: Path) -> None:
+        (stubs / "fail-caddy-recreate").touch()
+        result = _update(stubs, install_dir)
+        assert result.returncode != 0
+        assert not any("image prune" in call for call in _calls(stubs))
+        assert "Обновление завершено" not in result.stdout
 
     def test_steps_in_order(self, stubs: Path, install_dir: Path) -> None:
         result = _update(stubs, install_dir)

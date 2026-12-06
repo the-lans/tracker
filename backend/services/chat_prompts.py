@@ -10,6 +10,7 @@ from db.models.enums import EnvVariableScope, NodeType
 from db.models.env_vars import EnvVariable
 from db.models.pipelines import Node
 from services.chat_paths import chat_workdir
+from services.chat_titles import short_chat_title
 from services.command_arguments import parse_invocation, prepare_arguments
 from services.crypto import decrypt
 from services.errors import NotFoundError, ValidationError
@@ -40,6 +41,7 @@ def chat_context(chat: Chat) -> dict[str, str]:
     }
     context.update(
         {
+            "chat.title": short_chat_title(chat.title),
             "chat.repos_path": str(chat_workdir(chat.id, create=False) / "repositories"),
             "chat.artifacts_path": str(chat_artifact_dir(chat.id)),
             "session.id": chat.session_id or "",

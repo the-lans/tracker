@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -135,3 +137,122 @@ class TestSlackCapabilities:
                 await SlackClient(token="token", http_client=http).messages("C1")
         assert error.value.slack_code == code
         assert not error.value.is_transient
+
+
+class TestConversationSearch:
+    @pytest.mark.parametrize("mention_user_id", [None, "U1"])
+    async def test_dm_filter(
+        self,
+        mention_user_id: str | None,
+    ) -> None:
+        queries: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            if method == "conversations.info":
+                return httpx.Response(
+                    200, json={"ok": True, "channel": {"id": "D1", "is_im": True, "user": "U2"}}
+                )
+            assert method == "search.messages"
+            queries.append(request.url.params["query"])
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": {
+                        "matches": [
+                            {"ts": "1", "channel": {"id": "D1"}},
+                            {"ts": "2", "channel": {"id": "D2"}},
+                        ],
+                        "paging": {"pages": 1},
+                    },
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = SlackClient(token="test-token", http_client=http)
+            result = await client.search_conversation(
+                "D1", after_date="2026-11-20", mention_user_id=mention_user_id
+            )
+        mention = " <@U1>" if mention_user_id else ""
+        assert queries == [f"in:<@U2>{mention} after:2026-11-20"]
+        assert [item["ts"] for item in result] == ["1"]
+
+
+class TestSearchWindows:
+    @pytest.mark.parametrize("capped_pages", [False, True])
+    async def test_large_archive(self, capped_pages: bool) -> None:
+        rows: list[dict[str, Any]] = [
+            {
+                "ts": str(datetime(2026, 11, 20 + i // 6000, tzinfo=UTC).timestamp() + i),
+                "channel": {"id": "C1"},
+            }
+            for i in range(10001)
+        ]
+        pages: list[int] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            params = request.url.params
+            page = int(params["page"])
+            pages.append(page)
+            query = params["query"].split()
+            after = date.fromisoformat(next(x[6:] for x in query if x.startswith("after:")))
+            before = next(
+                (date.fromisoformat(x[7:]) for x in query if x.startswith("before:")), None
+            )
+            matches = [
+                row
+                for row in rows
+                if datetime.fromtimestamp(float(row["ts"]), UTC).date() > after
+                and (
+                    before is None or datetime.fromtimestamp(float(row["ts"]), UTC).date() < before
+                )
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": {
+                        "matches": matches[(page - 1) * 100 : page * 100],
+                        "total": len(matches),
+                        "paging": {
+                            "page": page,
+                            "pages": min(100, (len(matches) + 99) // 100)
+                            if capped_pages
+                            else (len(matches) + 99) // 100,
+                        },
+                    },
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = SlackClient(token="test-token", http_client=http)
+            found = await client.search_messages(query="in:general", after_date="2026-11-19")
+        assert len(found) == len({row["ts"] for row in found}) == 10001
+        assert {row["ts"] for row in found} == {row["ts"] for row in rows}
+        assert max(pages) <= 100
+
+    @pytest.mark.parametrize("reset_page", [False, True])
+    async def test_incomplete_search(self, reset_page: bool) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            page = int(request.url.params["page"])
+            assert page <= 100
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": {
+                        "matches": [{"ts": "1", "channel": {"id": "C1"}}],
+                        "paging": {
+                            "page": 1 if reset_page else page,
+                            "pages": 2 if reset_page else 101,
+                        },
+                    },
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = SlackClient(token="test-token", http_client=http)
+            with pytest.raises(SlackError) as error:
+                await client.search_messages(query="in:general", after_date="1970-01-01")
+        assert error.value.is_transient

@@ -17,7 +17,9 @@ from clients.slack import SlackClient, SlackError, SlackIdentity
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.users import User
 from services import slack_sync
-from services.slack_events import direct_history
+from services.slack_errors import SlackReadIssue
+from services.slack_events import DirectHistory, direct_history
+from tests.slack_history_support import historic_slack_clock as historic_slack_clock
 from tests.test_plan_mode import _non_closing_session_factory
 
 
@@ -51,6 +53,11 @@ async def test_sync_recovers_direct_messages_mentions_and_thread_edits(
     await db_session.commit()
 
     class Slack:
+        async def search_conversation(
+            self, channel: str, *, after_date: str
+        ) -> list[dict[str, Any]]:
+            return []
+
         edited = False
         missing = False
 
@@ -113,6 +120,11 @@ class TestSyncResilience:
         await db_session.commit()
 
         class Slack:
+            async def search_conversation(
+                self, channel: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
             async def direct_conversations(self) -> list[dict[str, Any]]:
                 return [{"id": "D1"}, {"id": "D2"}, {"id": "D3"}]
 
@@ -143,6 +155,7 @@ class TestSyncResilience:
         assert result.transient == int(transient)
         assert result.skipped == int(not transient)
         assert result.warning
+        assert "D2" in result.warning and code in result.warning
 
     async def test_initial_thread_rollback(
         self, *, db_session: AsyncSession, current_user: User
@@ -152,6 +165,11 @@ class TestSyncResilience:
         await db_session.commit()
 
         class Slack:
+            async def search_conversation(
+                self, channel: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
             async def direct_conversations(self) -> list[dict[str, Any]]:
                 return []
 
@@ -263,6 +281,11 @@ class TestSyncResilience:
         message_id = message.id
 
         class Slack:
+            async def search_conversation(
+                self, channel: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
             async def direct_conversations(self) -> list[dict[str, Any]]:
                 return []
 
@@ -304,6 +327,11 @@ class TestSyncResilience:
         saved_id = saved.id
 
         class Slack:
+            async def search_conversation(
+                self, channel: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return []
+
             async def direct_conversations(self) -> list[dict[str, Any]]:
                 return [{"id": "D1"}]
 
@@ -311,6 +339,14 @@ class TestSyncResilience:
                 self, user_id: str, *, after_date: str
             ) -> list[dict[str, Any]]:
                 return []
+
+            async def call(self, method: str, data: dict[str, Any]) -> dict[str, Any]:
+                assert method == "reactions.get"
+                return {
+                    "type": "message",
+                    "channel": "D1",
+                    "message": {"ts": data["timestamp"], "text": "Ответ в недоступном треде"},
+                }
 
             async def messages(
                 self, channel: str, *, thread_ts: str | None = None, oldest: str | None = None
@@ -340,6 +376,8 @@ class TestSyncResilience:
             == "Новое сообщение"
         )
         assert result.skipped > 0
+        assert result.warning and "D1 · тред 100.000001" in result.warning
+        assert "thread_not_found" in result.warning
 
     @pytest.mark.parametrize("code", ["internal_error", "request_timeout"])
     async def test_transient_body_error(
@@ -418,6 +456,11 @@ class TestDirectHistoryWindow:
         requests: list[tuple[str | None, str | None]] = []
 
         class Slack:
+            async def search_conversation(
+                self, channel: str, *, after_date: str
+            ) -> list[dict[str, Any]]:
+                return [{"ts": reply_ts, "thread_ts": root_ts}]
+
             async def direct_conversations(self) -> list[dict[str, Any]]:
                 return []
 
@@ -462,3 +505,20 @@ class TestDirectHistoryWindow:
             client, "D1", oldest=f"{cutoff.timestamp():.6f}", include_older_threads=True
         )
         assert [item["ts"] for item in history] == [reply_ts]
+
+
+class TestSyncWarning:
+    def test_details_are_deduplicated(self) -> None:
+        issue = SlackReadIssue("D1", "channel_not_found")
+        result = slack_sync.SyncResult(processed=77, skipped=2, issues=[issue, issue])
+        assert result.warning
+        assert result.warning.count("D1:") == 1
+        assert "недоступно: 2" in result.warning
+        assert "channel_not_found" in result.warning
+        assert "не найден или недоступен" in result.warning
+
+    def test_empty_history_does_not_share_issues(self) -> None:
+        first = DirectHistory()
+        first.issues.append(SlackReadIssue("D1", "thread_not_found", "100.000001"))
+        assert first.skipped_threads == 1
+        assert DirectHistory().skipped_threads == 0

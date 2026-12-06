@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
@@ -22,7 +22,9 @@ from db.models.users import User
 from db.session import get_session
 from services import chats
 from services.chat_generation import queue_generation
+from services.chat_history_policy import history_window
 from services.chat_prompts import chat_commands, chat_variables, render_chat_prompt
+from services.chat_titles import MAX_CHAT_TITLE_LENGTH, short_chat_title
 from services.errors import NotFoundError, ValidationError
 from services.slack_delivery import resolve_delivery, send_slack_draft
 from services.slack_events import chat_artifact_dir
@@ -49,7 +51,8 @@ CurrentUser = Annotated[User, Depends(get_current_user)]
 class ChatResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
-    title: str
+    title: str = Field(max_length=MAX_CHAT_TITLE_LENGTH)
+    last_message_at: datetime | None = None
     hidden: bool = False
     hidden_at: datetime | None = None
     context_started_at: datetime | None = None
@@ -67,6 +70,12 @@ class ChatResponse(BaseModel):
     repository_versions: list[dict[str, str]]
     delivery_status: str | None
     delivery_error: str | None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def limit_title(cls, value: object) -> object:
+        # Сохранённые названия прежних версий нормализуются без изменения данных в GET.
+        return short_chat_title(value) if isinstance(value, str) else value
 
 
 class ReactionResponse(BaseModel):
@@ -101,6 +110,16 @@ class MessageResponse(BaseModel):
     reactions: list[ReactionResponse] = Field(default_factory=list)
 
 
+class MessagePageResponse(BaseModel):
+    items: list[MessageResponse]
+    older_cursor: str | None
+    has_more: bool
+    refreshed: list[MessageResponse] = Field(default_factory=list)
+    removed_ids: list[uuid.UUID] = Field(default_factory=list)
+    history_days: int | None = None
+    history_cutoff: datetime | None = None
+
+
 class OutputFileResponse(BaseModel):
     path: str
     name: str
@@ -131,8 +150,17 @@ class LocalMessageRequest(BaseModel):
 @router.get("", response_model=list[ChatResponse])
 async def list_chats(
     db: Db, user: CurrentUser, search: str = "", include_hidden: bool = False
-) -> list[Chat]:
-    return await chats.list_chats(db, user=user, search=search, include_hidden=include_hidden)
+) -> list[ChatResponse]:
+    items = await chats.list_chats(db, user=user, search=search, include_hidden=include_hidden)
+    timestamps = await chats.last_message_times(db, items)
+    return [
+        ChatResponse.model_validate(chat).model_copy(
+            update={"last_message_at": timestamps[chat.id]}
+        )
+        for chat in items
+        # Уборщик мог удалить чат после первой выборки списка.
+        if chat.id in timestamps
+    ]
 
 
 @router.post("", response_model=ChatResponse, status_code=201)
@@ -229,6 +257,45 @@ async def mention_users(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> list[M
 async def list_messages(chat_id: uuid.UUID, db: Db, user: CurrentUser) -> list[MessageResponse]:
     chat = await chats.get_chat(db, user=user, chat_id=chat_id)
     messages = await chats.list_messages(db, chat=chat)
+    return await _message_responses(db=db, user=user, chat=chat, messages=messages)
+
+
+@router.get("/{chat_id}/messages/page", response_model=MessagePageResponse)
+async def message_page(
+    *,
+    chat_id: uuid.UUID,
+    db: Db,
+    user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before: Annotated[str | None, Query(max_length=100)] = None,
+    after: Annotated[str | None, Query(max_length=100)] = None,
+    refresh_id: Annotated[list[uuid.UUID] | None, Query(max_length=50)] = None,
+) -> MessagePageResponse:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    days, cutoff = await history_window(db, chat)
+    messages, more = await chats.message_page(
+        db=db, chat=chat, limit=limit, before=before, after=after, cutoff=cutoff
+    )
+    identities = list(dict.fromkeys(refresh_id or []))
+    refreshed = await chats.refresh_messages(db=db, chat=chat, identities=identities, cutoff=cutoff)
+    responses = await _message_responses(
+        db=db, user=user, chat=chat, messages=[*messages, *refreshed]
+    )
+    found = {message.id for message in refreshed}
+    return MessagePageResponse(
+        items=responses[: len(messages)],
+        older_cursor=chats.message_cursor(messages[0]) if more and messages and not after else None,
+        has_more=more,
+        refreshed=responses[len(messages) :],
+        removed_ids=[identity for identity in identities if identity not in found],
+        history_days=days,
+        history_cutoff=cutoff,
+    )
+
+
+async def _message_responses(
+    *, db: AsyncSession, user: User, chat: Chat, messages: list[ChatMessage]
+) -> list[MessageResponse]:
     profiles = {}
     if chat.slack_team_id and messages:
         cached = await db.scalars(

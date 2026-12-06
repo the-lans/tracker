@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 from typing import Annotated, Any
 
@@ -28,6 +29,7 @@ from services.errors import ConflictError, ValidationError
 from services.slack_credentials import connection_secret, connection_token
 from services.slack_errors import EXPECTED_SCOPES
 from services.slack_metadata import refresh_own_profile
+from services.slack_preferences import conversation_choices, update_exclusions
 
 logger = get_logger("slack_webhook")
 router = APIRouter(tags=["slack"])
@@ -35,6 +37,8 @@ Db = Annotated[AsyncSession, Depends(get_session)]
 CurrentUser = Annotated[User, Depends(get_current_user)]
 _MAX_EVENT_BYTES = 1_000_000
 _MAX_CLOCK_DRIFT_SECONDS = 300
+_MAX_EXCLUDED_CHANNELS = 500
+_SLACK_CHANNEL_ID = re.compile(r"[CDG][A-Z0-9]{1,63}")
 
 
 def verify_signature(
@@ -58,6 +62,8 @@ def verify_signature(
 
 
 class SlackConnectionResponse(BaseModel):
+    excluded_channel_ids: list[str] = Field(default_factory=list)
+    unavailable_conversations: list[str] = Field(default_factory=list)
     connected: bool
     team_id: str | None = None
     slack_user_id: str | None = None
@@ -80,6 +86,13 @@ async def get_connection(db: Db, user: CurrentUser) -> SlackConnectionResponse:
         else None
     )
     return SlackConnectionResponse(
+        excluded_channel_ids=connection.excluded_channel_ids or [] if connection else [],
+        unavailable_conversations=[
+            f"{item['channel_id']}: {item['code']} · повторная проверка {item['retry_at']}"
+            for item in (connection.unavailable_reads or {}).values()
+        ]
+        if connection
+        else [],
         display_name=profile.name if profile else None,
         avatar_url=profile.avatar_url if profile else None,
         connected=connection is not None,
@@ -152,6 +165,36 @@ async def save_connection(
     except Exception:
         logger.exception("slack_sync_enqueue_failed", user_id=str(user.id))
     return await get_connection(db, user)
+
+
+class SlackExclusionsRequest(BaseModel):
+    channel_ids: list[str] = Field(max_length=_MAX_EXCLUDED_CHANNELS)
+
+
+@router.put("/profile/slack/exclusions", response_model=SlackConnectionResponse)
+async def save_exclusions(
+    body: SlackExclusionsRequest, db: Db, user: CurrentUser
+) -> SlackConnectionResponse:
+    connection = await db.scalar(
+        sa.select(SlackConnection).where(SlackConnection.user_id == user.id).with_for_update()
+    )
+    if connection is None:
+        raise ValidationError("Сначала подключите Slack")
+    if any(_SLACK_CHANNEL_ID.fullmatch(channel) is None for channel in body.channel_ids):
+        raise ValidationError("Некорректный ID чата Slack")
+    await update_exclusions(db, connection=connection, channel_ids=body.channel_ids)
+    return await get_connection(db, user)
+
+
+@router.get("/profile/slack/conversations")
+async def exclusion_choices(db: Db, user: CurrentUser) -> list[dict[str, str]]:
+    connection = await db.get(SlackConnection, user.id)
+    if connection is None:
+        return []
+    async with open_slack_client(connection_token(connection)) as client:
+        choices = await conversation_choices(db, client, connection=connection)
+    await db.commit()
+    return choices
 
 
 @router.post("/profile/slack/retry", response_model=SlackConnectionResponse)

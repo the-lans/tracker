@@ -64,6 +64,14 @@ export function formatMessageTime(value: string): string {
   return new Date(value).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
 }
 
+/** Полная дата и время сообщения в списке чатов, без запятой. */
+export function formatMessageDateTime(value: string): string {
+  const date = new Date(value).toLocaleDateString("ru-RU", {
+    day: "2-digit", month: "2-digit", year: "numeric",
+  });
+  return `${date} ${formatMessageTime(value)}`;
+}
+
 /** Раздел 15.2: дата в ленте чата («19 ноября»; другой год — с годом). */
 export function formatFeedDate(at: number, now: Date = new Date()): string {
   const date = new Date(at);

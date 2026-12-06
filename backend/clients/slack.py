@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -65,6 +66,7 @@ class SlackClient:
         self._token = token
         self._client = http_client
         self._scopes: tuple[str, ...] | None = None
+        self._conversations: dict[str, dict[str, Any]] = {}
 
     async def call(
         self, method: str, data: Mapping[str, Any], *, sending: bool = False
@@ -177,7 +179,10 @@ class SlackClient:
 
     async def direct_conversations(self) -> list[dict[str, Any]]:
         """Личные и групповые диалоги пользователя с обработкой всех страниц."""
-        params: dict[str, Any] = {"types": "im,mpim", "exclude_archived": "true", "limit": 200}
+        return await self.conversations(types="im,mpim")
+
+    async def conversations(self, *, types: str) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"types": types, "exclude_archived": "true", "limit": 200}
         result: list[dict[str, Any]] = []
         seen: set[str] = set()
         while True:
@@ -188,6 +193,9 @@ class SlackClient:
             ):
                 raise SlackError("некорректный список диалогов")
             result.extend(channels)
+            self._conversations.update(
+                {item["id"]: item for item in channels if isinstance(item.get("id"), str)}
+            )
             metadata = data.get("response_metadata") or {}
             cursor = metadata.get("next_cursor", "") if isinstance(metadata, dict) else ""
             if not cursor:
@@ -199,13 +207,55 @@ class SlackClient:
 
     async def search_mentions(self, user_id: str, *, after_date: str) -> list[dict[str, Any]]:
         """Восстановление упоминаний после потери доставки Events API."""
+        return await self.search_messages(query=f"<@{user_id}>", after_date=after_date)
+
+    async def search_conversation(
+        self, channel: str, *, after_date: str, mention_user_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Свежие ответы в старых тредах без чтения всего архива корней."""
+        info = self._conversations.get(channel)
+        if info is None:
+            data = await self.call("conversations.info", {"channel": channel})
+            info = data.get("channel")
+            if not isinstance(info, dict):
+                raise SlackError("некорректный профиль диалога")
+            self._conversations[channel] = info
+        peer = info.get("user")
+        target = (
+            f"<@{peer}>"
+            if info.get("is_im") and isinstance(peer, str)
+            else str(info.get("name") or f"<#{channel}>")
+        )
+        mention = f" <@{mention_user_id}>" if mention_user_id else ""
+        matches = await self.search_messages(query=f"in:{target}{mention}", after_date=after_date)
+        # Поиск зависит от пользовательских настроек Slack; чужие диалоги не смешиваем.
+        return [
+            item
+            for item in matches
+            if isinstance(item.get("channel"), dict) and item["channel"].get("id") == channel
+        ]
+
+    async def search_messages(self, *, query: str, after_date: str) -> list[dict[str, Any]]:
+        return await self._search_window(
+            query=query,
+            after=date.fromisoformat(after_date),
+            before=None,
+        )
+
+    async def _search_window(
+        self, *, query: str, after: date, before: date | None
+    ) -> list[dict[str, Any]]:
+        # Slack сбрасывает page > 100 на первую страницу. Делим архив по дням.
+        window_query = f"{query} after:{after.isoformat()}"
+        if before is not None:
+            window_query += f" before:{before.isoformat()}"
         page = 1
         result: list[dict[str, Any]] = []
         while True:
             data = await self.call(
                 "search.messages",
                 {
-                    "query": f"<@{user_id}> after:{after_date}",
+                    "query": window_query,
                     "count": 100,
                     "page": page,
                     "sort": "timestamp",
@@ -218,10 +268,37 @@ class SlackClient:
             items = matches["matches"]
             if not all(isinstance(item, dict) for item in items):
                 raise SlackError("некорректные результаты поиска")
-            result.extend(items)
             paging = matches.get("paging")
             if not isinstance(paging, dict) or not isinstance(paging.get("pages"), int):
                 raise SlackError("Slack не вернул число страниц поиска")
+            returned_page = paging.get("page", page)
+            if returned_page != page:
+                raise SlackError("Slack вернул другую страницу поиска", transient=True)
+            total = matches.get("total", paging.get("total", 0))
+            if paging["pages"] > 100 or (isinstance(total, int) and total > 10000):
+                end = before or (datetime.now(UTC).date() + timedelta(days=2))
+                if (end - after).days <= 2:
+                    raise SlackError(
+                        "слишком много результатов поиска за один день", transient=True
+                    )
+                middle = after + (end - after) // 2
+                earlier = await self._search_window(query=query, after=after, before=middle)
+                later = await self._search_window(
+                    query=query, after=middle - timedelta(days=1), before=before
+                )
+                unique = {
+                    (
+                        str(
+                            channel.get("id")
+                            if isinstance(channel := item.get("channel"), dict)
+                            else None
+                        ),
+                        str(item.get("ts")),
+                    ): item
+                    for item in [*earlier, *later]
+                }
+                return list(unique.values())
+            result.extend(items)
             if page >= paging["pages"]:
                 return result
             page += 1

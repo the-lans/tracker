@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -16,7 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app_logging.config import get_logger
 from clients.slack import SlackClient, SlackError
 from db.models.chats import Chat, ChatMessage, ExpiredSlackThread, SlackConnection
-from services.slack_errors import object_unavailable
+from services import chat_history_policy
+from services.chat_titles import short_chat_title
+from services.slack_errors import SlackReadIssue, object_unavailable
+from services.slack_message_refs import SEARCH_DATE_OVERLAP, thread_root
 from services.slack_reactions import process_reaction_event, save_reactions
 from services.task_artifacts import resolve_user_files_root
 
@@ -52,7 +56,15 @@ def chat_artifact_dir(chat_id: uuid.UUID) -> Path:
 class DirectHistory(list[dict[str, Any]]):
     """История ЛС с признаком пропущенных, недоступных тредов."""
 
-    skipped_threads: int = 0
+    def __init__(self, messages: Iterable[dict[str, Any]] = ()) -> None:
+        super().__init__(messages)
+        self.issues: list[SlackReadIssue] = []
+        self.read_threads: set[str] = set()
+        self.deferred_threads: set[str] = set()
+
+    @property
+    def skipped_threads(self) -> int:
+        return len(self.issues)
 
 
 async def direct_history(
@@ -61,26 +73,46 @@ async def direct_history(
     *,
     oldest: str | None = None,
     include_older_threads: bool = False,
+    deferred_threads: set[str] | None = None,
 ) -> DirectHistory:
     """История ЛС вместе с ответами внутри её тредов."""
-    # Slack фильтрует history по времени корня, а не последнего ответа.
-    # Для полной сверки ЛС читаем корни, но возвращаем только нужный период.
+    # История ограничена по времени; поиск подхватывает свежие ответы в старых корнях.
     messages = (
-        await client.messages(channel, oldest=oldest)
-        if oldest and not include_older_threads
-        else await client.messages(channel)
+        await client.messages(channel, oldest=oldest) if oldest else await client.messages(channel)
     )
     cutoff = _timestamp(oldest)
+    roots = list(messages)
+    if cutoff is not None and include_older_threads:
+        known = {item.get("ts") for item in messages}
+        after = (
+            (datetime.fromtimestamp(float(cutoff), UTC) - SEARCH_DATE_OVERLAP).date().isoformat()
+        )
+        for item in await client.search_conversation(channel, after_date=after):
+            timestamp = _timestamp(item.get("ts"))
+            if timestamp is None or timestamp <= cutoff:
+                continue
+            thread = thread_root(item)
+            if isinstance(thread, str) and _timestamp(thread) is not None and thread not in known:
+                roots.append({"ts": thread, "reply_count": 1, "latest_reply": item["ts"]})
+                known.add(thread)
     result = DirectHistory(
         item
         for item in messages
         if cutoff is None or (_timestamp(item.get("ts")) or Decimal(0)) > cutoff
     )
-    for message in messages:
+    for message in roots:
         ts, count = message.get("ts"), message.get("reply_count")
-        if _timestamp(ts) is not None and isinstance(count, int) and count > 0:
+        if (
+            isinstance(ts, str)
+            and _timestamp(ts) is not None
+            and isinstance(count, int)
+            and count > 0
+        ):
             last_reply = _timestamp(message.get("latest_reply"))
             if cutoff is not None and last_reply is not None and last_reply <= cutoff:
+                continue
+            if deferred_threads and ts in deferred_threads:
+                result.deferred_threads.add(ts)
                 continue
             try:
                 replies = (
@@ -88,6 +120,7 @@ async def direct_history(
                     if oldest
                     else await client.messages(channel, thread_ts=ts)
                 )
+                result.read_threads.add(ts)
                 result.extend(
                     item
                     for item in replies
@@ -96,7 +129,7 @@ async def direct_history(
             except SlackError as exc:
                 if not object_unavailable(exc):
                     raise
-                result.skipped_threads += 1
+                result.issues.append(SlackReadIssue(channel, exc.slack_code, ts))
                 logger.warning(
                     "slack_thread_skipped",
                     channel_id=channel,
@@ -148,13 +181,14 @@ async def _attachments(
 
 
 async def _save_message(
+    *,
     db: AsyncSession,
     client: SlackClient,
     chat: Chat,
     item: dict[str, Any],
-    *,
     revision: str | None = None,
     include_reactions: bool = False,
+    preserve_missing_files: bool = False,
 ) -> bool:
     ts = item.get("ts")
     timestamp = _timestamp(ts)
@@ -164,6 +198,10 @@ async def _save_message(
     # Поздняя правка или повтор события не должны восстанавливать очищенный текст.
     if chat.history_cleared_at is not None and timestamp <= Decimal(
         str(chat.history_cleared_at.timestamp())
+    ):
+        return False
+    if not await chat_history_policy.message_allowed(
+        db, chat, datetime.fromtimestamp(float(timestamp), UTC)
     ):
         return False
     text = item.get("text")
@@ -181,7 +219,11 @@ async def _save_message(
         for entry in previous or []
         if entry.get("status") == "expired" and "id" in entry
     }
-    attachments = await _attachments(client, chat, item.get("files"), expired)
+    attachments = (
+        previous or []
+        if preserve_missing_files and "files" not in item
+        else await _attachments(client, chat, item.get("files"), expired)
+    )
     values = {
         "id": uuid.uuid4(),
         "chat_id": chat.id,
@@ -266,8 +308,8 @@ def _new_personal_mention_revision(
 
 
 async def _show_after_personal_mention(
-    db: AsyncSession,
     *,
+    db: AsyncSession,
     chat: Chat,
     connection: SlackConnection,
     event: dict[str, Any],
@@ -301,15 +343,22 @@ async def _show_after_personal_mention(
 
 
 async def process_event(
+    *,
     db: AsyncSession,
     client: SlackClient,
-    *,
     connection: SlackConnection,
     payload: dict[str, Any],
     from_history: bool = False,
+    include_reactions: bool = False,
 ) -> None:
     event = payload.get("event")
     if not isinstance(event, dict):
+        return
+    event_channel = event.get("channel")
+    if event.get("type") in ("reaction_added", "reaction_removed"):
+        reaction_item = event.get("item")
+        event_channel = reaction_item.get("channel") if isinstance(reaction_item, dict) else None
+    if chat_history_policy.excluded(connection, event_channel):
         return
     if event.get("type") in ("reaction_added", "reaction_removed"):
         await process_reaction_event(db, client, connection=connection, event=event)
@@ -392,6 +441,13 @@ async def process_event(
                 )
             )
         )
+    message_timestamp = _timestamp(ts)
+    if (
+        direct
+        and message_timestamp is not None
+        and float(message_timestamp) < (await chat_history_policy.direct_cutoff(db)).timestamp()
+    ):
+        return
     thread = item.get("thread_ts") or event.get("thread_ts") or ts
     if not isinstance(thread, str) or _timestamp(thread) is None:
         return
@@ -446,9 +502,9 @@ async def process_event(
             and expired_thread is None
         ):
             return
-        title = (f"Slack {channel}: " + (text if isinstance(text, str) else "Личные сообщения"))[
-            :200
-        ]
+        title = short_chat_title(
+            f"Slack {channel}: " + (text if isinstance(text, str) else "Личные сообщения")
+        )
         values = {
             "id": uuid.uuid4(),
             "user_id": connection.user_id,
@@ -472,17 +528,25 @@ async def process_event(
             created = True
             if expired_thread is not None:
                 await db.delete(expired_thread)
-            history = (
-                restored_history
-                if restored_history is not None
-                else (
-                    await direct_history(client, channel)
-                    if direct
-                    else await client.messages(channel, thread_ts=thread_key)
+            if restored_history is not None:
+                history = restored_history
+            elif direct:
+                history = (
+                    DirectHistory()
+                    if from_history
+                    else await direct_history(
+                        client,
+                        channel,
+                        oldest=f"{(await chat_history_policy.direct_cutoff(db)).timestamp():.6f}",
+                        include_older_threads=True,
+                    )
                 )
-            )
+            else:
+                history = await client.messages(channel, thread_ts=thread_key)
             for historic in sorted(history, key=lambda row: str(row.get("ts", ""))):
-                await _save_message(db, client, chat, historic, include_reactions=True)
+                await _save_message(
+                    db=db, client=client, chat=chat, item=historic, include_reactions=True
+                )
     previous_text = None
     if not from_history and chat.hidden and subtype == "message_changed":
         previous_text = await db.scalar(
@@ -492,15 +556,16 @@ async def process_event(
             )
         )
     changed_message = await _save_message(
-        db,
-        client,
-        chat,
-        item,
+        db=db,
+        client=client,
+        chat=chat,
+        item=item,
         revision=event.get("event_ts") if subtype == "message_changed" else None,
+        include_reactions=include_reactions,
     )
     if not from_history and chat.hidden and chat.hidden_at is not None:
         await _show_after_personal_mention(
-            db,
+            db=db,
             chat=chat,
             connection=connection,
             event=event,

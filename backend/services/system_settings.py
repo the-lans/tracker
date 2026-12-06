@@ -23,6 +23,7 @@ from app_logging.config import get_logger
 from db.models.enums import NodeType, ScriptLanguage
 from db.models.settings import (
     DEFAULT_AGENT_ACTIVITY_LIMIT_MB,
+    DEFAULT_CHAT_DIRECT_HISTORY_DAYS,
     DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS,
     DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS,
     DEFAULT_LLM_COMPACT_MIN_CONTEXT_CHARS,
@@ -66,6 +67,7 @@ class SystemSettingsValues:
     # Раздел 19.7: короче этого контекст при смене аккаунта не сжимается.
     llm_compact_min_context_chars: int
     agent_activity_limit_mb: int = DEFAULT_AGENT_ACTIVITY_LIMIT_MB
+    chat_direct_history_days: int = DEFAULT_CHAT_DIRECT_HISTORY_DAYS
     chat_hidden_direct_retention_days: int = DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS
     chat_hidden_thread_retention_days: int = DEFAULT_CHAT_HIDDEN_THREAD_RETENTION_DAYS
 
@@ -115,6 +117,7 @@ async def update_system_settings(
     settings.default_retry_base_delay_seconds = values.default_retry_base_delay_seconds
     settings.agent_activity_limit_mb = values.agent_activity_limit_mb
     settings.app_logs_retention_days = values.app_logs_retention_days
+    settings.chat_direct_history_days = values.chat_direct_history_days
     settings.chat_hidden_direct_retention_days = values.chat_hidden_direct_retention_days
     settings.chat_hidden_thread_retention_days = values.chat_hidden_thread_retention_days
     settings.day_start_time = values.day_start_time

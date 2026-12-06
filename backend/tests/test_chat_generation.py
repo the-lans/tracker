@@ -21,7 +21,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.agent_prompts import AgentPromptOverride
-from db.models.chats import Chat, ChatMessage
+from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.enums import ReasoningEffort
 from db.models.users import User
 from prompts.catalog import prompt_text
@@ -192,6 +192,7 @@ async def _check_generation(
     current_user: User,
     redis_client: Redis,
     monkeypatch: pytest.MonkeyPatch,
+    slack_direct: bool = False,
     account_error: str | None = None,
     failover_outcome: str = "success",
 ) -> None:
@@ -201,6 +202,10 @@ async def _check_generation(
         id=uuid.uuid4(),
         user_id=current_user.id,
         title="Тред",
+        slack_team_id="T1" if slack_direct else None,
+        slack_channel_id="D1" if slack_direct else None,
+        slack_thread_ts="" if slack_direct else None,
+        session_history_days=15 if slack_direct else None,
         draft="Старый ответ",
         session_id=None if fresh_session else "old-session",
         session_system_prompt=None if fresh_session else "Правила исходной сессии",
@@ -386,6 +391,10 @@ async def _check_generation(
         return
     assert retry_at is None
     assert observed["resume"] == (None if reset_context or fresh_session else "old-session")
+    if slack_direct:
+        assert chat.session_history_days == 15
+        assert chat.session_history_expires_at is not None
+        assert chat.session_history_expires_at > datetime.now(UTC)
     assert observed["workspace_open"] is False
     if backup is not None:
         await db_session.refresh(account)
@@ -426,10 +435,13 @@ async def _check_generation(
             assert row.content == "Новый ответ"
 
             timeline = await list_messages(db_session, chat=chat)
-            assert timeline[-2].id == generation_id
-            assert timeline[-1].content == "Новое сообщение во время генерации"
+            if slack_direct:
+                assert timeline[-1].id == generation_id
+            else:
+                assert timeline[-2].id == generation_id
+                assert timeline[-1].content == "Новое сообщение во время генерации"
             next_prompt = chat_generation._prompt("Что изменилось?", timeline, [])
-            assert "Новое сообщение во время генерации" in next_prompt
+            assert ("Новое сообщение во время генерации" in next_prompt) != slack_direct
             assert (prompt or "Объясни код") in next_prompt
     if fails:
         assert chat.generation_status == "failed" and chat.draft == "Старый ответ"
@@ -500,6 +512,7 @@ def generation_check(
 
 
 class TestChatGeneration:
+    @pytest.mark.parametrize("slack_direct", [False, True])
     @pytest.mark.parametrize("prompt", ["", "Ответь"])
     @pytest.mark.parametrize("fails", [False, True])
     @pytest.mark.parametrize("overridden", [False, True])
@@ -512,6 +525,7 @@ class TestChatGeneration:
         *,
         generation_check: GenerationCheck,
         prompt: str,
+        slack_direct: bool,
         fails: bool,
         overridden: bool,
         discussion: bool,
@@ -520,6 +534,7 @@ class TestChatGeneration:
     ) -> None:
         await generation_check(
             prompt=prompt,
+            slack_direct=slack_direct,
             fails=fails,
             overridden=overridden,
             discussion=discussion,
@@ -561,3 +576,57 @@ class TestChatGeneration:
             account_error="authentication_failed",
             failover_outcome=failover_outcome,
         )
+
+
+class TestExcludedChats:
+    async def test_queued_request(
+        self,
+        db_session: AsyncSession,
+        current_user: User,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        generation_id = uuid.uuid4()
+        chat = Chat(
+            user_id=current_user.id,
+            title="Исключённый",
+            slack_team_id="T1",
+            slack_channel_id="C1",
+            slack_thread_ts="1.000001",
+            generation_id=generation_id,
+            generation_status="queued",
+        )
+        db_session.add_all(
+            [
+                chat,
+                SlackConnection(
+                    user_id=current_user.id,
+                    team_id="T1",
+                    slack_user_id="U1",
+                    excluded_channel_ids=["C1"],
+                ),
+            ]
+        )
+        await db_session.commit()
+        monkeypatch.setattr(
+            chat_generation, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+
+        @asynccontextmanager
+        async def connection() -> AsyncIterator[Redis]:
+            yield redis_client
+
+        async def heartbeat(*args: Any) -> None:
+            await asyncio.Event().wait()
+
+        def unexpected(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Excluded chat must not prepare a workspace or call the model")
+
+        monkeypatch.setattr(chat_generation, "redis_connection", connection)
+        monkeypatch.setattr(chat_generation, "_heartbeat", heartbeat)
+        monkeypatch.setattr(chat_generation, "prepare_chat_workspace", unexpected)
+        monkeypatch.setattr(chat_generation, "choose_chat_route", unexpected)
+        await chat_generation.execute_generation(chat.id, generation_id)
+        await db_session.refresh(chat)
+        assert chat.generation_status == "failed"
+        assert chat.generation_error == "Чат исключён из подключения Slack"

@@ -1,6 +1,6 @@
 import type { InlinePart, TableAlign } from "@/lib/agentMarkdown";
 import { cn } from "@/lib/utils";
-import { AgentInline } from "@/components/tasks/AgentInline";
+import { AgentInline } from "@/components/common/feedback/AgentInline";
 
 const ALIGN_CLASS: Record<TableAlign, string> = {
   left: "text-left",

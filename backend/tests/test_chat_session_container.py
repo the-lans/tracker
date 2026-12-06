@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sys
 import uuid
 from pathlib import Path
 
@@ -42,6 +44,17 @@ class TestChatMounts:
             repositories=[RepositoryVersion(uuid.uuid4(), "service", "abc123")],
             session_token="test-only-token",
         )
+        # До запуска Docker SDK создаёт процесс-обёртку на воркере с этим cwd.
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import os; print(os.getcwd())",
+            cwd=cwd,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await process.communicate()
+        assert process.returncode == 0
+        assert Path(stdout.decode().strip()) == cwd.resolve()
         args = json.loads(env[SESSION_DOCKER_SPEC_ENV])["docker_args"]
         mounts = [args[i + 1] for i, value in enumerate(args) if value == "--mount"]
         code = next(value for value in mounts if f"dst={cwd}/repositories/service" in value)

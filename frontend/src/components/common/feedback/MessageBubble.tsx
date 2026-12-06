@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { CollapsibleText } from "@/components/tasks/CollapsibleText";
 import { AgentMessageText } from "@/components/tasks/AgentMessageText";
-import { AgentInline } from "@/components/tasks/AgentInline";
+import { AgentInline } from "@/components/common/feedback/AgentInline";
 import { linkParts } from "@/lib/agentMarkdown";
 import { MessageTime } from "@/components/common/feedback/MessageTime";
 import { MESSAGE_KINDS, type MessageKind } from "@/components/tasks/messageKinds";

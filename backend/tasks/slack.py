@@ -111,7 +111,7 @@ async def _process(event_id: str) -> None:
                                 db, client, connection=connection, force=True
                             )
                         await process_event(
-                            db, client, connection=connection, payload=event.payload
+                            db=db, client=client, connection=connection, payload=event.payload
                         )
                         channel_id = incoming.get("channel") if isinstance(incoming, dict) else None
                         if isinstance(channel_id, str):

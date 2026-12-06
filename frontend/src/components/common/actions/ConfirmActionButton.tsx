@@ -15,6 +15,9 @@ export function ConfirmActionButton({
   pending = false,
   disabled = false,
   variant = "secondary",
+  size,
+  className,
+  "aria-label": ariaLabel,
 }: {
   children: ReactNode;
   title: string;
@@ -24,12 +27,13 @@ export function ConfirmActionButton({
   pending?: boolean;
   disabled?: boolean;
   variant?: ButtonProps["variant"];
-}) {
+} & Pick<ButtonProps, "size" | "className" | "aria-label">) {
   const [open, setOpen] = useState(false);
 
   return (
     <>
-      <Button variant={variant} disabled={disabled || pending} onClick={() => setOpen(true)}>
+      <Button variant={variant} size={size} className={className} aria-label={ariaLabel}
+        title={ariaLabel ?? title} disabled={disabled || pending} onClick={() => setOpen(true)}>
         {children}
       </Button>
       <ConfirmDialog
@@ -38,8 +42,9 @@ export function ConfirmActionButton({
         title={title}
         description={description}
         confirmLabel={confirmLabel}
-        pending={pending}
+        pending={pending || disabled}
         onConfirm={() => {
+          if (disabled || pending) return;
           setOpen(false);
           onConfirm();
         }}
