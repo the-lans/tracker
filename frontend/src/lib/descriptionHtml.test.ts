@@ -1,4 +1,5 @@
-import { describe, expect, test } from "vitest";
+import DOMPurify from "dompurify";
+import { describe, expect, test, vi } from "vitest";
 import {
   ARTIFACT_ATTRIBUTE,
   prepareDescriptionHtml,
@@ -18,6 +19,15 @@ function render(html: string, artifacts: string[] = []): HTMLElement {
 }
 
 describe("prepareDescriptionHtml", () => {
+  test("возвращает пустой фрагмент, если очистка не смогла разобрать HTML", () => {
+    const sanitize = vi.spyOn(DOMPurify, "sanitize").mockReturnValueOnce(null as never);
+    try {
+      expect(render("invalid").childNodes).toHaveLength(0);
+    } finally {
+      sanitize.mockRestore();
+    }
+  });
+
   test("форматирование сохраняется", () => {
     const root = render(
       "<h2>Скоуп</h2><ul><li>один</li></ul><p><b>важно</b></p>",
