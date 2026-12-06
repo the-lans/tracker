@@ -1,0 +1,113 @@
+[
+  {
+    "at": 1796588131.4458325,
+    "method": "turn/started",
+    "payload": {
+      "threadId": "01a24cff-5417-7151-8ce1-c5b66c1f79ea",
+      "turn": {
+        "completedAt": null,
+        "durationMs": null,
+        "error": null,
+        "id": "01a24cff-5453-7110-9436-185b2fa6ff86",
+        "items": [],
+        "itemsView": "notLoaded",
+        "rootTurnId": "01a24cff-5453-7110-9436-185b2fa6ff86",
+        "startedAt": 1796588131,
+        "status": "inProgress"
+      }
+    }
+  },
+  {
+    "at": 1796588131.465804,
+    "method": "item/started",
+    "payload": {
+      "item": {
+        "clientId": null,
+        "completedAtMs": null,
+        "content": [
+          {
+            "text": "Reply OK.",
+            "text_elements": [],
+            "type": "text"
+          }
+        ],
+        "id": "01a24cff-5486-74f1-a79a-bf8acd28ab8e",
+        "startedAtMs": 1796588131465,
+        "type": "userMessage"
+      },
+      "startedAtMs": 1796588131465,
+      "threadId": "01a24cff-5417-7151-8ce1-c5b66c1f79ea",
+      "turnId": "01a24cff-5453-7110-9436-185b2fa6ff86"
+    }
+  },
+  {
+    "at": 1796588131.4725046,
+    "method": "item/completed",
+    "payload": {
+      "completedAtMs": 1796588131465,
+      "contentTokenCount": null,
+      "item": {
+        "clientId": null,
+        "completedAtMs": 1796588131465,
+        "content": [
+          {
+            "text": "Reply OK.",
+            "text_elements": [],
+            "type": "text"
+          }
+        ],
+        "id": "01a24cff-5486-74f1-a79a-bf8acd28ab8e",
+        "startedAtMs": 1796588131465,
+        "type": "userMessage"
+      },
+      "threadId": "01a24cff-5417-7151-8ce1-c5b66c1f79ea",
+      "turnId": "01a24cff-5453-7110-9436-185b2fa6ff86"
+    }
+  },
+  {
+    "at": 1796588131.4956708,
+    "method": "error",
+    "payload": {
+      "error": {
+        "additionalDetails": null,
+        "codexErrorInfo": {
+          "httpConnectionFailed": {
+            "httpStatusCode": 401
+          }
+        },
+        "message": "unexpected status 401 Unauthorized: Synthetic research error, url: http://tracker-sdk-relay:8320/fail401/v1/responses",
+        "misalignment": null
+      },
+      "threadId": "01a24cff-5417-7151-8ce1-c5b66c1f79ea",
+      "turnId": "01a24cff-5453-7110-9436-185b2fa6ff86",
+      "willRetry": false
+    }
+  },
+  {
+    "at": 1796588131.5044758,
+    "method": "turn/completed",
+    "payload": {
+      "threadId": "01a24cff-5417-7151-8ce1-c5b66c1f79ea",
+      "turn": {
+        "completedAt": 1796588131,
+        "durationMs": 81,
+        "error": {
+          "additionalDetails": null,
+          "codexErrorInfo": {
+            "httpConnectionFailed": {
+              "httpStatusCode": 401
+            }
+          },
+          "message": "unexpected status 401 Unauthorized: Synthetic research error, url: http://tracker-sdk-relay:8320/fail401/v1/responses",
+          "misalignment": null
+        },
+        "id": "01a24cff-5453-7110-9436-185b2fa6ff86",
+        "items": [],
+        "itemsView": "notLoaded",
+        "rootTurnId": "01a24cff-5453-7110-9436-185b2fa6ff86",
+        "startedAt": 1796588131,
+        "status": "failed"
+      }
+    }
+  }
+]

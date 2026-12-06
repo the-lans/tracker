@@ -20,7 +20,7 @@ from claude_agent_sdk.types import McpSdkServerConfig
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from clients.gitlab import GitlabClient
 from db.models.enums import MergeStatus, PermissionMode, RepositoryRole, TaskStatus
 from db.models.repositories import Repository
@@ -402,7 +402,7 @@ class TestPublicationGuard:
             )
 
         client = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]], on_query=fail)
-        session = ClaudeCodeSession(client, publication_guard=guard)
+        session = ClaudeCodeSession(client=client, publication_guard=guard)
         outcome = await execute_llm_node(session, "publish")
         assert not outcome.success
         assert outcome.operation_failed
@@ -416,7 +416,7 @@ class TestPublicationGuard:
         client = FakeClaudeAgentClient(
             messages_per_query=[[make_result_message()]], on_query=recover
         )
-        session = ClaudeCodeSession(client, publication_guard=guard)
+        session = ClaudeCodeSession(client=client, publication_guard=guard)
         assert (await execute_llm_node(session, "publish")).success
 
     def test_repository_failures(self) -> None:

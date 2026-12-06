@@ -372,7 +372,9 @@ async def _check_generation(
         async def connect(self) -> None:
             pass
 
-        async def send_and_collect_text(self, prompt: str) -> Any:
+        async def send_and_collect_text(
+            self, prompt: str, *, route: TurnRoute | None = None
+        ) -> Any:
             observed["prompt"] = prompt
             observed["turns"] = observed.get("turns", 0) + 1
             if account_error and observed["turns"] == 1:
@@ -389,7 +391,7 @@ async def _check_generation(
         observed["mcp_servers"] = kwargs["mcp_servers"]
         observed["resume"] = kwargs["resume_session_id"]
         observed["system"] = kwargs["additional_system_prompt"]
-        return SimpleNamespace(tools=None, max_turns=None)
+        return SimpleNamespace(tools=None, max_turns=None, env={})
 
     monkeypatch.setattr(chat_generation, "redis_connection", redis_connection)
     monkeypatch.setattr(chat_generation, "llm_session_token", token)

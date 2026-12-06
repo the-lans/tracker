@@ -1,0 +1,12 @@
+import fs from 'node:fs';
+import { Codex } from './packages/node_modules/@openai/codex-sdk/dist/index.js';
+process.env.CODEX_HOME='/research/codex-home';
+process.env.RESEARCH_TOKEN=fs.readFileSync('/research/session-token','utf8');
+const codex=new Codex({codexPathOverride:'/research/packages/node_modules/.bin/codex'});
+const thread=codex.startThread({workingDirectory:'/research/workspace',sandboxMode:'danger-full-access',approvalPolicy:'never',model:'gpt-6-luna',modelReasoningEffort:'low'});
+const log=fs.createWriteStream('/research/results/typescript-basic.jsonl');
+const {events}=await thread.runStreamed('Read answer.txt with a command, run python to assert its stripped content is 22, and answer TS_OK. Do not edit files.');
+for await (const event of events) log.write(JSON.stringify({at:Date.now()/1000,event})+'\n');
+fs.writeFileSync('/research/results/typescript-thread-id',thread.id);
+console.log('TS stream finished',thread.id);
+log.end();

@@ -29,7 +29,7 @@ from claude_agent_sdk import (
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.base import Base
 from db.models.activity import AgentActivityEvent, AgentActivityJournal, AgentActivityUsage
 from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, TaskStatus
@@ -283,7 +283,7 @@ class TestActivityStorage:
         mark_node_log_stopped(
             node,
             node_type=NodeType.PLAIN_PROMPT,
-            claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),
+            claude_session=ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[])),
         )
         await append_activity(
             db_session,
@@ -829,7 +829,7 @@ class TestActivityDelivery:
             ActiveNodeContext(node_log_id=node.id, task_id=task.id),
         )
         session = ClaudeCodeSession(
-            FakeClaudeAgentClient(messages_per_query=[]),
+            client=FakeClaudeAgentClient(messages_per_query=[]),
             on_activity=publisher,
         )
         await publisher(event(1, kind="turn_end"))
@@ -906,7 +906,9 @@ class TestActivitySdk:
                 ]
             ]
         )
-        turn = await ClaudeCodeSession(client, on_activity=collect).send_and_collect_text("Проверь")
+        turn = await ClaudeCodeSession(client=client, on_activity=collect).send_and_collect_text(
+            "Проверь"
+        )
         assert turn.text == "Финальный ответ"
         child = next(e for e in events if e["kind"] == "tool_start")
         assert child["parent_id"] == "parent" and child["tool_call_id"] == "child"
@@ -919,7 +921,7 @@ class TestActivitySdk:
 
         result = dataclasses.replace(make_result_message(), result="Готово")
         turn = await ClaudeCodeSession(
-            FakeClaudeAgentClient(messages_per_query=[[result]]),
+            client=FakeClaudeAgentClient(messages_per_query=[[result]]),
             on_activity=broken,
         ).send_and_collect_text("Проверь")
         assert turn.text == "Готово" and not turn.is_error
@@ -964,7 +966,7 @@ class TestActivitySdk:
                 ]
             ]
         )
-        await ClaudeCodeSession(client, on_activity=collect).send_and_collect_text("Проверь")
+        await ClaudeCodeSession(client=client, on_activity=collect).send_and_collect_text("Проверь")
         progress = [e for e in events if e["kind"] == "tool_progress"]
         assert [e["tool_call_id"] for e in progress] == ["call", "call", "call"]
         assert [e["status"] for e in progress] == ["running", "success", "success"]
@@ -992,7 +994,7 @@ class TestActivitySdk:
             ]
         )
         outcome = await execute_llm_node_with_timeout(
-            ClaudeCodeSession(client, on_activity=delayed),
+            ClaudeCodeSession(client=client, on_activity=delayed),
             "Проверка",
             timeout_seconds=1,
         )

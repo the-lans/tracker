@@ -13,6 +13,8 @@ from typing import Any, NamedTuple
 from services.llm_routing import TurnRoute
 
 MESSAGES_PATH = "/v1/messages"
+RESPONSES_PATH = "/v1/responses"
+MODEL_TURN_PATHS = frozenset({MESSAGES_PATH, RESPONSES_PATH})
 COUNT_TOKENS_PATH = "/v1/messages/count_tokens"
 MODELS_PATH = "/v1/models"
 _OUTPUT_CONFIG_FIELD = "output_config"
@@ -42,17 +44,19 @@ def _max_output_tokens(model: str) -> int:
     return DEFAULT_MAX_OUTPUT_TOKENS
 
 
-def _clamp_max_tokens(body: dict[str, Any], model: str) -> int | None:
+def _clamp_max_tokens(
+    body: dict[str, Any], model: str, *, field: str = _MAX_TOKENS_FIELD
+) -> int | None:
     """
     Исходное `max_tokens`, если оно выше потолка модели и заменено; иначе None.
     """
-    max_tokens = body.get(_MAX_TOKENS_FIELD)
+    max_tokens = body.get(field)
     if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
         return None
     limit = _max_output_tokens(model)
     if max_tokens <= limit:
         return None
-    body[_MAX_TOKENS_FIELD] = limit
+    body[field] = limit
     return max_tokens
 
 
@@ -79,6 +83,18 @@ def rewrite_body(path: str, raw: bytes, route: TurnRoute) -> RewrittenBody:
         raise InvalidRequestBodyError
     body["model"] = proxied_model(route)
     clamped_from = None
+    if path == RESPONSES_PATH:
+        # Codex sends its local history on each request. Upstream persistence
+        # and foreign response references must not join different task contexts.
+        if body.get("previous_response_id") is not None:
+            raise InvalidRequestBodyError
+        body["store"] = False
+        reasoning = body.get("reasoning")
+        if not isinstance(reasoning, dict):
+            reasoning = {}
+        reasoning[_EFFORT_FIELD] = route.provider_effort.value
+        body["reasoning"] = reasoning
+        clamped_from = _clamp_max_tokens(body, route.model, field="max_output_tokens")
     if path == MESSAGES_PATH:
         clamped_from = _clamp_max_tokens(body, route.model)
         output_config = body.get(_OUTPUT_CONFIG_FIELD)

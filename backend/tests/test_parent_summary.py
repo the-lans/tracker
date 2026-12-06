@@ -19,7 +19,7 @@ from claude_agent_sdk import (
     ToolPermissionContext,
 )
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import (
     ManualRequestStatus,
     NodeLogStatus,
@@ -171,7 +171,7 @@ class TestBusyParent:
             await process_manual_queue_once(
                 db_session,
                 task=parent,
-                claude_session=ClaudeCodeSession(parent_client),
+                claude_session=ClaudeCodeSession(client=parent_client),
                 repos_path=worker_env.repos_root,
                 redis_client=redis_client,
             )

@@ -20,7 +20,8 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app_logging.config import get_logger
-from clients.claude_agent import ClaudeCodeSession, TrackerSdkClient, build_claude_agent_options
+from clients.agent_session import AgentSession as ClaudeCodeSession
+from clients.claude_agent import TrackerSdkClient, build_claude_agent_options
 from db.models.chats import Chat, ChatMessage
 from db.models.users import User
 from db.session import async_session_factory
@@ -394,6 +395,7 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     cli_path=str(SESSION_CLI_PATH),
                     cli_env=cli_env,
                 )
+                options.env["TRACKER_INSTRUCTIONS_ROOT"] = str(session_directory(chat_id))
                 options.tools = ["Read", "Glob", "Grep", "Write", "Edit", "Bash"]
                 options.max_turns = 50
                 directories = (
@@ -431,14 +433,15 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                 rejected_accounts: set[uuid.UUID] = set()
                 while True:
                     session = ClaudeCodeSession(
-                        TrackerSdkClient(options=options),
+                        client=TrackerSdkClient(options=options),
                         on_rate_limit=rate_limit,
                         on_activity=activity,
+                        handoff_context=request,
                     )
                     if heartbeat.done():
                         heartbeat.result()
                     await session.connect()
-                    turn = asyncio.create_task(session.send_and_collect_text(request))
+                    turn = asyncio.create_task(session.send_and_collect_text(request, route=route))
                     finished, _ = await asyncio.wait(
                         (turn, heartbeat), return_when=asyncio.FIRST_COMPLETED
                     )

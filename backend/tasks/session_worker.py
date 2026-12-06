@@ -25,9 +25,10 @@ from redis.asyncio import Redis
 from sqlalchemy.exc import SQLAlchemyError
 
 from app_logging.config import bind_task_context, get_logger
+from clients.agent_session import AgentSession as ClaudeCodeSession
+from clients.agent_types import AgentError
 from clients.claude_agent import (
     ClaudeAgentClientProtocol,
-    ClaudeCodeSession,
     OfflineAgentClient,
     TrackerSdkClient,
     build_claude_agent_options,
@@ -47,6 +48,7 @@ from db.session import async_session_factory
 from prompts.catalog import PromptTexts, prompt_text
 from services.account_router import TaskAccountRouter
 from services.activity_stream import ActivityPublisher
+from services.agent_handoff import handoff_context
 from services.agent_prompts import load_prompt_texts
 from services.child_rebase import apply_requested_rebases
 from services.claude_config import (
@@ -97,7 +99,6 @@ from services.plan_mode import (
 )
 from services.prompt_injection import (
     PromptInjector,
-    return_leftover_injections,
     serve_injection_commands,
 )
 from services.rebase_resolution import has_unresolved_rebase_conflict, resolve_rebase_conflict
@@ -678,7 +679,7 @@ class _SessionControl:
                     await self.refresh_prompts()
                 await self.claude_session.replace_client(self.bridge_client_factory(session_id))
                 status = RemoteControlStatus.CONNECTED
-            except ClaudeSDKError:
+            except (ClaudeSDKError, AgentError):
                 logger.exception("bridge_reconnect_failed", task_id=str(self.task.id))
         await record_bridge_status(self.db_session, task=self.task, status=status)
 
@@ -1098,7 +1099,9 @@ async def _run_chat(
     if start_plan.resume_session_id is None and make_client.has_llm:
         await record_new_session(db_session, task_id=task.id)
     session = ClaudeCodeSession(
-        make_client(resume_session_id=start_plan.resume_session_id, enable_remote_control=False),
+        client=make_client(
+            resume_session_id=start_plan.resume_session_id, enable_remote_control=False
+        ),
         publication_guard=make_client.publication_guard,
         on_text_delta=build_output_publisher(redis_client, active_node_context),
         on_activity=ActivityPublisher(redis_client, active_node_context),
@@ -1328,12 +1331,13 @@ async def _summarize_parent_in_fork(
     )
     ensure_history_retention(str(parent_config_dir), days=history_retention_days())
     fork = ClaudeCodeSession(
-        TrackerSdkClient(options=options, prompt_texts=prompt_texts),
+        client=TrackerSdkClient(options=options, prompt_texts=prompt_texts),
         router=lane.router,
+        handoff_context=await handoff_context(db_session, parent),
     )
     try:
         await fork.connect()
-    except ClaudeSDKError:
+    except (ClaudeSDKError, AgentError):
         logger.exception("parent_summary_fork_failed", task_id=str(child.id))
         await mark_parent_summary_unavailable(
             db_session,
@@ -1417,6 +1421,7 @@ class _SessionClientFactory:
     knowledge_dirs: tuple[str, ...] = ()
     publication_guard: GitPublicationGuard | None = None
     prompt_texts: PromptTexts = field(default_factory=dict)
+    handoff_context: str = ""
 
     def __call__(
         self,
@@ -1439,7 +1444,10 @@ class _SessionClientFactory:
             cli_path=str(SESSION_CLI_PATH),
             cli_env=self.cli_env,
         )
-        return TrackerSdkClient(options=options, prompt_texts=self.prompt_texts)
+        client = TrackerSdkClient(options=options, prompt_texts=self.prompt_texts)
+        client.runtime_options = options
+        client.handoff_context = self.handoff_context
+        return client
 
 
 async def _build_client_factory(
@@ -1474,6 +1482,7 @@ async def _build_client_factory(
     # Раздел 6.4: история сессии нужна, пока существует задача (resume, пересказ).
     ensure_history_retention(str(config_dir), days=history_retention_days())
     return _SessionClientFactory(
+        handoff_context=await handoff_context(db_session, task),
         prompt_texts=await load_prompt_texts(db_session),
         task=task,
         has_llm=has_llm,
@@ -1551,7 +1560,7 @@ async def _run_claimed_task(
     )
     injector = PromptInjector(task_id=task.id, session_factory=async_session_factory)
     session = ClaudeCodeSession(
-        make_client(
+        client=make_client(
             resume_session_id=start_plan.resume_session_id,
             enable_remote_control=enable_remote_control,
         ),
@@ -1665,7 +1674,7 @@ async def _serving_injections(
     if not enabled:
         yield
         return
-    await return_leftover_injections(db_session, task_id)
+    await injector.recover(db_session)
     listener = asyncio.create_task(serve_injection_commands(redis_client, task_id, injector))
     try:
         yield
@@ -1682,7 +1691,7 @@ async def _serving_injections(
                 error_type=type(listener.exception()).__name__,
             )
         try:
-            await return_leftover_injections(db_session, task_id)
+            await injector.recover(db_session)
         except SQLAlchemyError:
             # Сессия БД могла остаться в сбойной транзакции — сбрасываем её.
             logger.exception("injection_leftover_return_failed", task_id=str(task_id))

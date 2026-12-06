@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError as SchemaValidationError
 
 from app_logging.app_logs import write_app_log
-from clients.claude_agent import ClaudeCodeSession, UserWaitClock
+from clients.agent_session import AgentSession as ClaudeCodeSession
+from clients.claude_agent import UserWaitClock
 from db.models.enums import AppLogLevel, NodeLogStatus, NodeType, PermissionMode, ReasoningEffort
 from db.models.logs import NodeLog
 from db.models.tasks import Task

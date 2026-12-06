@@ -697,6 +697,8 @@ class _PermissionCallback:
             if tool_name == EXIT_PLAN_MODE_TOOL:
                 return await self._review_plan(tool_input)
             return await self._answer_questions(tool_input)
+        if tool_name in {"Read", "Glob", "Grep"}:
+            return PermissionResultAllow()
         if context.plan_mode:
             return PermissionResultDeny(message=PLAN_MODE_WRITE_DENIED, interrupt=False)
         if not active:

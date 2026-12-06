@@ -19,13 +19,13 @@ from typing import Any
 
 import httpx
 import sqlalchemy as sa
-from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import McpSdkServerConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app_logging.app_logs import write_app_log
 from app_logging.config import get_logger
 from clients.gitlab import GitlabClient, project_path_from_git_url
+from clients.host_tools import create_sdk_mcp_server, tool
 from db.models.enums import AppLogLevel, MergeStatus, PermissionMode, RepositoryRole
 from db.models.pipelines import Node, TaskNode
 from db.models.repositories import Repository

@@ -9,7 +9,8 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession, TrackerSdkClient, build_claude_agent_options
+from clients.agent_session import AgentSession as ClaudeCodeSession
+from clients.claude_agent import TrackerSdkClient, build_claude_agent_options
 from db.models.enums import NodeType, TaskStatus
 from db.models.pipelines import Node
 from prompts.catalog import definitions, prompt_text
@@ -121,7 +122,7 @@ class TestPromptSnapshot:
             enable_remote_control=False,
             prompt_texts=first,
         )
-        session = ClaudeCodeSession(TrackerSdkClient(options=options, prompt_texts=first))
+        session = ClaudeCodeSession(client=TrackerSdkClient(options=options, prompt_texts=first))
         response = await admin_client.put(
             "/agent-prompts/system.git", json={"text": "new session rules", "revision": 0}
         )
@@ -140,7 +141,7 @@ class TestPromptSnapshot:
         assert isinstance(restored_options.system_prompt, dict)
         assert restored_options.system_prompt.get("append") == "new session rules"
         restored = ClaudeCodeSession(
-            TrackerSdkClient(options=restored_options, prompt_texts=latest)
+            client=TrackerSdkClient(options=restored_options, prompt_texts=latest)
         )
         assert restored.prompt_text("system.git") == "new session rules"
 
@@ -165,7 +166,7 @@ class TestRuntimePrompts:
         assert saved.status_code == 200
         client = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
         client.prompt_texts = await load_prompt_texts(db_session)
-        session = ClaudeCodeSession(client)
+        session = ClaudeCodeSession(client=client)
         repository_id = uuid.uuid4()
         outcome = await execute_node(
             Node(node_type=NodeType.PLAIN_PROMPT, test_repository_id=repository_id),
@@ -205,7 +206,7 @@ class TestRuntimePrompts:
         old.prompt_texts = {"message.ci_agent": "old instruction"}
         replacement = FakeClaudeAgentClient(messages_per_query=[])
         replacement.prompt_texts = {"message.ci_agent": "new instruction"}
-        session = ClaudeCodeSession(old)
+        session = ClaudeCodeSession(client=old)
         await session.connect()
         assert session.prompt_text("message.ci_agent") == "old instruction"
         await session.replace_client(replacement)

@@ -178,6 +178,10 @@ mypy-extensions==1.2.0
     # via
     #   librt
     #   mypy
+openai-codex==0.174.0
+    # via tracker-backend (backend/pyproject.toml)
+openai-codex-cli-bin==0.174.0
+    # via openai-codex
 opentelemetry-api==1.46.1
     # via
     #   tracker-backend (backend/pyproject.toml)
@@ -188,6 +192,7 @@ packageurl-python==0.17.6
 packaging==26.4
     # via
     #   tracker-backend (backend/pyproject.toml)
+    #   openai-codex
     #   pip-audit
     #   pip-requirements-parser
     #   pytest
@@ -228,6 +233,7 @@ pydantic==2.14.4
     #   fastapi
     #   mcp
     #   mcp-types
+    #   openai-codex
 pydantic-core==2.50.5
     # via pydantic
 pygments==2.21.0

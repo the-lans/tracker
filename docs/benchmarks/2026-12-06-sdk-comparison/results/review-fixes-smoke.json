@@ -1,0 +1,131 @@
+{
+  "date": "2026-12-07",
+  "sdk": "0.174.0",
+  "image": "tracker127-session:review-fixes",
+  "model_api": "synthetic-local-responses",
+  "network": "none",
+  "scenarios": [
+    {
+      "kind": "host",
+      "policy": "allow",
+      "marker": true,
+      "callbacks": [
+        [
+          "probe",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    },
+    {
+      "kind": "host",
+      "policy": "deny",
+      "marker": false,
+      "callbacks": [
+        [
+          "probe",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    },
+    {
+      "kind": "host",
+      "policy": "crash",
+      "marker": false,
+      "callbacks": [
+        [
+          "probe",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    },
+    {
+      "kind": "shell",
+      "policy": "allow",
+      "marker": true,
+      "callbacks": [
+        [
+          "Bash",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    },
+    {
+      "kind": "shell",
+      "policy": "deny",
+      "marker": false,
+      "callbacks": [
+        [
+          "Bash",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    },
+    {
+      "kind": "shell",
+      "policy": "crash",
+      "marker": false,
+      "callbacks": [
+        [
+          "Bash",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    },
+    {
+      "kind": "patch",
+      "policy": "allow",
+      "marker": true,
+      "callbacks": [
+        [
+          "Bash",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    },
+    {
+      "kind": "patch",
+      "policy": "deny",
+      "marker": false,
+      "callbacks": [
+        [
+          "Bash",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    },
+    {
+      "kind": "patch",
+      "policy": "crash",
+      "marker": false,
+      "callbacks": [
+        [
+          "Bash",
+          "owned"
+        ]
+      ],
+      "requests": 2,
+      "completed": true
+    }
+  ],
+  "steering": {
+    "steer": true,
+    "history_after_completion": true,
+    "history_after_restart": true
+  }
+}

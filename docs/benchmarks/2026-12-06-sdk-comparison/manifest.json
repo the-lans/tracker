@@ -1,0 +1,33 @@
+{
+  "date": "2026-12-06T20:27:03.267077+00:00",
+  "source_commit": "a7b350c6fd71d5cd26cf8d1cb247ff4eec5ac564",
+  "source_branch": "fix/ci-permissions-and-run-status",
+  "source_has_uncommitted_changes": true,
+  "environment": "Local Docker QA, linux aarch64; not production SSH server",
+  "codex_python_sdk": "0.174.0",
+  "codex_typescript_sdk": "0.174.0",
+  "codex_cli": "0.174.0",
+  "claude_agent_sdk_image": "0.2.189",
+  "claude_code_image": "2.1.332",
+  "claude_agent_sdk_source_pin": "0.2.185",
+  "image_id": "sha256:53f814725c88d8879b11743f0ada7352a698ff2b31f19fb2b8220baf08023d57",
+  "source_sha256": {
+    "backend/clients/claude_agent.py": "74314eef6ea9f445c84d0be6d00c36690f9b235657f117edf3fa0085e2511925",
+    "backend/session_cli.py": "f225cd15611b849bb1f0246c035aa1fd2622f10170fec4a362c62b0969e65d59",
+    "backend/tasks/session_worker.py": "ee82e27af1fffe1bcdc82e46eccb4bfb905b1fc9a93e7b9c03813e481ce674d0",
+    "backend/services/plan_mode.py": "f784c2281e49c7ef38c139e147440526f076011622dae47de85f49f6cd726404",
+    "backend/services/llm_routing.py": "615dacb851e2a162795722a2c848d3e8877f7624d02e7419bebd6584993c2e25",
+    "backend/llm_gateway/app.py": "88b0cd9492f4ade5a59da343e9983a6e57f82b1846c05d364ab1b3566af2688e",
+    "backend/services/test_agent.py": "2a7de0f2a7afb58f0ba991d4e4cfc4cf67e5eafc5c1cbbd8c9b3b9db244b994b",
+    "backend/services/chat_generation.py": "e1a82eeae0f1e773749aaa25a227a832365e1c37a9317420f19fd46be2fbec16",
+    "runners/tracker-session/Dockerfile": "e9acce8bd85591453617234553e93f63eb8880cd465e6dd7ac1cfb9771d14fa7"
+  },
+  "combined_environment": {
+    "openai-codex": "0.174.0",
+    "claude-agent-sdk": "0.2.185",
+    "pydantic": "2.14.4",
+    "mcp": "2.3.0",
+    "pip_check": "passed",
+    "common_probe": "passed for both runtimes"
+  }
+}

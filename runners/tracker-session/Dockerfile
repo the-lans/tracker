@@ -37,10 +37,16 @@ ENV PATH="/usr/local/go/bin:${PATH}" GOPATH=/tmp/go GOCACHE=/tmp/go-cache
 # CLI — тот, что встроен в claude-agent-sdk той же версии, что у воркера
 # (backend/pyproject.toml; совпадение проверяет tests/test_session_container.py).
 ARG CLAUDE_AGENT_SDK_VERSION=0.2.189
+ARG CODEX_SDK_VERSION=0.174.0
 RUN pip install --no-cache-dir "PyYAML==6.0.3" "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" \
     && ln -s "$(python -c 'import claude_agent_sdk, pathlib; print(pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude")')" /usr/local/bin/claude
 
 WORKDIR /tmp
+
+RUN pip install --no-cache-dir "openai-codex==${CODEX_SDK_VERSION}" \
+    && ln -s "$(python -c 'import importlib.resources; print(importlib.resources.files("codex_cli_bin") / "bin" / "codex")')" /usr/local/bin/codex
+COPY policy_hook.py /opt/tracker/policy_hook.py
+COPY codex-requirements.toml /etc/codex/requirements.toml
 
 # Доступы пользователей при сборке не используются. Пакет закреплён lock-файлом.
 COPY twg.lock.json install_twg.py /opt/tracker-twg-installer/

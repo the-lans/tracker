@@ -1,0 +1,708 @@
+{
+  "tracker-session-worker-1": {
+    "rollup": {
+      "node_retry_scheduled": 4,
+      "task_control_redis_unavailable": 102,
+      "activity_delivery_failed": 252,
+      "prompt_injection": 4,
+      "injection_listener_error_repeated": 7,
+      "tasks.session_worker": 2,
+      "activity_notification_failed": 6,
+      "app_log_write_failed": 1
+    },
+    "samples": [
+      {
+        "timestamp": "2026-12-06T11:31:18.839082Z",
+        "source": "pipeline_orchestrator",
+        "task_id": "067675c9-1c25-4b08-af3e-0a5a85068c9e",
+        "attempt": 1,
+        "event": "node_retry_scheduled",
+        "fields": [
+          "source",
+          "node_id",
+          "attempt",
+          "delay_seconds",
+          "error",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "API Error: Request rejected (429) · The usage limit has been reached"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T11:32:20.417910Z",
+        "source": "pipeline_orchestrator",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "attempt": 1,
+        "event": "node_retry_scheduled",
+        "fields": [
+          "source",
+          "node_id",
+          "attempt",
+          "delay_seconds",
+          "error",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "API Error: Request rejected (429) · All credentials for model [account-prefix]/gpt-6.1-sol are cooling down (last error: usage_limit_reached: The usage limit has been reached)"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T11:38:51.936545Z",
+        "source": "task_control",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "attempt": 1,
+        "event": "task_control_redis_unavailable",
+        "fields": [
+          "source",
+          "task_id",
+          "attempt",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T11:38:51.973337Z",
+        "source": "agent_activity",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "event": "activity_delivery_failed",
+        "fields": [
+          "source",
+          "node_log_id",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T12:11:26.557558Z",
+        "source": "task_control",
+        "task_id": "067675c9-1c25-4b08-af3e-0a5a85068c9e",
+        "attempt": 1,
+        "event": "task_control_redis_unavailable",
+        "fields": [
+          "source",
+          "task_id",
+          "attempt",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T12:11:26.580638Z",
+        "source": "agent_activity",
+        "task_id": "067675c9-1c25-4b08-af3e-0a5a85068c9e",
+        "event": "activity_delivery_failed",
+        "fields": [
+          "source",
+          "node_log_id",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:02:45.967941Z",
+        "source": "agent_activity",
+        "task_id": "067675c9-1c25-4b08-af3e-0a5a85068c9e",
+        "event": "activity_delivery_failed",
+        "fields": [
+          "source",
+          "node_log_id",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:17:37.212633Z",
+        "source": "task_control",
+        "task_id": "1ab55962-9e39-4c86-b2b0-41659228c72c",
+        "attempt": 1,
+        "event": "task_control_redis_unavailable",
+        "fields": [
+          "source",
+          "task_id",
+          "attempt",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:18:43.777309Z",
+        "source": "prompt_injection",
+        "task_id": "067675c9-1c25-4b08-af3e-0a5a85068c9e",
+        "event": "prompt_injection",
+        "fields": [
+          "source",
+          "task_id",
+          "level",
+          "timestamp",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "redis.exceptions.TimeoutError: Timeout connecting to server",
+          "injection_listener_error"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:18:41.688545Z",
+        "source": "prompt_injection",
+        "task_id": "1ab55962-9e39-4c86-b2b0-41659228c72c",
+        "event": "prompt_injection",
+        "fields": [
+          "source",
+          "task_id",
+          "level",
+          "timestamp",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "redis.exceptions.ConnectionError: Error -3 connecting to redis:6379. Temporary failure in name resolution.",
+          "injection_listener_error"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:18:54.421940Z",
+        "source": "prompt_injection",
+        "task_id": "1ab55962-9e39-4c86-b2b0-41659228c72c",
+        "event": "injection_listener_error_repeated",
+        "fields": [
+          "source",
+          "task_id",
+          "error_type",
+          "streak",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:18:58.625832Z",
+        "source": "prompt_injection",
+        "task_id": "1ab55962-9e39-4c86-b2b0-41659228c72c",
+        "event": "injection_listener_error_repeated",
+        "fields": [
+          "source",
+          "task_id",
+          "error_type",
+          "streak",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:18:56.759338Z",
+        "source": "prompt_injection",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "event": "prompt_injection",
+        "fields": [
+          "source",
+          "task_id",
+          "level",
+          "timestamp",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "redis.exceptions.ConnectionError: Error -3 connecting to redis:6379. Temporary failure in name resolution.",
+          "injection_listener_error"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:19:02.797529Z",
+        "source": "prompt_injection",
+        "task_id": "1ab55962-9e39-4c86-b2b0-41659228c72c",
+        "event": "injection_listener_error_repeated",
+        "fields": [
+          "source",
+          "task_id",
+          "error_type",
+          "streak",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:19:23.984536Z",
+        "source": "tasks.session_worker",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "event": "tasks.session_worker",
+        "fields": [
+          "source",
+          "task_id",
+          "level",
+          "timestamp",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "redis.exceptions.ConnectionError: Error -3 connecting to redis:6379. Temporary failure in name resolution.",
+          "task_session_failed"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:20:56.238251Z",
+        "source": "tasks.session_worker",
+        "task_id": "1ab55962-9e39-4c86-b2b0-41659228c72c",
+        "event": "tasks.session_worker",
+        "fields": [
+          "source",
+          "task_id",
+          "level",
+          "timestamp",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "redis.exceptions.ConnectionError: Error -3 connecting to redis:6379. Temporary failure in name resolution.",
+          "services.task_control.TaskControlUnavailableError: Инфраструктурный сбой Tracker: Redis недоступен, контроль остановки задачи потерян. Проверьте результат агента перед повторным запуском.",
+          "task_session_failed"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T17:02:46.646092Z",
+        "source": "agent_activity",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "event": "activity_notification_failed",
+        "fields": [
+          "source",
+          "node_log_id",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T17:04:00.967183Z",
+        "source": "agent_activity",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "event": "activity_notification_failed",
+        "fields": [
+          "source",
+          "node_log_id",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T17:07:49.662507Z",
+        "source": "agent_activity",
+        "task_id": "067675c9-1c25-4b08-af3e-0a5a85068c9e",
+        "event": "activity_notification_failed",
+        "fields": [
+          "source",
+          "node_log_id",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T17:27:34.208805Z",
+        "source": "pipeline_orchestrator",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "attempt": 1,
+        "event": "node_retry_scheduled",
+        "fields": [
+          "source",
+          "node_id",
+          "attempt",
+          "delay_seconds",
+          "error",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "API Error: Request rejected (429) · The usage limit has been reached"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T17:31:00.735474Z",
+        "source": "account_router",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "event": "app_log_write_failed",
+        "fields": [
+          "source",
+          "error",
+          "task_id",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "TimeoutError()"
+        ]
+      }
+    ],
+    "completed_turns": 83,
+    "turns_with_assistant_error": 5,
+    "max_tools_per_turn": 472,
+    "first_timestamp": "2026-12-06T10:05:56.889568Z",
+    "last_timestamp": "2026-12-06T19:58:32.162324Z"
+  },
+  "tracker-test-worker-1": {
+    "rollup": {
+      "claude_agent_sdk._internal.query": 3,
+      "ci_agent_failed": 5,
+      "asyncio": 3,
+      "celery.app.trace": 17
+    },
+    "samples": [
+      {
+        "timestamp": "2026-12-06T16:21:28.530927Z",
+        "source": "claude_agent_sdk._internal.query",
+        "event": "claude_agent_sdk._internal.query",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "message"
+        ],
+        "error_summaries": [
+          "Fatal error in message reader: Command failed with exit code 143 (exit code: 143)"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:21:29.673380Z",
+        "source": "test_agent",
+        "event": "ci_agent_failed",
+        "fields": [
+          "source",
+          "run_id",
+          "error_type",
+          "exit_code",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:21:30.155259Z",
+        "source": "asyncio",
+        "event": "asyncio",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "ValueError: write to closed file",
+          "Task exception was never retrieved"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:21:30.822150Z",
+        "source": "claude_agent_sdk._internal.query",
+        "event": "claude_agent_sdk._internal.query",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "message"
+        ],
+        "error_summaries": [
+          "Fatal error in message reader: Command failed with exit code 143 (exit code: 143)"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:21:31.402772Z",
+        "source": "test_agent",
+        "event": "ci_agent_failed",
+        "fields": [
+          "source",
+          "run_id",
+          "error_type",
+          "exit_code",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:21:31.659746Z",
+        "source": "asyncio",
+        "event": "asyncio",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "ValueError: write to closed file",
+          "Task exception was never retrieved"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:21:50.198622Z",
+        "source": "claude_agent_sdk._internal.query",
+        "event": "claude_agent_sdk._internal.query",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "message"
+        ],
+        "error_summaries": [
+          "Fatal error in message reader: Command failed with exit code 143 (exit code: 143)"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:21:50.591902Z",
+        "source": "test_agent",
+        "event": "ci_agent_failed",
+        "fields": [
+          "source",
+          "run_id",
+          "error_type",
+          "exit_code",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": []
+      },
+      {
+        "timestamp": "2026-12-06T16:21:50.775768Z",
+        "source": "asyncio",
+        "event": "asyncio",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "ValueError: write to closed file",
+          "Task exception was never retrieved"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:28:51.394333Z",
+        "source": "celery.app.trace",
+        "event": "celery.app.trace",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "RuntimeError: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run",
+          "OSError: Не удалось выгрузить отчёт coverage.xml: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run",
+          "Task cleanup_test_run[64e68e38-73ab-42de-856e-04aefe2a4d5d] raised unexpected: OSError('Не удалось выгрузить отчёт coverage.xml: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run\\n')"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:43:58.347510Z",
+        "source": "celery.app.trace",
+        "event": "celery.app.trace",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "RuntimeError: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run",
+          "OSError: Не удалось выгрузить отчёт coverage.xml: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run",
+          "Task cleanup_test_run[c6915881-c588-4cd1-8d8a-4b531e1e4f7f] raised unexpected: OSError('Не удалось выгрузить отчёт coverage.xml: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run\\n')"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T17:26:43.918502Z",
+        "source": "celery.app.trace",
+        "event": "celery.app.trace",
+        "fields": [
+          "level",
+          "timestamp",
+          "source",
+          "exception",
+          "message"
+        ],
+        "error_summaries": [
+          "RuntimeError: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run",
+          "OSError: Не удалось выгрузить отчёт coverage.xml: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run",
+          "Task cleanup_test_run[3eda5101-4b08-4de0-b0e5-789ad618b446] raised unexpected: OSError('Не удалось выгрузить отчёт coverage.xml: Error: No such object: tracker-check-edb23b416f32404abd68d9c0d2f13a35-run\\n')"
+        ]
+      }
+    ],
+    "completed_turns": 0,
+    "turns_with_assistant_error": 0,
+    "max_tools_per_turn": 0,
+    "first_timestamp": "2026-12-06T10:57:52.748883Z",
+    "last_timestamp": "2026-12-06T20:28:52.907882Z"
+  },
+  "tracker-beat-1": {
+    "rollup": {
+      "periodic_schedule_refresh_failed": 2
+    },
+    "samples": [
+      {
+        "timestamp": "2026-12-06T16:19:02.421471Z",
+        "source": "periodic_scheduler",
+        "event": "periodic_schedule_refresh_failed",
+        "fields": [
+          "source",
+          "error",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "[Errno -3] Temporary failure in name resolution"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T16:20:47.898228Z",
+        "source": "periodic_scheduler",
+        "event": "periodic_schedule_refresh_failed",
+        "fields": [
+          "source",
+          "error",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "[Errno -3] Temporary failure in name resolution"
+        ]
+      }
+    ],
+    "completed_turns": 0,
+    "turns_with_assistant_error": 0,
+    "max_tools_per_turn": 0,
+    "first_timestamp": "2026-12-06T08:42:01.320172Z",
+    "last_timestamp": "2026-12-06T20:41:34.229242Z"
+  },
+  "tracker-llm-gateway-1": {
+    "rollup": {
+      "llm_gateway_request": 11
+    },
+    "samples": [
+      {
+        "timestamp": "2026-12-06T17:02:25.588141Z",
+        "source": "llm_gateway",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "status_code": 500,
+        "event": "llm_gateway_request",
+        "fields": [
+          "source",
+          "task_id",
+          "path",
+          "status_code",
+          "account_id",
+          "model",
+          "reasoning_effort",
+          "upstream_headers_ms",
+          "max_tokens_clamped_from",
+          "error_body",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Post \\\"https://chatgpt.com/backend-api/codex/responses\\\": utls: dial upstream: dial tcp: lookup chatgpt.com on 127.0.0.11:53: read udp 127.0.0.1:33802-\\u003e127.0.0.11:53: i/o timeout\"}}"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T17:17:02.983100Z",
+        "source": "llm_gateway",
+        "task_id": "067675c9-1c25-4b08-af3e-0a5a85068c9e",
+        "status_code": 500,
+        "event": "llm_gateway_request",
+        "fields": [
+          "source",
+          "task_id",
+          "path",
+          "status_code",
+          "account_id",
+          "model",
+          "reasoning_effort",
+          "upstream_headers_ms",
+          "max_tokens_clamped_from",
+          "error_body",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Post \\\"https://chatgpt.com/backend-api/codex/responses\\\": utls: dial upstream: dial tcp [2606:4700:4408::ac40:9bd1]:443: connect: network is unreachable\"}}"
+        ]
+      },
+      {
+        "timestamp": "2026-12-06T17:17:02.993165Z",
+        "source": "llm_gateway",
+        "task_id": "9aae163d-55d7-4255-a6f2-2f2f88018f8d",
+        "status_code": 500,
+        "event": "llm_gateway_request",
+        "fields": [
+          "source",
+          "task_id",
+          "path",
+          "status_code",
+          "account_id",
+          "model",
+          "reasoning_effort",
+          "upstream_headers_ms",
+          "max_tokens_clamped_from",
+          "error_body",
+          "level",
+          "timestamp",
+          "message"
+        ],
+        "error_summaries": [
+          "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Post \\\"https://chatgpt.com/backend-api/codex/responses\\\": utls: dial upstream: dial tcp: lookup chatgpt.com on 127.0.0.11:53: read udp 127.0.0.1:58564-\\u003e127.0.0.11:53: i/o timeout\"}}"
+        ]
+      }
+    ],
+    "completed_turns": 0,
+    "turns_with_assistant_error": 0,
+    "max_tools_per_turn": 0,
+    "first_timestamp": "2026-12-06T14:22:46.299579Z",
+    "last_timestamp": "2026-12-06T20:41:55.943889Z"
+  }
+}

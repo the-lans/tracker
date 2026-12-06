@@ -6,7 +6,7 @@ import uuid
 
 import pytest
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, ReasoningEffort
 from db.models.logs import NodeLog
 from services.llm_routing import TurnRoute
@@ -98,7 +98,7 @@ class TestTurnRoute:
         [(NodeType.PLAIN_PROMPT, True), (NodeType.SCRIPT, False)],
     )
     def test_stopped_turn_keeps_route(self, node_type: NodeType, recorded: bool) -> None:
-        session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[]))
+        session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[]))
         session.turn_route = _ROUTE
         node_log = _node_log()
 

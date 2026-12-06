@@ -361,7 +361,7 @@ class TestAllowedPaths:
         [
             ("POST", "/v1beta/models/acc-ffffffffffff/claude-sonnet-5-5:generateContent"),
             ("POST", "/v1/chat/completions"),
-            ("POST", "/v1/responses"),
+            ("POST", "/v1/responses/foreign-response"),
             ("GET", "/v1/models/acc-ffffffffffff/claude-sonnet-5-5"),
             ("GET", "/v0/management/auth-files"),
             ("GET", "/v1/messages"),
@@ -471,12 +471,14 @@ class TestUpstream:
 
 
 class TestCiTurnGate:
+    @pytest.mark.parametrize("path", ["/v1/messages", "/v1/responses"])
     async def test_ci_checks_limit_before_each_model_request(
         self,
         gateway: httpx.AsyncClient,
         redis_client: Redis,
         upstream: Upstream,
         monkeypatch: pytest.MonkeyPatch,
+        path: str,
     ) -> None:
 
         run_id = uuid.uuid4()
@@ -494,10 +496,10 @@ class TestCiTurnGate:
         headers = {"Authorization": f"Bearer {bearer}"}
         try:
             first = await gateway.post(
-                "/v1/messages", headers=headers, json={"model": "test", "messages": []}
+                path, headers=headers, json={"model": "test", "messages": [], "input": []}
             )
             second = await gateway.post(
-                "/v1/messages", headers=headers, json={"model": "test", "messages": []}
+                path, headers=headers, json={"model": "test", "messages": [], "input": []}
             )
             assert first.status_code == 200
             assert second.status_code == 503
@@ -505,3 +507,128 @@ class TestCiTurnGate:
             assert len(upstream.requests) == 1
         finally:
             await redis_client.delete(gate_key(run_id))
+
+
+class TestResponses:
+    """Codex ограничен тем же серверным маршрутом, что и Claude."""
+
+    async def test_route_and_stream(
+        self, gateway: httpx.AsyncClient, upstream: Upstream, token: str
+    ) -> None:
+        response = await gateway.post(
+            "/v1/responses",
+            headers={
+                "authorization": f"Bearer {token}",
+                "chatgpt-account-id": "foreign-account",
+                "openai-project": "foreign-project",
+                "openai-organization": "foreign-organization",
+            },
+            json={
+                "model": "foreign/model",
+                "input": "hello",
+                "store": True,
+                "stream": True,
+                "reasoning": {"effort": "low", "summary": "auto"},
+                "max_output_tokens": 1_000_000,
+            },
+        )
+        assert response.status_code == 200
+        assert response.content == _SSE
+        assert upstream.body() == {
+            "model": f"{_ROUTE.prefix}/{_ROUTE.model}",
+            "input": "hello",
+            "store": False,
+            "stream": True,
+            "reasoning": {"effort": "xhigh", "summary": "auto"},
+            "max_output_tokens": 64_000,
+        }
+        headers = upstream.requests[-1].headers
+        assert headers["authorization"] == f"Bearer {_API_KEY}"
+        assert all(
+            key not in headers
+            for key in ("chatgpt-account-id", "openai-project", "openai-organization")
+        )
+
+    async def test_unknown_token(self, gateway: httpx.AsyncClient, upstream: Upstream) -> None:
+        response = await gateway.post(
+            "/v1/responses", headers={"authorization": "Bearer unknown"}, json={"input": []}
+        )
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "invalid_api_key"
+        assert not upstream.requests
+
+    @pytest.mark.parametrize("content", [b"", b"[]", b"null", b"not json"])
+    async def test_invalid_body(
+        self, gateway: httpx.AsyncClient, upstream: Upstream, token: str, content: bytes
+    ) -> None:
+        response = await gateway.post(
+            "/v1/responses", headers={"authorization": f"Bearer {token}"}, content=content
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["type"] == "invalid_request_error"
+        assert not upstream.requests
+
+    async def test_foreign_response_context(
+        self, gateway: httpx.AsyncClient, upstream: Upstream, token: str
+    ) -> None:
+        response = await gateway.post(
+            "/v1/responses",
+            headers={"authorization": f"Bearer {token}"},
+            json={"input": [], "previous_response_id": "foreign-response"},
+        )
+        assert response.status_code == 400
+        assert not upstream.requests
+
+    async def test_proxy_failure(
+        self, gateway: httpx.AsyncClient, upstream: Upstream, token: str
+    ) -> None:
+        upstream.down = True
+        response = await gateway.post(
+            "/v1/responses", headers={"authorization": f"Bearer {token}"}, json={"input": []}
+        )
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "api_error"
+
+
+@pytest.mark.parametrize("limit", [1, 4])
+async def test_request_budget(
+    gateway: httpx.AsyncClient, token: str, upstream: Upstream, limit: int
+) -> None:
+    from services.model_request_budget import model_request_budget
+
+    headers = {"authorization": f"Bearer {token}"}
+    async with model_request_budget(token, limit) as budget:
+        for _ in range(limit):
+            response = await gateway.post("/v1/responses", headers=headers, json={"input": []})
+            assert response.status_code == 200
+        assert not await budget.exceeded()
+        # Включая повтор CLI после отказа: к провайдеру он не должен попасть.
+        for _ in range(2):
+            response = await gateway.post("/v1/responses", headers=headers, json={"input": []})
+            assert response.status_code == 400
+        assert await budget.exceeded()
+        assert len(upstream.requests) == limit
+    response = await gateway.post("/v1/responses", headers=headers, json={"input": []})
+    assert response.status_code == 200
+
+
+async def test_concurrent_request_budget(
+    gateway: httpx.AsyncClient, token: str, upstream: Upstream
+) -> None:
+    import asyncio
+
+    from services.model_request_budget import model_request_budget
+
+    async with model_request_budget(token, 2):
+        replies = await asyncio.gather(
+            *(
+                gateway.post(
+                    "/v1/responses",
+                    headers={"authorization": f"Bearer {token}"},
+                    json={"input": []},
+                )
+                for _ in range(6)
+            )
+        )
+    assert sorted(reply.status_code for reply in replies) == [200, 200, 400, 400, 400, 400]
+    assert len(upstream.requests) == 2

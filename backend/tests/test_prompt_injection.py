@@ -5,6 +5,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
@@ -12,6 +13,7 @@ import structlog
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from clients.agent_types import InjectionDeliveryPendingError
 from clients.claude_agent import InjectionRefusedError
 from db.models.enums import (
     ManualRequestStatus,
@@ -19,6 +21,7 @@ from db.models.enums import (
     NodeLogStatus,
     NodeLogTriggerType,
     NodeType,
+    ReasoningEffort,
     TaskStatus,
 )
 from db.models.logs import NodeLog
@@ -546,3 +549,104 @@ class TestCommandChannel:
         assert events.count("injection_listener_error_repeated") >= 2
         repeated = next(e for e in logs if e["event"] == "injection_listener_error_repeated")
         assert repeated["error_type"] == "ConnectionError"
+
+
+class TestUnconfirmedDelivery:
+    async def test_no_blind_retry(self, db_session: AsyncSession) -> None:
+        task = await _task(db_session)
+        request = await _enqueue(db_session, task, "Уточнение")
+        injector, session = _injector(db_session, task)
+        session.fail_with = InjectionDeliveryPendingError("Ожидаем подтверждения")
+        reply = await injector.handle(InjectionAction.INJECT)
+        assert not reply.ok and reply.reason == "delivery_pending"
+        assert await _status(db_session, request) is ManualRequestStatus.INJECTED
+        repeated = await injector.handle(InjectionAction.INJECT)
+        assert not repeated.ok and repeated.reason == REASON_NOTHING_TO_INJECT
+        await injector.taken(str(request.id))
+        await injector.taken(str(request.id))
+        assert await _status(db_session, request) is ManualRequestStatus.DONE
+        assert (
+            await db_session.scalar(
+                sa.select(sa.func.count(NodeLog.id)).where(NodeLog.task_id == task.id)
+            )
+            == 1
+        )
+
+
+@pytest.mark.parametrize("history_available", [True, False])
+async def test_unknown_delivery_after_sdk_switch(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    history_available: bool,
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock, Mock
+
+    from claude_agent_sdk import ClaudeAgentOptions
+
+    from clients.agent_session import AgentSession
+    from clients.agent_types import AgentError
+    from clients.claude_agent import TrackerSdkClient
+    from clients.claude_client import ClaudeClient
+    from clients.codex_client import CodexClient
+    from services.llm_routing import TurnRoute
+    from tests.fakes import FakeClaudeAgentClient, make_result_message
+
+    task = await _task(db_session)
+    request = await _enqueue(db_session, task, "Уточнение, уже прочитанное предыдущей сессией")
+    request.status = ManualRequestStatus.INJECTED
+    await db_session.commit()
+    injector, _ = _injector(db_session, task)
+    options = ClaudeAgentOptions(
+        cwd=str(tmp_path),
+        resume="codex:old-native",
+        env={"CLAUDE_CONFIG_DIR": str(tmp_path)},
+        mcp_servers={},
+    )
+    session = AgentSession(
+        client=TrackerSdkClient(options=options),
+        injection_observer=injector,
+        handoff_context="История задачи",
+    )
+    injector.bind(session)
+    old = session._client
+    assert isinstance(old, CodexClient)
+    read_history = AsyncMock(
+        side_effect=[
+            AgentError("Временный сбой чтения истории"),
+            {str(request.id)} if history_available else AgentError("История всё ещё недоступна"),
+        ]
+    )
+    monkeypatch.setattr(old.runtime, "received_messages", read_history)
+    await injector.recover(db_session)
+    assert await _status(db_session, request) is ManualRequestStatus.INJECTED
+    assert old._injections == {str(request.id)}
+    fake = FakeClaudeAgentClient(
+        messages_per_query=[
+            [replace(make_result_message(session_id="new-native"), result="Сводка")],
+            [replace(make_result_message(session_id="new-native"), result="Сводка")],
+        ]
+    )
+    target = ClaudeClient(fake, session._callbacks)
+    monkeypatch.setattr(session._factory, "create", Mock(return_value=target))
+    assert task.llm_account_id is not None
+    route = TurnRoute(
+        account_id=task.llm_account_id,
+        prefix="test",
+        model="test",
+        effort=ReasoningEffort.LOW,
+        provider_effort=ReasoningEffort.LOW,
+    )
+    if not history_available:
+        with pytest.raises(AgentError):
+            await session._switch("claude", route)
+        assert session._client is old
+        assert old._injections == {str(request.id)}
+        assert await _status(db_session, request) is ManualRequestStatus.INJECTED
+        return
+    assert await session._switch("claude", route) is None
+    await injector.recover(db_session)
+    assert await _status(db_session, request) is ManualRequestStatus.DONE
+    assert read_history.await_count == 2
+    assert not old._injections

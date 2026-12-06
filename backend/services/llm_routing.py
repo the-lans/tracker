@@ -28,6 +28,7 @@ from redis.exceptions import RedisError
 
 from app_logging.config import get_logger
 from db.models.enums import LlmSwitchReason, ReasoningEffort
+from services.model_request_budget import BUDGET_TTL_SECONDS, budget_key
 from services.session_timing import HEARTBEAT_INTERVAL_SECONDS, HEARTBEAT_TTL_SECONDS
 
 if TYPE_CHECKING:
@@ -54,6 +55,8 @@ class TurnRoute:
     # Уровень трекера (нода или аккаунт) и уровень, ушедший провайдеру после перевода.
     effort: ReasoningEffort
     provider_effort: ReasoningEffort
+    # Старые маршруты созданы единственным Claude-исполнителем.
+    provider: str = "anthropic"
     # Почему аккаунт сменился по сравнению с прежним обращением; None — не сменился.
     switch_reason: LlmSwitchReason | None = None
     # Перед ходом контекст сессии сжат командой `/compact` (смена аккаунта).
@@ -71,6 +74,7 @@ class TurnRoute:
             model=data["model"],
             effort=ReasoningEffort(data["effort"]),
             provider_effort=ReasoningEffort(data["provider_effort"]),
+            provider=data.get("provider", "anthropic"),
             switch_reason=_optional_reason(data.get("switch_reason")),
         )
 
@@ -110,12 +114,13 @@ async def issue_session_token(redis_client: Redis, task_id: uuid.UUID) -> str:
 
 
 async def renew_session_token(redis_client: Redis, *, task_id: uuid.UUID, token: str) -> None:
+    await redis_client.expire(budget_key(token), BUDGET_TTL_SECONDS)
     await redis_client.expire(_session_key(token), SESSION_TOKEN_TTL_SECONDS)
     await redis_client.expire(_route_key(task_id), SESSION_TOKEN_TTL_SECONDS)
 
 
 async def revoke_session_token(redis_client: Redis, *, task_id: uuid.UUID, token: str) -> None:
-    await redis_client.delete(_session_key(token), _route_key(task_id))
+    await redis_client.delete(_session_key(token), _route_key(task_id), budget_key(token))
 
 
 async def _keep_renewing(

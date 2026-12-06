@@ -18,7 +18,7 @@ SESSION_ERROR_MESSAGE = "Сбой сессии Claude Code — подробно�
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from clients.claude_agent import ClaudeCodeSession
+    from clients.agent_session import AgentSession as ClaudeCodeSession
     from db.models.logs import NodeLog
     from services.llm_routing import TurnRoute
     from services.nodes.dispatch import NodeExecutionOutcome

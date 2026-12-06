@@ -1,0 +1,433 @@
+"""
+Codex App Server через закреплённый Python SDK и контейнер Tracker.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import threading
+import uuid
+from collections.abc import AsyncIterator, Mapping
+from contextvars import copy_context
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import jsonschema
+from openai_codex.client import CodexClient as CodexSdkClient
+from openai_codex.client import CodexConfig
+from openai_codex.generated.v2_all import TurnSteerResponse
+
+from clients.agent_permissions import PermissionCallback, PolicyServer, ToolDecision
+from clients.agent_types import AgentError, AgentEvent, AgentFailure, failure_from_status
+from clients.host_tools import HostTool
+
+POLICY_DEADLINE_SECONDS = 610
+COMPACT_TIMEOUT_SECONDS = 600
+COMPACT_POLL_SECONDS = 0.25
+CLIENT_CLOSE_TIMEOUT_SECONDS = 10
+CONTAINER_STOP_TIMEOUT_SECONDS = 15
+INSTANCE_ID_LENGTH = 12
+CODEX_HOME_DIRECTORY = "codex"
+
+
+def _request_failure(method: str) -> dict[str, Any]:
+    if method == "item/tool/call":
+        return {
+            "success": False,
+            "contentItems": [{"type": "inputText", "text": "Вызов инструмента прерван"}],
+        }
+    if method == "item/tool/requestUserInput":
+        return {"answers": {}}
+    return {"decision": "decline"}
+
+
+@dataclass(kw_only=True)
+class CodexRuntimeConfig:
+    cwd: str
+    config_dir: Path
+    cli_path: str | None
+    env: Mapping[str, str]
+    authorize: PermissionCallback
+    resume: str | None = None
+    fork: bool = False
+    max_turns: int | None = None
+    instructions: str = ""
+    instruction_root: Path | None = None
+    mcp_servers: dict[str, Any] = field(default_factory=dict)
+    host_tools: dict[str, HostTool] = field(default_factory=dict)
+
+
+class CodexRuntime:
+    def __init__(self, config: CodexRuntimeConfig) -> None:
+        self.config = config
+        self._has_history = bool(config.resume)
+        self.native_id: str | None = config.resume
+        self._client: Any = None
+        self._turn_id: str | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._requests: set[concurrent.futures.Future[Any]] = set()
+        self._requests_lock = threading.Lock()
+        self._request_tasks: set[asyncio.Task[Any]] = set()
+        self._owner_context = copy_context()
+        self._closing = False
+        self._instance = uuid.uuid4().hex[:INSTANCE_ID_LENGTH]
+        self._policy = PolicyServer(
+            config.config_dir / f"policy-{self._instance}.sock", self._authorize_hook
+        )
+        self._mode: str | None = None
+
+    async def connect(self) -> None:
+        if self._client is not None:
+            return
+        self._loop = asyncio.get_running_loop()
+        self._owner_context = copy_context()
+        self._closing = False
+        await self._policy.start()
+        directory = self.config.config_dir / CODEX_HOME_DIRECTORY
+        directory.mkdir(parents=True, exist_ok=True)
+        env = {
+            **self.config.env,
+            "CODEX_HOME": str(directory),
+            "TRACKER_SESSION_EXECUTABLE": "codex",
+            "TRACKER_SESSION_INSTANCE_ID": self._instance,
+            "TRACKER_LLM_TOKEN": self.config.env.get("ANTHROPIC_AUTH_TOKEN", ""),
+            "TRACKER_POLICY_SOCKET": str(self._policy.path),
+            "TRACKER_POLICY_TOKEN": self._policy.token,
+        }
+        gateway = self.config.env.get("ANTHROPIC_BASE_URL", "").rstrip("/")
+        if not gateway:
+            await self._policy.close()
+            raise AgentError("Не настроен шлюз моделей для Codex")
+        overrides = {
+            "model_provider": "tracker",
+            "model_providers.tracker.name": "Tracker",
+            "model_providers.tracker.base_url": f"{gateway}/v1",
+            "model_providers.tracker.env_key": "TRACKER_LLM_TOKEN",
+            "model_providers.tracker.wire_api": "responses",
+            "model_providers.tracker.supports_websockets": False,
+            "model_providers.tracker.request_max_retries": 1,
+            "model_providers.tracker.stream_max_retries": 1,
+            "web_search": "disabled",
+        }
+        for name, server in self.config.mcp_servers.items():
+            overrides[f"mcp_servers.{name}.url"] = server["url"]
+            for key, value in server.get("headers", {}).items():
+                variable = (
+                    f"TRACKER_MCP_HEADER_{sum(k.startswith('TRACKER_MCP_HEADER_') for k in env)}"
+                )
+                env[variable] = value
+                overrides[f'mcp_servers.{name}.env_http_headers."{key}"'] = variable
+        settings = tuple(
+            f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in overrides.items()
+        )
+        self._client = CodexSdkClient(
+            CodexConfig(
+                codex_bin=self.config.cli_path,
+                cwd=self.config.cwd,
+                env=env,
+                config_overrides=settings,
+            ),
+            approval_handler=self._request,
+        )
+        try:
+            await asyncio.to_thread(self._client.start)
+            await asyncio.to_thread(self._client.initialize)
+        except Exception as exc:
+            await self.close()
+            raise AgentError("Не удалось запустить исполнитель Codex") from exc
+
+    async def open_thread(self, *, model: str, mode: str | None = None) -> None:
+        await self.connect()
+        if self._turn_id is not None:
+            raise AgentError("Предыдущий ход Codex ещё не завершён")
+        self._mode = mode
+        options: dict[str, Any] = {
+            "cwd": self.config.cwd,
+            "model": model,
+            "modelProvider": "tracker",
+            "sandbox": "danger-full-access",
+            "approvalPolicy": "never",
+            "developerInstructions": self.config.instructions,
+        }
+        if self.native_id:
+            method = self._client.thread_fork if self.config.fork else self._client.thread_resume
+            response = await asyncio.to_thread(method, self.native_id, options)
+            self.config.fork = False
+        else:
+            options["dynamicTools"] = [
+                {
+                    "type": "function",
+                    "name": name,
+                    "description": tool.description,
+                    "inputSchema": tool.schema(),
+                    "deferLoading": False,
+                }
+                for name, tool in self.config.host_tools.items()
+            ]
+            response = await asyncio.to_thread(self._client.thread_start, options)
+        self.native_id = response.thread.id
+
+    async def events(
+        self, prompt: str, *, model: str, effort: str, mode: str | None
+    ) -> AsyncIterator[AgentEvent]:
+        if self.native_id is None:
+            await self.open_thread(model=model, mode=mode)
+        assert self.native_id is not None
+        options: dict[str, Any] = {
+            "model": model,
+            "effort": effort,
+            "approvalPolicy": "never",
+            # Внешняя изоляция — одноразовый контейнер с неизменяемой корневой ФС.
+            "sandboxPolicy": {"type": "externalSandbox", "networkAccess": "enabled"},
+        }
+        if mode == "plan":
+            options["collaborationMode"] = {
+                "mode": "plan",
+                "settings": {"model": model, "reasoning_effort": effort},
+            }
+        else:
+            options["collaborationMode"] = {
+                "mode": "default",
+                "settings": {"model": model, "reasoning_effort": effort},
+            }
+        try:
+            started = await asyncio.to_thread(
+                self._client.turn_start,
+                self.native_id,
+                [{"type": "text", "text": prompt}],
+                options,
+            )
+            self._has_history = True
+            self._turn_id = started.turn.id
+            async for event in self._stream(self._turn_id):
+                yield event
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise AgentError("Соединение с исполнителем Codex прервано") from exc
+
+    async def _stream(self, turn_id: str) -> AsyncIterator[AgentEvent]:
+        while True:
+            notification = await asyncio.to_thread(self._client.next_turn_notification, turn_id)
+            payload = notification.payload
+            data = (
+                payload.model_dump(mode="json", by_alias=True)
+                if hasattr(payload, "model_dump")
+                else payload.params
+            )
+            item = data.get("item", {})
+            yield AgentEvent(
+                kind=notification.method,
+                turn_id=turn_id,
+                event_id=str(item.get("id") or data.get("itemId") or uuid.uuid4()),
+                call_id=item.get("id") or data.get("itemId"),
+                phase=item.get("phase"),
+                payload=data,
+            )
+            if notification.method == "turn/completed":
+                self._client.unregister_turn_notifications(turn_id)
+                self._turn_id = None
+                return
+
+    async def steer(self, text: str, message_id: str) -> None:
+        if self._turn_id is None:
+            raise AgentError("Нет активного хода для вливания сообщения")
+        await asyncio.to_thread(
+            self._client.request,
+            "turn/steer",
+            {
+                "threadId": self.native_id,
+                "expectedTurnId": self._turn_id,
+                "clientUserMessageId": message_id,
+                "input": [{"type": "text", "text": text}],
+            },
+            response_model=TurnSteerResponse,
+        )
+
+    async def received_messages(self) -> set[str]:
+        if self.native_id is None:
+            return set()
+        opened = self._client is None
+        try:
+            await self.connect()
+            history = await asyncio.to_thread(self._client.thread_read, self.native_id, True)
+            data = history.model_dump(mode="json", by_alias=True)
+            return {
+                item["clientId"]
+                for turn in data["thread"]["turns"]
+                for item in turn.get("items", [])
+                if item.get("type") == "userMessage" and isinstance(item.get("clientId"), str)
+            }
+        except Exception as exc:
+            raise AgentError("Не удалось подтвердить доставку влитых сообщений") from exc
+        finally:
+            if opened:
+                await self.close()
+
+    async def compact(self) -> None:
+        if self.native_id is None or not self._has_history:
+            return
+        before = await asyncio.to_thread(self._client.thread_read, self.native_id, True)
+        previous = {turn.id for turn in before.thread.turns}
+        await asyncio.to_thread(self._client.thread_compact, self.native_id)
+        # Сжатие создаёт отдельный ход без регистрации в thread_compact.
+        # Проверяем завершение через историю, сохраняя события следующего запроса.
+        async with asyncio.timeout(COMPACT_TIMEOUT_SECONDS):
+            while True:
+                history = await asyncio.to_thread(self._client.thread_read, self.native_id, True)
+                turns = history.model_dump(mode="json", by_alias=True)["thread"]["turns"]
+                if (
+                    turns
+                    and turns[-1]["id"] not in previous
+                    and any(
+                        item.get("type") == "contextCompaction" and item.get("completedAtMs")
+                        for item in turns[-1].get("items", [])
+                    )
+                ):
+                    if turns[-1]["status"] != "completed":
+                        raise AgentError("Сжатие контекста Codex не завершено")
+                    return
+                await asyncio.sleep(COMPACT_POLL_SECONDS)
+
+    async def interrupt(self) -> None:
+        await self._policy.cancel_pending()
+        await self._cancel_requests()
+        if self._client is not None and self._turn_id is not None:
+            await asyncio.to_thread(self._client.turn_interrupt, self.native_id, self._turn_id)
+
+    async def close(self) -> None:
+        self._closing = True
+        await self._policy.close()
+        await self._cancel_requests()
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(client.close), timeout=CLIENT_CLOSE_TIMEOUT_SECONDS
+                )
+            finally:
+                await self._stop_container()
+        self._turn_id = None
+
+    async def _stop_container(self) -> None:
+        spec = json.loads(self.config.env.get("TRACKER_SESSION_DOCKER_SPEC", "{}"))
+        prefix = spec.get("name_prefix")
+        if not prefix:
+            return
+        name = f"{prefix}{self._instance}"
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "rm",
+            "-f",
+            name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, error = await asyncio.wait_for(
+            proc.communicate(), timeout=CONTAINER_STOP_TIMEOUT_SECONDS
+        )
+        if proc.returncode and b"No such container" not in error:
+            raise AgentError("Не подтверждена остановка контейнера Codex")
+
+    async def _cancel_requests(self) -> None:
+        with self._requests_lock:
+            pending = list(self._requests)
+        for future in pending:
+            future.cancel()
+        tasks = list(self._request_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _tracked_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self._closing:
+            raise AgentError("Исполнитель останавливается")
+        task = asyncio.current_task()
+        assert task is not None
+        self._request_tasks.add(task)
+        try:
+            async with asyncio.timeout(POLICY_DEADLINE_SECONDS):
+                return await self._handle_request(method, params)
+        finally:
+            self._request_tasks.discard(task)
+
+    async def _authorize_hook(self, name: str, args: dict[str, Any]) -> ToolDecision:
+        # Host tools проверяются в воркере непосредственно перед побочным эффектом.
+        if name in self.config.host_tools:
+            return ToolDecision(True)
+        return await self.config.authorize(name, args)
+
+    def _request(self, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
+        if self._loop is None or self._closing:
+            return _request_failure(method)
+        future = self._owner_context.copy().run(
+            asyncio.run_coroutine_threadsafe,
+            self._tracked_request(method, params or {}),
+            self._loop,
+        )
+        with self._requests_lock:
+            self._requests.add(future)
+        try:
+            return future.result(timeout=POLICY_DEADLINE_SECONDS + CLIENT_CLOSE_TIMEOUT_SECONDS)
+        except Exception:
+            future.cancel()
+            return _request_failure(method)
+        finally:
+            with self._requests_lock:
+                self._requests.discard(future)
+
+    async def _handle_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "item/tool/call":
+            tool = self.config.host_tools.get(params.get("tool", ""))
+            if tool is None:
+                return _request_failure(method)
+            arguments = params.get("arguments", {})
+            if not isinstance(arguments, dict):
+                return _request_failure(method)
+            # Проверяем аргументы в воркере независимо от схемы, полученной моделью.
+            jsonschema.validate(arguments, tool.schema())
+            if params["tool"] not in {"tracker_submit_plan", "tracker_ask_questions"}:
+                decision = await self.config.authorize(params["tool"], arguments)
+                if not decision.allow:
+                    return {
+                        "success": False,
+                        "contentItems": [{"type": "inputText", "text": decision.message}],
+                    }
+                arguments = decision.updated_input or arguments
+            result = await tool.handler(arguments)
+            return {
+                "success": not result.get("is_error", False),
+                "contentItems": [
+                    {"type": "inputText", "text": item["text"]}
+                    for item in result.get("content", [])
+                    if item.get("type") == "text"
+                ],
+            }
+        if method == "item/tool/requestUserInput":
+            questions = params.get("questions", [])
+            decision = await self.config.authorize("AskUserQuestion", {"questions": questions})
+            answered = (decision.updated_input or {}).get("answers", {})
+            return {
+                "answers": {
+                    question["id"]: {"answers": [answered.get(question["question"], "")]}
+                    for question in questions
+                }
+            }
+        if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
+            # Повышение привилегий не обходит политику разрешений Tracker.
+            return {"decision": "decline"}
+        return {}
+
+
+def codex_failure(error: dict[str, Any] | None) -> AgentFailure:
+    info = (error or {}).get("codexErrorInfo", {})
+    if isinstance(info, dict):
+        for details in info.values():
+            if isinstance(details, dict) and isinstance(details.get("httpStatusCode"), int):
+                return failure_from_status(details["httpStatusCode"])
+    if info == "contextWindowExceeded":
+        return AgentFailure("invalid_request", False, "runtime")
+    return failure_from_status(None)

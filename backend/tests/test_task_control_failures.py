@@ -16,7 +16,7 @@ from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, TaskStatus
 from db.models.logs import NodeLog
 from services.manual_queue import enqueue_freeform_prompt_run, process_manual_queue_once
@@ -248,7 +248,7 @@ class TestTaskControlFailures:
                 monkeypatch.setattr(fake, "receive_response", drained)
 
             monkeypatch.setattr(fake, "interrupt", interrupt)
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
 
         async def check(*args: object) -> None:
             if not ready.is_set():

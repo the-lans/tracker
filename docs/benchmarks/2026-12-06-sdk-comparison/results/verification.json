@@ -1,0 +1,154 @@
+[
+  {
+    "name": "common-claude",
+    "status": "passed"
+  },
+  {
+    "name": "common-codex",
+    "status": "passed"
+  },
+  {
+    "name": "python-basic",
+    "status": "passed"
+  },
+  {
+    "name": "typescript-basic",
+    "status": "passed"
+  },
+  {
+    "name": "remember",
+    "status": "passed"
+  },
+  {
+    "name": "resume",
+    "status": "passed"
+  },
+  {
+    "name": "fork",
+    "status": "passed"
+  },
+  {
+    "name": "steer",
+    "status": "passed"
+  },
+  {
+    "name": "after-interrupt",
+    "status": "passed"
+  },
+  {
+    "name": "after-compact",
+    "status": "passed"
+  },
+  {
+    "name": "codex-mcp",
+    "status": "passed"
+  },
+  {
+    "name": "interrupt",
+    "status": "passed"
+  },
+  {
+    "name": "interrupt-does-not-guarantee-process-stop",
+    "status": "passed"
+  },
+  {
+    "name": "abort-container-stops-process",
+    "status": "passed"
+  },
+  {
+    "name": "compaction-completed",
+    "status": "passed"
+  },
+  {
+    "name": "claude-resume",
+    "status": "passed"
+  },
+  {
+    "name": "claude-fork",
+    "status": "passed"
+  },
+  {
+    "name": "claude-after-compact",
+    "status": "passed"
+  },
+  {
+    "name": "claude-mcp-eager",
+    "status": "passed"
+  },
+  {
+    "name": "claude-compact",
+    "status": "passed"
+  },
+  {
+    "name": "claude-fork-new-id",
+    "status": "passed"
+  },
+  {
+    "name": "dynamic-tool",
+    "status": "passed"
+  },
+  {
+    "name": "denied-action",
+    "status": "passed"
+  },
+  {
+    "name": "approved-action",
+    "status": "passed"
+  },
+  {
+    "name": "plan-question",
+    "status": "passed"
+  },
+  {
+    "name": "synthetic-http-401",
+    "status": "passed"
+  },
+  {
+    "name": "synthetic-http-429",
+    "status": "passed"
+  },
+  {
+    "name": "cross-runtime-rejected",
+    "status": "passed"
+  },
+  {
+    "name": "gateway-responses-rejected",
+    "status": "passed"
+  },
+  {
+    "name": "default-sandbox-incompatible",
+    "status": "passed"
+  },
+  {
+    "name": "legacy-landlock-incompatible",
+    "status": "passed"
+  },
+  {
+    "name": "sandbox-nonroot-unconfined",
+    "status": "passed"
+  },
+  {
+    "name": "sandbox-control",
+    "status": "passed"
+  },
+  {
+    "name": "hook-deny",
+    "status": "passed"
+  },
+  {
+    "name": "hook-allow",
+    "status": "passed"
+  },
+  {
+    "name": "hook-crash",
+    "status": "passed"
+  },
+  {
+    "name": "hook-fail-closed",
+    "status": "passed"
+  },
+  {
+    "name": "structured-plan-result",
+    "status": "passed"
+  }
+]

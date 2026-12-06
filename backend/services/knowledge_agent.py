@@ -10,10 +10,10 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
-from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import McpSdkServerConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from clients.host_tools import create_sdk_mcp_server, tool
 from db.models.knowledge import KnowledgeEntry
 from db.models.tasks import Task
 from db.models.users import User

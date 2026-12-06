@@ -21,6 +21,7 @@ import sqlalchemy as sa
 from claude_agent_sdk import ClaudeSDKError
 
 from app_logging.config import get_logger
+from clients.agent_types import AgentError
 from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, TaskSessionEventKind
 from db.models.logs import NodeLog
 from db.models.pipelines import Node
@@ -72,7 +73,7 @@ if TYPE_CHECKING:
     from redis.asyncio import Redis
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from clients.claude_agent import ClaudeCodeSession
+    from clients.agent_session import AgentSession as ClaudeCodeSession
     from db.models.pipelines import TaskNode
     from db.models.tasks import Task
     from services.plan_mode import ActiveNodeContext
@@ -485,13 +486,13 @@ async def _run_attempt(
     """
     try:
         return await execution
-    except ClaudeSDKError as exc:
+    except (ClaudeSDKError, AgentError) as exc:
         logger.exception("node_session_failed", node_id=str(node_id))
         return NodeExecutionOutcome(
             success=False,
             llm_output_text=claude_session.take_partial_turn_text(),
             error_message=SESSION_ERROR_MESSAGE,
-            error_details=f"Сбой сессии Claude Code: {exc}",
+            error_details=f"Сбой сессии агента: {exc}",
             is_transient=is_transient_sdk_exception(exc),
             session_lost=True,
         )

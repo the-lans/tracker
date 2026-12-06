@@ -8,7 +8,7 @@ import pytest
 from claude_agent_sdk import Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import NodeLogStatus, NodeType
 from services.pipeline_orchestrator import run_pipeline
 from tests.fakes import FakeClaudeAgentClient, make_result_message
@@ -42,7 +42,7 @@ class TestPipelineFlow:
         messages.append([make_result_message(is_error=True)])
         if automatic_retry:
             messages.extend([[make_result_message()] for _ in range(18 - failure_at)])
-        session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=messages))
+        session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=messages))
         outcome = await run_pipeline(
             db_session, task=task, claude_session=session, repos_path=tmp_path
         )
@@ -50,7 +50,7 @@ class TestPipelineFlow:
             assert not outcome.completed
             assert outcome.failed_order_index == failure_at
             session = ClaudeCodeSession(
-                FakeClaudeAgentClient(
+                client=FakeClaudeAgentClient(
                     messages_per_query=[[make_result_message()] for _ in range(18 - failure_at)]
                 )
             )

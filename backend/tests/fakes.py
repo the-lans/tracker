@@ -306,6 +306,9 @@ class FakeTurnRouter:
             raise NoLlmAccountAvailableError
         return TurnPlan(route=self.route_value, compact_with=self.compact_with)
 
+    async def prepare_handoff(self, route: TurnRoute) -> None:
+        return None
+
     async def finish_compaction(self, plan: TurnPlan, *, succeeded: bool) -> None:
         assert plan.compact_with is not None
         self.compactions.append(succeeded)

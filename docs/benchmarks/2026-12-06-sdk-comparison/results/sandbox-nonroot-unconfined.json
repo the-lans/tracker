@@ -1,0 +1,18 @@
+[
+  {
+    "legacy_landlock": false,
+    "response": {
+      "exitCode": 0,
+      "stderr": "",
+      "stdout": "INSIDE_WRITE_OK OUTSIDE_WRITE_DENIED errno=30\n"
+    }
+  },
+  {
+    "legacy_landlock": true,
+    "response": {
+      "exitCode": 101,
+      "stderr": "\nthread 'main' (77) panicked at linux-sandbox/src/linux_run_main.rs:497:9:\nfilesystem-restricted execution requires bubblewrap to isolate app-server sockets\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "stdout": ""
+    }
+  }
+]

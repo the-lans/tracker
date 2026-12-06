@@ -9,7 +9,7 @@ from claude_agent_sdk import AssistantMessage, Message, TextBlock
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import (
     LibraryPromptRunStatus,
     ManualRequestStatus,
@@ -206,7 +206,7 @@ async def test_process_manual_queue_once_returns_zero_when_empty(
     redis_client: Redis,
 ) -> None:
     task, _user_id = await _make_task(db_session)
-    session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[]))
+    session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[]))
 
     processed = await process_manual_queue_once(
         db_session,
@@ -236,7 +236,7 @@ async def test_process_manual_queue_once_runs_library_prompt_and_updates_status(
         requested_by=user_id,
     )
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     processed = await process_manual_queue_once(
         db_session,
@@ -271,7 +271,7 @@ async def test_process_manual_queue_once_marks_library_prompt_failed_on_error(
         requested_by=user_id,
     )
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message(is_error=True)]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     await process_manual_queue_once(
         db_session,
@@ -299,7 +299,7 @@ async def test_process_manual_queue_once_runs_freeform_prompt(
         requested_by=user_id,
     )
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     processed = await process_manual_queue_once(
         db_session,
@@ -337,7 +337,7 @@ async def test_process_manual_queue_once_processes_fifo_by_requested_at(
     fake = FakeClaudeAgentClient(
         messages_per_query=[[make_result_message()], [make_result_message()]],
     )
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     processed = await process_manual_queue_once(
         db_session,
@@ -363,7 +363,9 @@ async def test_process_manual_queue_once_backs_off_when_lock_already_held(
         raw_prompt_text="привет",
         requested_by=user_id,
     )
-    session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[[make_result_message()]]))
+    session = ClaudeCodeSession(
+        client=FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
+    )
 
     async with acquire_task_operation_lock(
         redis_client,
@@ -600,7 +602,7 @@ async def test_library_prompt_is_marked_running_while_executing(
     await process_manual_queue_once(
         db_session,
         task=task,
-        claude_session=ClaudeCodeSession(fake),
+        claude_session=ClaudeCodeSession(client=fake),
         repos_path=tmp_path,
         redis_client=redis_client,
     )
@@ -644,7 +646,7 @@ class TestLibraryScriptEnv:
         await process_manual_queue_once(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),
+            claude_session=ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[])),
             repos_path=tmp_path,
             redis_client=redis_client,
         )
@@ -682,7 +684,7 @@ class TestSdkFailureLogged:
         await process_manual_queue_once(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             redis_client=redis_client,
         )
@@ -720,7 +722,7 @@ class TestStopKeepsPartialReply:
             process_manual_queue_once(
                 db_session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 repos_path=tmp_path,
                 redis_client=redis_client,
             ),
@@ -759,7 +761,7 @@ async def test_stop_button_interrupts_running_library_prompt(
         process_manual_queue_once(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             redis_client=redis_client,
         ),
@@ -801,7 +803,7 @@ async def test_stop_button_interrupts_running_freeform_prompt(
         process_manual_queue_once(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             redis_client=redis_client,
         ),
@@ -840,7 +842,7 @@ class TestQueueAfterTaskStop:
         processed = await process_manual_queue_once(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             redis_client=redis_client,
         )
@@ -885,7 +887,7 @@ class TestFreeformRendering:
         await process_manual_queue_once(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             redis_client=redis_client,
         )
@@ -926,7 +928,7 @@ class TestLibraryPromptTimeout:
             process_manual_queue_once(
                 db_session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 repos_path=tmp_path,
                 redis_client=redis_client,
             ),
@@ -997,7 +999,7 @@ class TestLimitGateByRequest:
         return await process_manual_queue_once(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),
+            claude_session=ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[])),
             repos_path=tmp_path,
             redis_client=redis_client,
             limit_gate=gate,

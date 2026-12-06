@@ -17,6 +17,7 @@ dependencies = [
     "redis==8.2.0",
     "structlog==26.1.0",
     "claude-agent-sdk==0.2.189",
+    "openai-codex==0.174.0",
     "cryptography==51.0.0",
     "httpx==0.29.0",
     "croniter==7.0.0",
@@ -64,6 +65,10 @@ warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 module = "celery.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "jsonschema.*"
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

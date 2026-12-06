@@ -1,0 +1,74 @@
+{
+  "collected_at_utc": "2026-12-06T20:40:05.789897+00:00",
+  "window": "24h, max 20000 lines per container",
+  "containers": {
+    "tracker-qa-llm-gateway-1": {
+      "sample_lines": 6938,
+      "structured_events": 6937,
+      "event_names": {
+        "llm_gateway_path_rejected": 1
+      },
+      "gateway_statuses": {},
+      "selected_events": [
+        {
+          "timestamp": "2026-12-06T20:19:03.823937Z",
+          "level": "warning",
+          "source": "llm_gateway",
+          "message": "llm_gateway_path_rejected",
+          "path": "/v1/responses"
+        }
+      ],
+      "missing_migration_occurrences": 0,
+      "account_on_hold_occurrences": 0
+    },
+    "tracker-qa-session-worker-1": {
+      "sample_lines": 13,
+      "structured_events": 12,
+      "event_names": {
+        "missed heartbeat from celery@aa1b706246cd": 12
+      },
+      "gateway_statuses": {},
+      "selected_events": [],
+      "missing_migration_occurrences": 0,
+      "account_on_hold_occurrences": 0
+    },
+    "tracker-qa-worker-1": {
+      "sample_lines": 12,
+      "structured_events": 11,
+      "event_names": {
+        "missed heartbeat from celery@757169fa300a": 11
+      },
+      "gateway_statuses": {},
+      "selected_events": [],
+      "missing_migration_occurrences": 0,
+      "account_on_hold_occurrences": 0
+    },
+    "tracker-qa-backend-1": {
+      "sample_lines": 2329,
+      "structured_events": 0,
+      "event_names": {},
+      "gateway_statuses": {},
+      "selected_events": [],
+      "missing_migration_occurrences": 1164,
+      "account_on_hold_occurrences": 0
+    },
+    "tracker-qa-beat-1": {
+      "sample_lines": 2329,
+      "structured_events": 0,
+      "event_names": {},
+      "gateway_statuses": {},
+      "selected_events": [],
+      "missing_migration_occurrences": 1164,
+      "account_on_hold_occurrences": 0
+    },
+    "tracker-qa-cliproxy-1": {
+      "sample_lines": 111,
+      "structured_events": 0,
+      "event_names": {},
+      "gateway_statuses": {},
+      "selected_events": [],
+      "missing_migration_occurrences": 0,
+      "account_on_hold_occurrences": 20
+    }
+  }
+}
