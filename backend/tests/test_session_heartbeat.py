@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 import structlog
-from redis.exceptions import ConnectionError
+from redis.exceptions import ConnectionError, RedisError
 
 from db.models.enums import RemoteControlStatus, TaskStatus, UserRole
 from db.models.tasks import Task
@@ -400,3 +400,37 @@ class TestCheckSessionBridges:
         assert tasks[TaskStatus.DONE].id not in checked
         # Раздел 17.2: события проверки задачи — с её `task_id`.
         assert bound == [str(task_id) for task_id in checked]
+
+
+class TestHeartbeatRecovery:
+    @pytest.mark.usefixtures("postgres_container")
+    @pytest.mark.parametrize("timeout", [False, True])
+    async def test_fast_recovery(
+        self,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        timeout: bool,
+    ) -> None:
+        original = session_heartbeat._renew
+        recovered = asyncio.Event()
+        calls = 0
+
+        async def renew(client: Redis, task_id: uuid.UUID, token: str) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                if timeout:
+                    await asyncio.sleep(10)
+                raise RedisError("DNS")
+            renewed = await original(client, task_id, token)
+            recovered.set()
+            return renewed
+
+        monkeypatch.setattr(session_heartbeat, "_renew", renew)
+        monkeypatch.setattr(session_heartbeat, "_HEARTBEAT_IO_TIMEOUT_SECONDS", 0.02)
+        monkeypatch.setattr(session_heartbeat, "_HEARTBEAT_RETRY_SECONDS", 0.01)
+        # Первый пульс ускоряем; последующее восстановление тоже должно быть быстрым.
+        async with keep_session_heartbeat(redis_client, uuid.uuid4(), interval=0.05):
+            await asyncio.wait_for(recovered.wait(), timeout=1)
+            await session_heartbeat.require_session_owner()
+        assert calls >= 2

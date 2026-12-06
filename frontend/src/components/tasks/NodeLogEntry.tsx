@@ -137,7 +137,7 @@ export function NodeLogEntry({
           timestamp={injected.started_at}
         />
       ))}
-      {isAgentTurn && (log.status !== NodeLogStatus.SUCCESS || pendingCompletion) && (
+      {isAgentTurn && (log.status === NodeLogStatus.RUNNING || pendingCompletion) && (
         <AgentActivity taskId={taskId} nodeLogId={log.id} status={pendingCompletion ? NodeLogStatus.RUNNING : log.status} />
       )}
       {showTurnOutput && before && (

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Activity, Check, Circle, CircleAlert, LoaderCircle } from "lucide-react";
 import { useAgentActivity } from "@/hooks/useAgentActivity";
-import { activityRows, compactActivityRows, type ActivityRow } from "@/lib/agentActivity";
+import { activityRows, compactActivityRows, currentActivityEvents, type ActivityRow } from "@/lib/agentActivity";
 import { NodeLogStatus } from "@/lib/types";
 
 function Row({ row, active, expanded, groups, onExpand }: {
@@ -14,10 +14,19 @@ function Row({ row, active, expanded, groups, onExpand }: {
   const running = active && row.status === "running";
   const unfinished = (row.status === "running" && !active) || row.status === "paused" || row.status === "pending";
   const Icon = running ? LoaderCircle : row.status === "failed" ? CircleAlert : unfinished ? Circle : Check;
+  if (row.details.length === 0 && row.children.length === 0) {
+    return <p className="py-1 text-note [overflow-wrap:anywhere]">
+      <Icon aria-hidden className={`mr-1 inline size-3.5 ${running ? "motion-safe:animate-spin" : ""}`} />
+      {row.summary}
+      {row.status === "failed" && " — ошибка"}
+      {row.status === "stopped" && " — остановлено"}
+      {unfinished && " — не завершено"}
+    </p>;
+  }
   return (
     <details open={open} onToggle={(event) => onExpand(row, event.currentTarget.open)} className="min-w-0 rounded-md">
       <summary className="cursor-pointer py-1 text-note [overflow-wrap:anywhere]">
-        <Icon aria-hidden className={`mr-1 inline size-3.5 ${running ? "animate-spin" : ""}`} />
+        <Icon aria-hidden className={`mr-1 inline size-3.5 ${running ? "motion-safe:animate-spin" : ""}`} />
         {row.summary}
         {row.status === "failed" && " — ошибка"}
         {row.status === "stopped" && " — остановлено"}
@@ -29,7 +38,6 @@ function Row({ row, active, expanded, groups, onExpand }: {
           <pre key={index} className="my-2 max-h-64 overflow-auto whitespace-pre-wrap text-small [overflow-wrap:anywhere]">{text}</pre>
         ))}
         {row.children.map((child) => <Row key={child.id} row={child} active={active} expanded={expanded} groups={groups} onExpand={onExpand} />)}
-        {row.details.length === 0 && row.children.length === 0 && <p className="text-small">Подробностей нет</p>}
       </div>}
     </details>
   );
@@ -47,12 +55,14 @@ export function AgentActivity({ taskId, nodeLogId, status, history = false }: {
     } else setExpanded((prev) => prev[row.id] === open ? prev : { ...prev, [row.id]: open });
   };
   const { data, isError, isLoading } = useAgentActivity(taskId, nodeLogId);
-  const actualStatus = data?.node_status ?? status;
+  // Терминальный статус из ленты сильнее запоздавшего ответа журнала.
+  const actualStatus = status === NodeLogStatus.RUNNING ? (data?.node_status ?? status) : status;
   const active = actualStatus === NodeLogStatus.RUNNING;
   const waiting = actualStatus === NodeLogStatus.AWAITING_DECISION;
-  if (!history && status === NodeLogStatus.SUCCESS) return null;
-  if (!history && !data?.events.length && !active && !waiting) return null;
-  const rows = activityRows(data?.events ?? []);
+  if (!history && actualStatus !== NodeLogStatus.RUNNING) return null;
+  // Полный журнал остаётся в кеше и доступен в подробностях шага.
+  const events = history ? (data?.events ?? []) : currentActivityEvents(data?.events ?? []);
+  const rows = activityRows(events);
   const allRows: ActivityRow[] = [...rows];
   for (let index = 0; index < allRows.length; index++) {
     for (const child of allRows[index].children) allRows.push(child);
@@ -60,7 +70,7 @@ export function AgentActivity({ taskId, nodeLogId, status, history = false }: {
   const finished = allRows.filter((row) => row.status && ["success", "failed", "stopped"].includes(row.status)).length;
   const running = allRows.filter((row) => row.status === "running");
   const current = running.at(-1);
-  const latest = data?.events.filter((event) => event.kind !== "turn_end").at(-1);
+  const latest = events.filter((event) => event.kind !== "turn_end").at(-1);
   const serviceStatus = latest?.kind === "status" ? latest.summary :
     latest?.kind === "thinking" ? "Модель передала блок рассуждений" :
     latest?.kind === "text" ? "Получен промежуточный текст модели" : null;
@@ -80,7 +90,11 @@ export function AgentActivity({ taskId, nodeLogId, status, history = false }: {
       {data?.state === "deleted" && <p className="text-small">Журнал активности удалён по лимиту хранения</p>}
       {data?.state === "absent" && history && <p className="text-small">Журнал активности для этого шага отсутствует</p>}
       {data?.truncated && <p className="my-1 text-small text-warning-text">Подробная активность сохранена не полностью</p>}
-      {compactActivityRows(rows, groups).map((row) => <Row key={row.id} row={row} active={active} expanded={expanded} groups={groups} onExpand={onExpand} />)}
+      {rows.length > 0 && <details className="min-w-0">
+        <summary className="cursor-pointer py-1 text-small">Действия агента</summary>
+        {compactActivityRows(rows, groups).map((row) => <Row key={row.id} row={row} active={active} expanded={expanded} groups={groups} onExpand={onExpand} />)}
+      </details>}
+      {active && <p className="mt-2 text-small motion-safe:animate-pulse">Выполняется…</p>}
     </section>
   );
 }

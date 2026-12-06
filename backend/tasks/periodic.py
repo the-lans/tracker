@@ -57,6 +57,7 @@ from services.periodic_tasks import (
 )
 from services.redis_connection import redis_connection
 from services.remote_control import check_session_bridges
+from services.runtime_health import observe_runtime_health
 from services.system_settings import get_system_settings
 from services.task_archive import ArchivePass, RepositoryCleanupPass
 from services.task_artifacts import resolve_user_files_root
@@ -424,6 +425,8 @@ def rebase_child_branches_on_parent_merge() -> None:
 def refresh_task_containers() -> None:
     async def body(db_session: AsyncSession) -> None:
         async with redis_connection() as redis_client:
+            # Диагностика сохраняется до обращения к Docker и при недоступном Redis.
+            await observe_runtime_health(redis_client)
             await store_container_snapshot(db_session, redis_client, now=datetime.now(UTC))
         await observe_docker_images(db_session)
 

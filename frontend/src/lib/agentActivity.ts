@@ -42,6 +42,14 @@ const TOOL_LABELS: Record<string, string> = {
 
 export const activityLabel = (summary: string) => TOOL_LABELS[summary] ?? summary;
 
+/** Текущая фаза начинается после последнего завершённого хода SDK. */
+export function currentActivityEvents(events: ActivityEvent[]): ActivityEvent[] {
+  for (let index = events.length - 1; index >= 0; index--) {
+    if (events[index].kind === "turn_end") return events.slice(index + 1);
+  }
+  return events;
+}
+
 /** Связи только из SDK; соседство и время не создают вымышленных родителей. */
 export function activityRows(events: ActivityEvent[]): ActivityRow[] {
   const rows = new Map<string, ActivityRow>();

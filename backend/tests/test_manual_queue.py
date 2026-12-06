@@ -1051,3 +1051,105 @@ class TestLimitGateByRequest:
 
         await db_session.refresh(request)
         assert (processed, request.status, gate.asked) == (1, ManualRequestStatus.DONE, [])
+
+
+class TestManualPromptStatus:
+    @pytest.mark.parametrize("library", [False, True])
+    @pytest.mark.parametrize("success", [False, True])
+    async def test_prompt_returns_to_pause(
+        self,
+        db_session: AsyncSession,
+        tmp_path: Path,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        library: bool,
+        success: bool,
+    ) -> None:
+        task, user_id = await _make_task(db_session)
+        task.status = TaskStatus.PAUSED
+        await db_session.commit()
+        if library:
+            node = await _make_library_node(db_session, created_by=user_id)
+            link = TaskLibraryPrompt(task_id=task.id, node_id=node.id, added_by=user_id)
+            db_session.add(link)
+            await db_session.flush()
+            await enqueue_library_prompt_run(
+                db_session,
+                task_library_prompt=link,
+                node=node,
+                requested_by=user_id,
+            )
+        else:
+            await enqueue_freeform_prompt_run(
+                db_session,
+                task_id=task.id,
+                raw_prompt_text="Проверь код",
+                requested_by=user_id,
+            )
+        fake = FakeClaudeAgentClient(
+            messages_per_query=[[make_result_message(is_error=not success)]]
+        )
+        original_query = fake.query
+        seen: list[TaskStatus] = []
+
+        async def query(prompt: str) -> None:
+            await db_session.refresh(task)
+            seen.append(task.status)
+            await original_query(prompt)
+
+        monkeypatch.setattr(fake, "query", query)
+        processed = await process_manual_queue_once(
+            db_session,
+            task=task,
+            claude_session=ClaudeCodeSession(fake),
+            repos_path=tmp_path,
+            redis_client=redis_client,
+        )
+        assert processed == 1
+        assert seen == [TaskStatus.IN_PROGRESS]
+        await db_session.refresh(task)
+        assert task.status is TaskStatus.PAUSED
+        logs = await _node_logs_for(db_session, task.id)
+        assert logs[-1].status is (NodeLogStatus.SUCCESS if success else NodeLogStatus.FAILED)
+
+    @pytest.mark.parametrize("changed_status", [TaskStatus.DONE, TaskStatus.FAILED])
+    async def test_final_status_wins(
+        self,
+        db_session: AsyncSession,
+        tmp_path: Path,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        changed_status: TaskStatus,
+    ) -> None:
+        task, user_id = await _make_task(db_session)
+        task.status = TaskStatus.PAUSED
+        await db_session.commit()
+        await enqueue_freeform_prompt_run(
+            db_session,
+            task_id=task.id,
+            raw_prompt_text="Проверь код",
+            requested_by=user_id,
+        )
+        fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
+        original_query = fake.query
+
+        async def query(prompt: str) -> None:
+            await db_session.execute(
+                sa.update(Task).where(Task.id == task.id).values(status=changed_status)
+            )
+            await db_session.commit()
+            await original_query(prompt)
+
+        monkeypatch.setattr(fake, "query", query)
+        assert (
+            await process_manual_queue_once(
+                db_session,
+                task=task,
+                claude_session=ClaudeCodeSession(fake),
+                repos_path=tmp_path,
+                redis_client=redis_client,
+            )
+            == 1
+        )
+        await db_session.refresh(task)
+        assert task.status is changed_status

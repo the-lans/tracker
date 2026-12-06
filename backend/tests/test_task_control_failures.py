@@ -155,7 +155,7 @@ class TestTaskControlFailures:
         execute.assert_not_awaited()
         assert check.await_count == 3
 
-    async def test_signal_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_signal_failure_rechecks_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
         signal = AsyncMock(side_effect=[RedisConnectionError("DNS"), True])
         monkeypatch.setattr("services.task_control.wait_for_task_signal", signal)
         check = AsyncMock(side_effect=[False, False, True])
@@ -168,7 +168,7 @@ class TestTaskControlFailures:
             on_stop=abort,
         )
         assert result is None
-        assert signal.await_count == 2
+        assert signal.await_count == 1
         abort.assert_awaited_once()
 
     async def test_check_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -292,3 +292,57 @@ class TestTaskControlFailures:
         assert task.status is TaskStatus.FAILED
         assert len(fake.queries) == 1
         recover.assert_not_awaited()
+
+
+class TestControlRecovery:
+    async def test_signal_fallback(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        check = AsyncMock(side_effect=[False, False, False, True])
+        signal = AsyncMock(side_effect=RedisConnectionError("DNS"))
+        monkeypatch.setattr("services.task_control.wait_for_task_signal", signal)
+        monkeypatch.setattr("services.task_control._STOP_POLL_SECONDS", 0)
+        abort = AsyncMock()
+        executions = 0
+
+        async def execute() -> None:
+            nonlocal executions
+            executions += 1
+            await asyncio.Event().wait()
+
+        await run_stoppable(
+            execute(),
+            redis_client=AsyncMock(),
+            task_id=uuid.uuid4(),
+            is_stop_requested=check,
+            on_stop=abort,
+        )
+        assert executions == 1
+        assert signal.await_count == 2
+        abort.assert_awaited_once()
+
+    async def test_dns_recovery_without_restart(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("services.task_control._CONTROL_RETRY_DELAYS", (0,) * 6)
+        check = AsyncMock(side_effect=[False, *([RedisConnectionError("DNS")] * 5), True])
+        abort = AsyncMock()
+        executions = 0
+
+        async def execute() -> None:
+            nonlocal executions
+            executions += 1
+            await asyncio.Event().wait()
+
+        await run_stoppable(
+            execute(),
+            redis_client=AsyncMock(),
+            task_id=uuid.uuid4(),
+            is_stop_requested=check,
+            on_stop=abort,
+        )
+        assert executions == 1
+        assert check.await_count == 7
+        abort.assert_awaited_once()

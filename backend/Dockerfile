@@ -11,7 +11,7 @@ FROM python:3.12-slim
 # не знает, и восстановление с ON_ERROR_STOP падает.
 ARG POSTGRES_CLIENT_MAJOR=15
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git openssh-client gnupg ca-certificates curl \
+    && apt-get install -y --no-install-recommends git openssh-client gnupg ca-certificates curl skopeo \
     && install -d /usr/share/postgresql-common/pgdg \
     && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
         https://www.postgresql.org/media/keys/ACCC4CF8.asc \
@@ -23,6 +23,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27.5.1-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:27.5.1-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
+COPY --from=docker:27.5.1-cli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 
 WORKDIR /app
 

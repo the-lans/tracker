@@ -104,7 +104,7 @@ export function TaskLogsPanel({ taskId, header }: { taskId: string; header: Reac
           />
         )}
         <div className="flex flex-col">
-          {(logs ?? []).map((log) => (
+          {[...(logs ?? [])].reverse().map((log) => (
             <button
               key={log.id}
               type="button"

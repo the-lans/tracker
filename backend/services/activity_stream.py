@@ -31,24 +31,21 @@ DATABASE_TIMEOUT_SECONDS = 1.0
 DRAIN_TIMEOUT_SECONDS = 3.0
 SUMMARY_CHARACTERS = 180
 DETAIL_LIST_ITEMS = 30
-SENSITIVE_FILE_DETAILS = "Подробности скрыты: потенциально секретные данные"
-# Только инструменты с прямыми файловыми аргументами, без исполнения команд.
-DETAIL_TOOLS = frozenset({"Read", "Grep", "Glob", "Edit", "Write"})
-# Совпадение консервативное: кавычки и разделители shell не меняют чувствительность.
-SENSITIVE_FILE = re.compile(
-    r"\.env|\.netrc|access(?:_task)?\.txt|credentials|id_rsa|id_ed25519",
-    re.I,
-)
 SENSITIVE = re.compile(
-    r"password|passwd|secret|token|authorization|cookie|credential|private.?key|api.?key|access.?key|database.?url|connection.?string|^dsn$|signature|^key$",
+    r"password|passwd|(?:^|_)pass$|secret|token|authorization|cookie|credential|private.?key|api.?key|access.?key|database.?url|connection.?string|^dsn$|signature|^key$",
     re.I,
 )
 ASSIGNMENT = re.compile(
-    r"(?i)((?:password|passwd|secret|token|api[_-]?key|authorization|cookie|credential|signature|sig)[\w-]*[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
+    r"(?i)((?:password|passwd|pass|secret|token|api[_-]?key|authorization|cookie|credential|signature|sig)[\w-]*[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}]+)",
 )
 PEM = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)", re.S)
 TOKENS = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|xox[baprs]-[A-Za-z0-9-]+)\b"
+)
+
+SECRET_FLAG = re.compile(
+    r"(?i)(--(?:password|passwd|token|secret|api-key|access-key)(?:=|\s+))"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s]+)"
 )
 
 
@@ -66,6 +63,7 @@ def safe_text(value: str, secrets: tuple[str, ...] = ()) -> str:
         r"\1\2***",
         value,
     )
+    value = SECRET_FLAG.sub(r"\1***", value)
     return ASSIGNMENT.sub(r"\1***", value)
 
 
@@ -75,7 +73,8 @@ def safe_details(value: Any, secrets: tuple[str, ...]) -> tuple[str, bool]:
     def clean(item: Any) -> Any:
         if isinstance(item, dict):
             return {
-                str(k): "***" if SENSITIVE.search(str(k)) else clean(v) for k, v in item.items()
+                safe_text(str(k), secrets): "***" if SENSITIVE.search(str(k)) else clean(v)
+                for k, v in item.items()
             }
         if isinstance(item, list):
             nonlocal list_clipped
@@ -92,18 +91,6 @@ def safe_details(value: Any, secrets: tuple[str, ...]) -> tuple[str, bool]:
     return encoded[:DETAIL_BYTES].decode("utf-8", errors="ignore"), len(
         encoded
     ) > DETAIL_BYTES or list_clipped
-
-
-def _has_sensitive_file(value: Any) -> bool:
-    if isinstance(value, str):
-        return SENSITIVE_FILE.search(value) is not None
-    if isinstance(value, dict):
-        return any(
-            _has_sensitive_file(key) or _has_sensitive_file(item) for key, item in value.items()
-        )
-    if isinstance(value, list):
-        return any(_has_sensitive_file(item) for item in value)
-    return False
 
 
 class ActivityPublisher:
@@ -129,7 +116,6 @@ class ActivityPublisher:
             return
         self._expected[node_id] = self._expected.get(node_id, 0) + 1
         captured = dict(event)
-        self._protect_tool_details(payload=captured)
         if len(self._queue) >= QUEUE_LIMIT:
             return  # Ожидаемый счётчик позволит достоверно показать потерю после завершения.
         details = captured.get("details")
@@ -143,31 +129,6 @@ class ActivityPublisher:
         self._queue.append((node_id, task_id, captured))
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._run())
-
-    @staticmethod
-    def _protect_tool_details(*, payload: dict[str, Any]) -> None:
-        kind = payload.get("kind")
-        if kind not in {"tool_start", "tool_finish", "tool_progress"} or "details" not in payload:
-            return
-        # SDK не подтверждает реальный источник результата: Read может пройти
-        # через ссылку, Grep — прочитать несколько файлов. Одного имени пути мало.
-        if kind != "tool_start":
-            payload["details"] = SENSITIVE_FILE_DETAILS
-            return
-        details = payload["details"]
-        if (
-            payload.get("summary") not in DETAIL_TOOLS
-            or details is None
-            or payload.get("details_truncated")
-            or _has_sensitive_file(details)
-        ):
-            payload["details"] = SENSITIVE_FILE_DETAILS
-        elif payload.get("summary") in {"Edit", "Write"}:
-            # Содержимое записи и замен может быть скопировано из секретного файла.
-            path = details.get("file_path") if isinstance(details, dict) else None
-            payload["details"] = (
-                {"file_path": path} if isinstance(path, str) else SENSITIVE_FILE_DETAILS
-            )
 
     async def _run(self) -> None:
         while self._queue:

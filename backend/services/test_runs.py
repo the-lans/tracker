@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import signal
+import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -43,7 +44,14 @@ from services.errors import ConflictError, NotFoundError, ValidationError
 from services.redis_connection import redis_connection
 from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import prepare_task_workspace, resolve_repos_root, task_repos_path
+from services.test_build_context import prepare_local_base_images
 from services.test_profile_types import TestProfile
+from services.test_resources import (
+    CPU_PERIOD,
+    TestResourceBudget,
+    limit_test_services,
+    memory_bytes,
+)
 
 SERVICE_FIELDS = frozenset(
     {
@@ -169,6 +177,7 @@ CI_LIMIT_RECHECK_SECONDS = 30
 COMPOSE_RENDER_IMAGE = "docker:27.5.1-cli"
 COMPOSE_RENDER_MEMORY = "512m"
 COMPOSE_RENDER_CPUS = "1"
+COMPOSE_RENDER_MEMORY_BYTES = memory_bytes(COMPOSE_RENDER_MEMORY)
 
 
 _CI_COMMAND_EXIT_CODES = frozenset({125, 126, 127})
@@ -176,6 +185,9 @@ _SIGNAL_EXIT_CODE_BASE = 128
 _WRITABLE_DIRECTORY_MODE = 0o777
 _WRITABLE_FILE_MODE = 0o666
 _PERMISSION_BITS = 0o777
+_BUILDER_DRIVER = "docker-container"
+_BUILDER_CONFIG_NAME = "buildkit.toml"
+_BUILDER_CONFIG = "[worker.oci]\n  max-parallelism = 1\n"
 
 
 def run_directory(task: Task, run_id: uuid.UUID) -> Path:
@@ -313,6 +325,7 @@ class ComposeExecutor:
         # Compose получает явно заданные файлы и собственное имя проекта.
         self.environment.pop("COMPOSE_FILE", None)
         self.environment.pop("COMPOSE_PROJECT_NAME", None)
+        self.environment["COMPOSE_PARALLEL_LIMIT"] = "1"
 
     @property
     def log_artifact(self) -> str | None:
@@ -700,6 +713,7 @@ async def isolated_config(
                 )
             mounts.append(entry)
         service["volumes"] = mounts
+    limit_test_services(config["services"], TestResourceBudget.from_environment())
     return {
         "name": name,
         "services": config["services"],
@@ -708,7 +722,35 @@ async def isolated_config(
     }
 
 
+def select_test_services(config: dict[str, Any], selected: str) -> dict[str, Any]:
+    """
+    Выбранный сервис и его транзитивные зависимости; остальные не расходуют бюджет.
+    """
+    services = config.get("services", {})
+    required: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in required:
+            return
+        if name not in services:
+            raise ValidationError("Сервис выполнения или его зависимость отсутствует в Compose")
+        required.add(name)
+        dependencies = services[name].get("depends_on", {})
+        for dependency in dependencies:
+            options = dependencies[dependency] if isinstance(dependencies, dict) else {}
+            if dependency not in services and options.get("required") is False:
+                continue
+            visit(dependency)
+
+    visit(selected)
+    return {
+        **config,
+        "services": {name: service for name, service in services.items() if name in required},
+    }
+
+
 async def prepare(executor: ComposeExecutor) -> None:
+    budget = TestResourceBudget.from_environment()
     run = executor.run
     profile = TestProfile.model_validate(run.profile)
     snapshot = executor.directory / "source"
@@ -764,8 +806,9 @@ async def prepare(executor: ComposeExecutor) -> None:
         "--rm",
         "--network",
         "none",
-        f"--memory={COMPOSE_RENDER_MEMORY}",
-        f"--cpus={COMPOSE_RENDER_CPUS}",
+        f"--memory={min(COMPOSE_RENDER_MEMORY_BYTES, budget.memory)}",
+        f"--memory-swap={min(COMPOSE_RENDER_MEMORY_BYTES, budget.memory)}",
+        f"--cpus={min(float(COMPOSE_RENDER_CPUS), budget.cpus)}",
         "--label",
         f"tracker.test_run={run.id}",
         *await mount_args(snapshot, resolve_repos_root()),
@@ -777,6 +820,7 @@ async def prepare(executor: ComposeExecutor) -> None:
     config = json.loads(await executor.command(args, capture=True))
     if profile.service not in config.get("services", {}):
         raise ValidationError("Сервис выполнения отсутствует в Compose")
+    config = select_test_services(config, profile.service)
     config = await isolated_config(config, snapshot=snapshot, run_id=run.id)
     if profile.working_directory:
         config["services"][profile.service]["working_dir"] = profile.working_directory
@@ -785,11 +829,18 @@ async def prepare(executor: ComposeExecutor) -> None:
             **service.get("environment", {}),
             **{key: value.replace("$", "$$") for key, value in profile.environment.items()},
         }
+    await prepare_local_base_images(config, executor.directory, docker_command, executor.command)
     manifest = executor.directory / "compose.json"
     manifest.touch(mode=0o600)
     # config уже интерполирован. Защищаем литералы $ при втором чтении Compose.
     manifest.write_text(json.dumps(config))
-    await executor.command(executor.compose("build", profile.service))
+    if any(service.get("build") for service in config["services"].values()):
+        await build_test_images(executor)
+        # run не поддерживает --no-build. Исключаем неявную сборку самим манифестом.
+        for service in config["services"].values():
+            if service.pop("build", None):
+                service["pull_policy"] = "never"
+        manifest.write_text(json.dumps(config))
     dependencies = list(config["services"][profile.service].get("depends_on", {}))
     if dependencies:
         await executor.command(
@@ -797,11 +848,60 @@ async def prepare(executor: ComposeExecutor) -> None:
                 "up",
                 "-d",
                 "--wait",
+                "--no-build",
                 "--wait-timeout",
                 str(DEPENDENCY_WAIT_SECONDS),
                 *dependencies,
             )
         )
+
+
+async def build_test_images(executor: ComposeExecutor) -> None:
+    """
+    BuildKit получает тот же бюджет; обычный Compose build не ограничивает сборку.
+    """
+    budget = TestResourceBudget.from_environment()
+    name = project_name(executor.run.id)
+    config = executor.directory / _BUILDER_CONFIG_NAME
+    config.write_text(_BUILDER_CONFIG)
+    try:
+        await executor.command(
+            [
+                "docker",
+                "buildx",
+                "create",
+                "--name",
+                name,
+                "--node",
+                name,
+                "--driver",
+                _BUILDER_DRIVER,
+                "--buildkitd-config",
+                str(config),
+                "--driver-opt",
+                f"memory={budget.memory}",
+                "--driver-opt",
+                f"memory-swap={budget.memory}",
+                "--driver-opt",
+                f"cpu-period={CPU_PERIOD}",
+                "--driver-opt",
+                f"cpu-quota={int(budget.cpus * CPU_PERIOD)}",
+                "--driver-opt",
+                "default-load=true",
+                "--driver-opt",
+                "restart-policy=no",
+            ]
+        )
+        await executor.command(executor.compose("build", "--builder", name))
+    finally:
+        # Не используем executor: отмена прогона не должна отменять очистку builder.
+        pending_error = sys.exception()
+        try:
+            await docker_command("buildx", "rm", "--force", name)
+        except (RuntimeError, OSError, TimeoutError):
+            if pending_error is None:
+                raise
+            logger.warning("test_builder_cleanup_failed", run_id=str(executor.run.id))
 
 
 async def docker_command(*args: str) -> str:
@@ -870,6 +970,15 @@ async def _cleanup_run(run_id: uuid.UUID, *, include_agent: bool) -> None:
                 ).split()
             )
         )
+        # Builder мог пережить аварийное завершение worker; имя содержит UUID прогона.
+        containers += (
+            await docker_command(
+                "ps",
+                "-aq",
+                "--filter",
+                f"name=^buildx_buildkit_{name}$",
+            )
+        ).split()
         if include_agent:
             containers += (
                 await docker_command(
@@ -893,6 +1002,15 @@ async def _cleanup_run(run_id: uuid.UUID, *, include_agent: bool) -> None:
         if networks:
             await docker_command("network", "rm", *networks)
         volumes = (await docker_command("volume", "ls", "-q", "--filter", selector)).split()
+        volumes += (
+            await docker_command(
+                "volume",
+                "ls",
+                "-q",
+                "--filter",
+                f"name=^buildx_buildkit_{name}_state$",
+            )
+        ).split()
         if volumes:
             await docker_command("volume", "rm", *volumes)
         images = (
