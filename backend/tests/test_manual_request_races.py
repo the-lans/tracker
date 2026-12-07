@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 import services.manual_queue as queue
 import tasks.session_worker as worker
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.base import Base
 from db.models.enums import ManualRequestStatus, NodeType, ScriptLanguage, TaskStatus
 from db.models.logs import NodeLog
@@ -99,7 +99,9 @@ class TestQueueClaim:
                 db_session=processing,
                 task=task,
                 request=stale,
-                claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),
+                claude_session=ClaudeCodeSession(
+                    client=FakeClaudeAgentClient(messages_per_query=[])
+                ),
                 repos_path=tmp_path,
                 redis_client=redis_client,
                 active_node_context=None,
@@ -133,7 +135,9 @@ class TestQueueClaim:
                     db_session=processing,
                     task=task,
                     request=current,
-                    claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),
+                    claude_session=ClaudeCodeSession(
+                        client=FakeClaudeAgentClient(messages_per_query=[])
+                    ),
                     repos_path=tmp_path,
                     redis_client=redis_client,
                     active_node_context=None,
@@ -165,7 +169,7 @@ class TestFinalization:
             control = worker._SessionControl(
                 db_session=session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 workspace=tmp_path,
                 redis_client=redis_client,
                 active_node_context=ActiveNodeContext(),

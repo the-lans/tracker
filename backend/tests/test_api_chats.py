@@ -92,6 +92,12 @@ async def test_generation_claim_preserves_draft_and_prevents_edits(
         await authed_client.put(f"/chats/{chat_id}/draft", json={"draft": "Новый"})
     ).status_code == 409
     assert (await authed_client.post(f"/chats/{chat_id}/send")).status_code == 409
+    prompt_saved = await authed_client.put(
+        f"/chats/{chat_id}/draft", json={"prompt": "Следующий промпт"}
+    )
+    assert prompt_saved.status_code == 200
+    assert prompt_saved.json()["reply_prompt"] == "Следующий промпт"
+    assert prompt_saved.json()["draft"] == "Старый черновик"
 
 
 async def test_chat_generation_is_rejected_during_deployment(
@@ -262,3 +268,55 @@ async def test_discussion_is_private_and_never_sent_to_slack(
     )
     assert again.status_code == 409
     assert (await authed_client.post(f"/chats/{chat_id}/send")).status_code == 409
+
+
+class TestChatComposer:
+    async def test_fields_survive_navigation(
+        self,
+        authed_client: AsyncClient,
+    ) -> None:
+        first = (await authed_client.post("/chats", json={"title": "Первый"})).json()["id"]
+        second = (await authed_client.post("/chats", json={"title": "Второй"})).json()["id"]
+        saved = await authed_client.put(
+            f"/chats/{first}/draft", json={"draft": "Ответ первого", "prompt": "Промпт первого"}
+        )
+        assert saved.status_code == 200
+        assert saved.json()["reply_prompt"] == "Промпт первого"
+        await authed_client.put(f"/chats/{second}/draft", json={"prompt": "Другой промпт"})
+        current = (await authed_client.get(f"/chats/{first}")).json()
+        assert current["draft"] == "Ответ первого" and current["reply_prompt"] == "Промпт первого"
+        # Запись одного поля не очищает другое, пустые строки тоже сохраняются.
+        await authed_client.put(f"/chats/{first}/draft", json={"prompt": ""})
+        current = (await authed_client.get(f"/chats/{first}")).json()
+        assert current["draft"] == "Ответ первого" and current["reply_prompt"] == ""
+        assert (await authed_client.put(f"/chats/{first}/draft", json={})).status_code == 422
+
+    async def test_snapshot_conflict_is_atomic(self, authed_client: AsyncClient) -> None:
+        created = await authed_client.post("/chats", json={"title": "Конкурентные правки"})
+        chat_id = created.json()["id"]
+        path = f"/chats/{chat_id}/draft"
+        initial = {
+            "draft": "Первый",
+            "prompt": "Исходный",
+            "expected_draft": "",
+            "expected_prompt": "",
+        }
+        assert (await authed_client.put(path, json=initial)).status_code == 200
+        # Повтор после потерянного сетевого ответа идемпотентен.
+        assert (await authed_client.put(path, json=initial)).status_code == 200
+        conflict = await authed_client.put(
+            path,
+            json={
+                "draft": "Устаревший",
+                "prompt": "Не записывать частично",
+                "expected_draft": "",
+                "expected_prompt": "Исходный",
+            },
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["code"] == "chat_composer_conflict"
+        current = (await authed_client.get(f"/chats/{chat_id}")).json()
+        assert (current["draft"], current["reply_prompt"]) == ("Первый", "Исходный")
+        cleared = await authed_client.put(path, json={"draft": "", "expected_draft": "Первый"})
+        assert cleared.status_code == 200
+        assert cleared.json()["reply_prompt"] == "Исходный"

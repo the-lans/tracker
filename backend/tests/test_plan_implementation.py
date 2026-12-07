@@ -16,7 +16,7 @@ import pytest
 import sqlalchemy as sa
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, PermissionMode
 from db.models.logs import NodeLog
 from db.models.pipelines import Node, TaskNode
@@ -152,7 +152,7 @@ class TestPlanImplementation:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             active_node_context=context,
         )
@@ -206,7 +206,7 @@ class TestPlanImplementation:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             active_node_context=context,
             limit_gate=gate,
@@ -232,7 +232,7 @@ class TestPlanImplementation:
         result = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(resumed),
+            claude_session=ClaudeCodeSession(client=resumed),
             repos_path=tmp_path,
             active_node_context=context,
             limit_gate=gate,
@@ -290,7 +290,7 @@ class TestPlanImplementation:
         result = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             active_node_context=context,
         )
@@ -340,7 +340,7 @@ class TestPlanImplementation:
             await run_pipeline(
                 db_session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 repos_path=tmp_path,
                 active_node_context=context,
             )
@@ -358,7 +358,7 @@ class TestPlanImplementation:
         result = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(resumed),
+            claude_session=ClaudeCodeSession(client=resumed),
             repos_path=tmp_path,
             active_node_context=context,
         )
@@ -410,7 +410,7 @@ class TestPlanResultContract:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             active_node_context=context,
             pause_after_node=unexpected_pause,
@@ -456,7 +456,7 @@ class TestPlanResultContract:
             await run_pipeline(
                 db_session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 repos_path=tmp_path,
                 active_node_context=context,
             )
@@ -561,7 +561,7 @@ class TestRecoveryPrompt:
             outcome = await run_pipeline(
                 db_session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 repos_path=tmp_path,
                 active_node_context=context,
             )

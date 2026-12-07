@@ -33,12 +33,15 @@ from llm_gateway.config import LOGGER_NAME, GatewayConfig
 from llm_gateway.rewrite import (
     COUNT_TOKENS_PATH,
     MESSAGES_PATH,
+    MODEL_TURN_PATHS,
     MODELS_PATH,
+    RESPONSES_PATH,
     InvalidRequestBodyError,
     rewrite_body,
 )
 from services.ci_turn_gate import gate_key, request_turn
 from services.llm_routing import TurnRoute, read_route, resolve_session_token
+from services.model_request_budget import consume_request
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -66,6 +69,9 @@ _DROPPED_REQUEST_HEADERS = frozenset(
         "accept-encoding",
         "connection",
         "transfer-encoding",
+        "chatgpt-account-id",
+        "openai-organization",
+        "openai-project",
     },
 )
 _DROPPED_RESPONSE_HEADERS = frozenset(
@@ -80,6 +86,18 @@ def _error(status_code: int, error_type: str, message: str) -> JSONResponse:
     """Ошибка в формате Anthropic API — CLI показывает её как ответ модели."""
     payload = {"type": "error", "error": {"type": error_type, "message": message}}
     return JSONResponse(payload, status_code=status_code)
+
+
+def _request_error(
+    request: Request, status_code: int, error_type: str, message: str
+) -> JSONResponse:
+    if request.url.path == RESPONSES_PATH:
+        code = "invalid_api_key" if status_code == 401 else error_type
+        return JSONResponse(
+            {"error": {"type": code, "code": code, "message": message, "param": None}},
+            status_code=status_code,
+        )
+    return _error(status_code, error_type, message)
 
 
 def session_token(headers: Mapping[str, str]) -> str | None:
@@ -130,11 +148,11 @@ class LlmGateway:
         token = session_token(request.headers)
         task_id = await resolve_session_token(self._redis, token) if token else None
         if task_id is None:
-            return _error(401, "authentication_error", "Неизвестный токен сессии")
+            return _request_error(request, 401, "authentication_error", "Неизвестный токен сессии")
         route = await read_route(self._redis, task_id)
         if route is None:
             logger.warning("llm_gateway_no_route", task_id=str(task_id), path=request.url.path)
-            return _error(503, "api_error", "Для задачи не выбран LLM-аккаунт")
+            return _request_error(request, 503, "api_error", "Для задачи не выбран LLM-аккаунт")
         return task_id, route
 
     async def models(self, request: Request) -> Response:
@@ -148,24 +166,34 @@ class LlmGateway:
         if isinstance(resolved, Response):
             return resolved
         task_id, route = resolved
-        if request.url.path == MESSAGES_PATH and await self._redis.get(gate_key(task_id)):
+        if request.url.path in MODEL_TURN_PATHS and await self._redis.get(gate_key(task_id)):
             try:
                 await request_turn(self._redis, task_id)
             except RuntimeError as exc:
-                return _error(503, "api_error", str(exc))
+                return _request_error(request, 503, "api_error", str(exc))
             refreshed = await read_route(self._redis, task_id)
             if refreshed is None:
-                return _error(503, "api_error", "Маршрут CI-агента отсутствует")
+                return _request_error(request, 503, "api_error", "Маршрут CI-агента отсутствует")
             route = refreshed
         content = await request.body()
+        if not content and request.url.path == RESPONSES_PATH:
+            return _request_error(request, 400, "invalid_request_error", "Тело запроса пустое")
         clamped_from = None
         if content:
             try:
                 rewritten = rewrite_body(request.url.path, content, route)
             except InvalidRequestBodyError:
-                return _error(400, "invalid_request_error", "Тело запроса — не JSON-объект")
+                return _request_error(
+                    request, 400, "invalid_request_error", "Недопустимое тело запроса модели"
+                )
             content = rewritten.content
             clamped_from = rewritten.max_tokens_clamped_from
+        if request.url.path in MODEL_TURN_PATHS and not await consume_request(
+            self._redis, session_token(request.headers) or ""
+        ):
+            return _request_error(
+                request, 400, "invalid_request_error", "Превышено число запросов модели в прогоне"
+            )
         return await self._forward(
             request,
             task_id=task_id,
@@ -199,7 +227,7 @@ class LlmGateway:
                 task_id=str(task_id),
                 error=type(exc).__name__,
             )
-            return _error(502, "api_error", "LLM-прокси недоступен")
+            return _request_error(request, 502, "api_error", "LLM-прокси недоступен")
         error_body = None
         if upstream_response.status_code >= _HTTP_ERROR_MIN_STATUS:
             # Тело ошибки короткое: читаем его целиком, сессия получит его без изменений.
@@ -287,6 +315,7 @@ def create_app(
         routes=[
             Route("/health", _health, methods=["GET"]),
             Route(MESSAGES_PATH, gateway.messages, methods=["POST"]),
+            Route(RESPONSES_PATH, gateway.messages, methods=["POST"]),
             Route(COUNT_TOKENS_PATH, gateway.messages, methods=["POST"]),
             Route(MODELS_PATH, gateway.models, methods=["GET"]),
             Route("/{path:path}", _address_check, methods=["HEAD"]),

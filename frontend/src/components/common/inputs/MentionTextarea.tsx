@@ -5,12 +5,13 @@ import { MessageText } from "@/components/common/feedback/MessageText";
 import { UserAvatar } from "@/components/common/avatar/UserAvatar";
 import { mentionEditor, type MentionUser } from "@/lib/mentionEditor";
 
-type Props = Omit<ComponentProps<typeof ResizableTextarea>, "value" | "onChange"> & {
+type Props = Omit<ComponentProps<typeof ResizableTextarea>, "value" | "onChange" | "onClear"> & {
   floatingSuggestions?: boolean;
+  onSubmit?: () => void;
   value: string; onValueChange: (value: string) => void; users: MentionUser[]; ownUserId?: string;
 };
 
-export function MentionTextarea({ value, onValueChange, users, ownUserId, floatingSuggestions = false, ...props }: Props) {
+export function MentionTextarea({ value, onValueChange, users, ownUserId, floatingSuggestions = false, onSubmit, ...props }: Props) {
   const field = useRef<HTMLTextAreaElement>(null);
   const pendingSelection = useRef<number | null>(null);
   useLayoutEffect(() => {
@@ -38,18 +39,38 @@ export function MentionTextarea({ value, onValueChange, users, ownUserId, floati
   return <div className="relative min-w-0">
     <ResizableTextarea {...props} ref={field} value={editor.text}
       textOverlay={value.includes("<@") ? <MessageText content={editor.text} parts={editor.parts} editing /> : undefined}
+      onClear={() => { pendingSelection.current = null; onValueChange(""); setCaret(null); setActive(0); }}
       aria-autocomplete="list" aria-controls={candidates.length ? listId : undefined}
       aria-activedescendant={candidates.length ? `${listId}-${Math.min(active, candidates.length - 1)}` : undefined}
       onChange={event => { onValueChange(editor.edit(event.target.value)); setCaret(event.target.selectionStart); setActive(0); }}
       onClick={event => setCaret(event.currentTarget.selectionStart)}
       onBlur={() => setCaret(null)}
       onKeyDown={event => {
-        if (!candidates.length || event.nativeEvent.isComposing) return;
-        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setCaret(null); }
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault(); setActive(index => (index + (event.key === "ArrowDown" ? 1 : candidates.length - 1)) % candidates.length);
+        if (event.nativeEvent.isComposing || props.disabled || props.readOnly) return;
+        if (onSubmit && event.key === "Enter" && event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          const { selectionStart: start, selectionEnd: end } = event.currentTarget;
+          pendingSelection.current = start + 1;
+          onValueChange(editor.edit(editor.text.slice(0, start) + "\n" + editor.text.slice(end)));
+          setCaret(null); setActive(0);
+          return;
         }
-        if (event.key === "Enter") { event.preventDefault(); choose(candidates[Math.min(active, candidates.length - 1)]!); }
+        if (candidates.length) {
+          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setCaret(null); return; }
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault(); setActive(index => (index + (event.key === "ArrowDown" ? 1 : candidates.length - 1)) % candidates.length);
+            return;
+          }
+          if (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            event.preventDefault();
+            if (!event.repeat) choose(candidates[Math.min(active, candidates.length - 1)]!);
+            return;
+          }
+        }
+        if (onSubmit && event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          if (!event.repeat) onSubmit();
+        }
       }} />
     {candidates.length > 0 && suggestions(<div id={listId} role="listbox" aria-label="Упомянуть пользователя"
       className="mt-1 max-h-40 overflow-y-auto rounded-md border border-border bg-surface p-1 shadow-lg">

@@ -7,12 +7,12 @@
 ## 1. Назначение проекта
 
 AI-трекер задач — веб-приложение для управления автоматизированными задачами
-разработки, которые выполняются автономным AI-агентом (Claude Code) через
-программное управление сессиями (Claude Agent SDK). Пользователь привязывает к
+разработки, которые выполняются автономным AI-агентом через общий `AgentSession` / `AgentClient`:
+OpenAI — Codex Python SDK / App Server, прочие провайдеры — Claude Agent SDK. Пользователь привязывает к
 задаче Git-репозитории, выбирает пайплайн из нод (промт/слэш-команда/скрипт/
 очистка контекста/режим планирования) и запускает его вручную или по
-расписанию; каждая задача — ровно одна персистентная сессия Claude Code на
-весь жизненный цикл (задача из одних скриптов без стартового LLM-аккаунта
+расписанию; у задачи один фасад активной сессии, сохраняющий контекст между
+ходами и передающий сводку при смене SDK (задача из одних скриптов без стартового LLM-аккаунта
 работает без сессии). Трафик моделей идёт через LLM-прокси CLIProxyAPI: аккаунты
 провайдеров (Claude, Codex и др.) подключаются входом OAuth из UI, у аккаунта —
 модель и уровень рассуждений по умолчанию; трекер сам выбирает аккаунт хода
@@ -21,6 +21,10 @@ AI-трекер задач — веб-приложение для управле
 (статус «Ждёт лимита»). Форму задачи можно заполнить из Jira;
 файлы задачи — артефакты, доступные агенту, скриптам, UI и по SFTP. После
 зелёного CI на `main` сервер обновляется сам (GitHub Actions → SSH).
+
+Подробности исполнителей, инструментов, шлюза и границы проверок —
+[docs/agent-runtime.md](docs/agent-runtime.md). Старые имена `ClaudeCodeSession`
+в импортах могут быть псевдонимами `AgentSession`, а не отдельным Claude runtime.
 
 ## 2. Технологический стек
 
@@ -36,7 +40,8 @@ dependabot не трогает — после слияния таких PR та�
 синхронизировать с `backend/pyproject.toml` / `frontend/package.json`
 вручную. Версию `claude-agent-sdk` в `ARG CLAUDE_AGENT_SDK_VERSION`
 образа `runners/tracker-session/Dockerfile` dependabot тоже не меняет —
-её поднимают в том же PR (CLI сессии должен совпадать с SDK воркера,
+её поднимают в том же PR; то же правило применяется к `openai-codex` и
+`ARG CODEX_SDK_VERSION` (CLI сессии должен совпадать с SDK воркера,
 `test_session_image_cli_matches_worker_sdk`). Несовместимые обновления исключены через `ignore` в
 `dependabot.yml` (TypeScript ≥ 6.1, `@vitejs/plugin-react` 6.1.2, смена
 minor/major Python в Docker, нечётные не-LTS версии Node). Ручная сверка: `pip index versions <pkg>` (в
@@ -47,22 +52,23 @@ check` / `npm ls`, чтобы поймать конфликт версий до 
 | Компонент | Версия |
 |---|---|
 | Python | 3.12* |
-| FastAPI (async) | 0.165.0 |
+| FastAPI (async) | 0.165.1 |
 | OpenTelemetry API | 1.46.1* (контракт логирования FastAPI; 1.46.0 несовместима) |
-| Uvicorn[standard] | 0.54.0* (ASGI-сервер, не назван в ТЗ напрямую) |
+| Uvicorn[standard] | 0.55.0* (ASGI-сервер, не назван в ТЗ напрямую) |
 | SQLAlchemy (async) | 2.1.9 |
 | asyncpg | 0.32.0* (асинхронный драйвер Postgres для SQLAlchemy async) |
 | Alembic | 1.20.1 |
 | Celery | 5.7.0 |
-| redis-py | 8.1.0 |
+| redis-py | 8.2.0 |
 | structlog | 26.1.0 |
-| claude-agent-sdk | 0.2.185 |
-| asyncssh | 2.24.1* (SFTP-шлюз, раздел 19.6) |
-| httpx | 0.28.1* (клиенты GitLab и Jira, тесты API) |
-| cryptography | 50.0.2* (шифрование секретов и токена сессии, раздел 19.4) |
-| google-auth | 2.62.1* (проверка Google id_token, раздел 19.1) |
+| claude-agent-sdk | 0.2.189 |
+| openai-codex / CLI | 0.174.0 |
+| asyncssh | 2.24.2* (SFTP-шлюз, раздел 19.6) |
+| httpx | 0.29.0* (клиенты GitLab и Jira, тесты API) |
+| cryptography | 51.0.0* (шифрование секретов и токена сессии, раздел 19.4) |
+| google-auth | 2.63.2* (проверка Google id_token, раздел 19.1) |
 | pywebpush | 2.5.0* (Web Push, раздел 18.1) |
-| boto3 | 1.44.6* (выгрузка резервных копий в S3, раздел 20.4) |
+| boto3 | 1.44.18* (выгрузка резервных копий в S3, раздел 20.4) |
 | PostgreSQL | 15+ |
 | pytest / pytest-asyncio / pytest-cov | 9.2.0 / 1.5.0* / 7.1.0* |
 | pip-audit | 2.10.1* (`make audit`, `security.yml`) |
@@ -75,17 +81,17 @@ check` / `npm ls`, чтобы поймать конфликт версий до 
 | Node.js | 26* (образ сборки `frontend/Dockerfile`; CI — 22) |
 | React | 19.3.1 |
 | react-dom | 19.3.1* |
-| Vite | 8.3.5 |
-| @vitejs/plugin-react | 6.1.1* |
-| TanStack Query | 5.105.0 |
-| shadcn (CLI) | 4.23.0 |
-| Tailwind CSS / PostCSS / Autoprefixer | 4.3.3 / 8.5.32 / 10.6.2* (требуются shadcn/ui) |
+| Vite | 8.4.1 |
+| @vitejs/plugin-react | 6.3.1* |
+| TanStack Query | 5.108.4 |
+| shadcn (CLI) | 4.24.0 |
+| Tailwind CSS / PostCSS / Autoprefixer | 4.3.5 / 8.5.34 / 10.7.1 |
 | TypeScript | 6.0.3 |
-| ESLint / typescript-eslint | 10.13.0 / 8.72.1 |
-| Vitest / jsdom | 5.0.5* / 30.1.3* |
-| Testing Library (react / dom / jest-dom / user-event) | 16.3.3* / 10.4.2* / 7.0.1* / 14.6.8* |
+| ESLint / typescript-eslint | 10.16.0 / 8.74.0 |
+| Vitest / jsdom | 5.1.2 / 31.0.1 |
+| Testing Library (react / dom / jest-dom / user-event) | 16.3.3 / 10.4.2 / 8.0.0 / 14.6.14 |
 
-TypeScript закреплён на 6.0.3, а не на новом мажоре 7.x: `typescript-eslint@8.72.1`
+TypeScript закреплён на 6.0.3, а не на новом мажоре 7.x: `typescript-eslint@8.74.0`
 пока требует `typescript < 6.1.0` (проверено `npm view typescript-eslint
 peerDependencies`) — апгрейд до TS 7 ждёт апгрейда этой цепочки, иначе
 `npm ls` покажет конфликт. `@vitejs/plugin-react` закреплён на 6.1.1:
@@ -101,6 +107,7 @@ jsdom и Testing Library (ТЗ 21.1); настройка — секция `test`
 | Caddy (reverse proxy) | 2.x* |
 | CLIProxyAPI (LLM-прокси) | v8.0.48 — `CLIPROXY_VERSION` в `.env.example`; образ собирается из `github.com/router-for-me/CLIProxyAPI` на теге, dependabot его не отслеживает |
 | Claude Agent SDK (Python) | `claude-agent-sdk`, версия — в таблице Backend |
+| Codex Python SDK / CLI | `openai-codex`, одна закреплённая версия backend и `tracker-session` |
 
 ## 3. Структура репозитория
 
@@ -249,7 +256,9 @@ backend/
               хода (пересказ родителя, конфликт ребейза, добавленные
               репозитории) и тексты отказов инструментов; новые — на
               английском, рядом комментарий с переводом
-  clients/   — обёртки над Claude Agent SDK (claude_agent.py, в т. ч.
+  clients/   — общий AgentClient и AgentSession, RuntimeFactory, адаптеры
+              ClaudeClient/CodexClient и CodexRuntime; совместимые обёртки
+              Claude Agent SDK (claude_agent.py, в т. ч.
               OfflineAgentClient для задач без LLM-аккаунта и маршрут хода
               TurnRouter), GitLab API (gitlab.py), Jira REST API (jira.py),
               Google OAuth и Calendar API (google_calendar.py), Telegram Bot API
@@ -400,8 +409,8 @@ deploy/
 runners/
   tracker-runner-python/ — Docker-образ раннера для script-нод (Python)
   tracker-runner-bash/   — Docker-образ раннера для script-нод (Bash)
-  tracker-session/       — Docker-образ контейнера сессии: процесс Claude
-              Code CLI задачи (раздел 19.3), запускается обёрткой `cli_path`
+  tracker-session/       — Docker-образ контейнера сессии: Claude CLI или
+              Codex App Server задачи, обязательная политика Codex (раздел 19.3), запускается обёрткой `cli_path`
 alembic/
   env.py       — async env (target_metadata = db.base.Base.metadata)
   versions/    — миграции базы данных (полная схема раздела 3.1,
@@ -660,7 +669,7 @@ Postgres из `backend/tests/conftest.py`:
 
 ## 6. Критичные правила проекта (нельзя нарушать)
 
-1. **Одна сессия — один запрос за раз.** Обращения к `ClaudeSDKClient` строго
+1. **Одна сессия — один запрос за раз.** Обращения через `AgentSession` к обоим SDK строго
    последовательны через mutex на уровне Celery-задачи; параллельные ручные
    запросы идут через FIFO-очередь `task_manual_request_queue`, а не
    параллельно. Единственное исключение — «Влить в текущий ход» (ТЗ 7.3):

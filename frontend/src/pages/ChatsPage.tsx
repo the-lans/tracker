@@ -1,3 +1,4 @@
+import { ChatAutosaveIndicator } from "@/components/chats/ChatAutosaveIndicator";
 import { continuesMessageGroup } from "@/lib/messageGrouping";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -7,12 +8,13 @@ import { CollapsibleSection } from "@/components/common/feedback/CollapsibleSect
 import { ChatActivityHistory } from "@/components/chats/ChatActivityHistory";
 import { ChatActivity } from "@/components/chats/ChatActivity";
 import { LocalDiscussion } from "@/components/chats/LocalDiscussion";
-import { LlmAccountBadge } from "@/components/common/feedback/LlmAccountBadge";
+import { ChatLlmAccountBadge } from "@/components/chats/ChatLlmAccountBadge";
 import { ResetContextButton } from "@/components/common/actions/ResetContextButton";
 import { ContextResetMarker } from "@/components/common/feedback/ContextResetMarker";
 import { VisibilityButton } from "@/components/common/actions/VisibilityButton";
 import { Switch } from "@/components/ui/switch";
 import { FullscreenButton } from "@/components/common/actions/FullscreenButton";
+import { useChatComposer } from "@/hooks/useChatComposer";
 import { useChatMessages } from "@/hooks/useChatMessages";
 import { useStickToBottom } from "@/hooks/useStickToBottom";
 import { ScrollToBottomButton } from "@/components/common/navigation/ScrollToBottomButton";
@@ -54,6 +56,7 @@ interface Chat {
   hidden?: boolean;
   context_started_at?: string | null;
   draft: string;
+  reply_prompt?: string;
   llm_account_id?: string | null;
   slack_team_id: string | null;
   slack_thread_ts: string | null;
@@ -251,9 +254,12 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
     queryFn: () => api.get<MentionUser[]>(`/chats/${chatId}/mention-users`),
     enabled: Boolean(chat.data?.slack_team_id),
   });
-  const [draft, setDraft] = useState("");
-  const [dirty, setDirty] = useState(false);
-  const [prompt, setPrompt] = useState("");
+  useEffect(() => {
+    if (chat.data?.llm_account_id) void queryClient.invalidateQueries({ queryKey: ["llm-accounts"] });
+  }, [chat.data?.llm_account_id, chat.data?.generation_status, queryClient]);
+  const editor = useChatComposer(chatId, chat.data);
+  const { draft, prompt, setDraft, setPrompt } = editor;
+  const dirty = editor.dirtyDraft || editor.dirtyPrompt;
   const [promptOpen, setPromptOpen] = useState(false);
   const [variablesOpen, setVariablesOpen] = useState(false);
   const promptControls = useRef<ChatPromptControls>(null);
@@ -267,11 +273,6 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
     if (finished) {
       void queryClient.invalidateQueries({ queryKey: ["chat", chatId, "messages"] });
     }
-    const discussionFinished = chat.data.generation_mode === "discussion";
-    if (!dirty || (finished && !discussionFinished)) {
-      setDraft(chat.data.draft);
-      if (finished && !discussionFinished) setDirty(false);
-    }
     previousStatus.current = chat.data.generation_status;
   }, [chat.data, dirty, chatId, queryClient]);
   const refresh = () => {
@@ -284,38 +285,46 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
     onError: toastError("Не удалось сбросить контекст"),
   });
   const save = useMutation({
-    mutationFn: () => api.put<Chat>(`/chats/${chatId}/draft`, { draft }),
-    onSuccess: (updated) => { setDirty(false); queryClient.setQueryData(["chat", chatId], updated); refresh(); },
+    mutationFn: (choice?: "local" | "server") => choice ? editor.resolveConflict(choice) : editor.flush(),
+    onSuccess: refresh,
     onError: toastError("Не удалось сохранить черновик"),
   });
   const generate = useMutation({
-    mutationFn: async () => {
-      if (dirty) await api.put(`/chats/${chatId}/draft`, { draft });
+    mutationFn: () => editor.runAction(async () => {
+      await editor.flush();
       return api.post<Chat>(`/chats/${chatId}/generate`, { prompt });
-    },
-    onSuccess: (updated) => { setDirty(false); queryClient.setQueryData(["chat", chatId], updated); refresh(); },
+    }),
+    onSuccess: (updated) => { queryClient.setQueryData(["chat", chatId], updated); refresh(); },
     onError: toastError("Не удалось начать генерацию"),
   });
   const discuss = useMutation({
-    mutationFn: ({ text }: { text: string; clearPrompt?: boolean }) => api.post<Chat>(`/chats/${chatId}/generate`, { prompt: text, mode: "discussion" }),
-    onSuccess: (updated, { text, clearPrompt }) => { if (clearPrompt && prompt === text) { setPrompt(""); setPromptOpen(false); } queryClient.setQueryData(["chat", chatId], updated); refresh(); },
+    mutationFn: ({ text, clearPrompt }: { text: string; clearPrompt?: boolean }) => editor.runAction(async (revision) => {
+      await editor.flush();
+      const updated = await api.post<Chat>(`/chats/${chatId}/generate`, { prompt: text, mode: "discussion" });
+      const cleared = clearPrompt && editor.clearPrompt(revision.prompt, text);
+      return { updated, cleared };
+    }),
+    onSuccess: ({ updated, cleared }) => { if (cleared) setPromptOpen(false); queryClient.setQueryData(["chat", chatId], updated); refresh(); },
     onError: toastError("Не удалось отправить промпт в локальное обсуждение"),
   });
   const send = useMutation({
-    mutationFn: async () => {
-      if (dirty) await api.put(`/chats/${chatId}/draft`, { draft });
-      return api.post<Message>(`/chats/${chatId}/send`);
-    },
-    onSuccess: async () => {
+    mutationFn: () => editor.runAction(async (revision) => {
+      await editor.flush();
+      await api.post<Message>(`/chats/${chatId}/send`);
       await queryClient.cancelQueries({ queryKey: ["chat", chatId], exact: true });
       queryClient.setQueryData<Chat>(["chat", chatId], (current) => current ? { ...current, draft: "" } : current);
-      setDraft(""); setDraftOpen(false); setDirty(false); refresh();
-    },
+      editor.acceptDraft("", revision.draft);
+    }),
+    onSuccess: () => { setDraftOpen(false); refresh(); },
     onError: (error) => { toastError("Не удалось отправить сообщение")(error); refresh(); },
   });
   const resolve = useMutation({
-    mutationFn: (wasSent: boolean) => api.post<Chat>(`/chats/${chatId}/delivery/resolve`, { was_sent: wasSent }),
-    onSuccess: (updated) => { setDraft(updated.draft); setDirty(false); refresh(); },
+    mutationFn: (wasSent: boolean) => editor.runAction(async (revision) => {
+      const updated = await api.post<Chat>(`/chats/${chatId}/delivery/resolve`, { was_sent: wasSent });
+      editor.acceptDraft(updated.draft, revision.draft);
+      return updated;
+    }),
+    onSuccess: refresh,
     onError: toastError("Не удалось сохранить решение"),
   });
   const addMessage = useMutation({
@@ -328,7 +337,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
   const active = ACTIVE.includes(chat.data.generation_status);
   const uncertain = ["sending", "unknown"].includes(chat.data.delivery_status ?? "");
   const canResetContext = !chat.data.slack_team_id || !chat.data.slack_thread_ts;
-  const busy = resetContext.isPending || active || uncertain || save.isPending || generate.isPending || discuss.isPending || send.isPending;
+  const busy = editor.actionPending || resetContext.isPending || active || uncertain || save.isPending || generate.isPending || discuss.isPending || send.isPending;
   const lastLoadedAt = (messages.data ?? []).reduce((latest, item) => Math.max(latest, Date.parse(item.created_at ?? "") || 0, Date.parse(item.received_at ?? "") || 0), 0);
   const latestResponseLoaded = chat.data.unread_at === chat.data.response_completed_at
     && (chat.data.generation_mode !== "discussion" || messages.data?.some(item => item.id === chat.data.generation_id && item.local_status === "idle"));
@@ -367,7 +376,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         <FieldActionButton label="Добавить сообщение" icon={<MessageSquarePlus aria-hidden="true" />} variant="secondary"
           disabled={!incoming.trim() || addMessage.isPending} onClick={() => addMessage.mutate()} />
       }>
-        <ResizableTextarea getGrowthBudget={getGrowthBudget} resizePosition={resizePosition} resizeLabel="Изменить высоту сообщения собеседника"
+        <ResizableTextarea getGrowthBudget={getGrowthBudget} resizePosition={resizePosition} resizeLabel="Изменить высоту сообщения собеседника" clearLabel="Очистить сообщение собеседника" onClear={() => setIncoming("")}
           id="chat-incoming" aria-label="Сообщение собеседника" placeholder="Сообщение собеседника"
           value={incoming} onChange={(event) => setIncoming(event.target.value)} className={textareaClass} />
       </FieldActions>;
@@ -390,6 +399,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         {canResetContext && <ResetContextButton compact pending={resetContext.isPending} disabled={busy}
           onReset={() => resetContext.mutate()} />}
         <FullscreenButton fullscreen={fullscreen} onClick={() => setFullscreen((prev) => !prev)} className="size-7 min-h-0! min-w-0!" />
+        {fullscreen && <div className="w-full min-w-0"><ChatLlmAccountBadge accountId={chat.data.llm_account_id} /></div>}
       </div>
       <ChatMessageFeed unreadAt={readyToRead ? chat.data.unread_at : undefined} onRetryDiscussion={(text) => discuss.mutate({ text })} retryDisabled={busy} info={chatInfo} chatId={chatId} docked={docked} fullscreen={fullscreen} fixedComposer={docked || syncComposerHeight} messages={messages.data}
         hasOlder={messages.hasOlder} loadingOlder={messages.loadingOlder} olderError={messages.olderError} loadOlder={() => messages.loadOlder()}
@@ -424,10 +434,12 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
           disabled={busy} onClick={() => promptControls.current?.preview()} />
       </>}>
         <ChatPromptInput getGrowthBudget={getGrowthBudget} floatingExtras={docked} ref={promptControls} variablesOpen={variablesOpen} onVariablesOpenChange={setVariablesOpen} chatId={chatId} resizePosition={resizePosition} height={syncComposerHeight ? composerHeight : undefined}
-          onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля промпта"
+          onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля промпта" clearLabel="Очистить промпт"
           id="chat-prompt" aria-label="Промт для ответа"
           placeholder="Промт для ответа. /команда аргументы, {{chat.title}}, {{session.id}}. Можно оставить пустым"
           value={prompt} onValueChange={setPrompt} disabled={busy}
+          enterKeyHint="send" title="Enter — обсудить в чате; Ctrl+Enter — новая строка"
+          onSubmit={() => { if (!busy && prompt.trim()) discuss.mutate({ text: prompt, clearPrompt: true }); }}
           className={cn(textareaClass, "min-h-16")} />
       </FieldActions>
       </ExpandableComposer>
@@ -443,20 +455,33 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
       </>}>
         <MentionTextarea getGrowthBudget={getGrowthBudget} floatingSuggestions={docked} ownUserId={slackProfile.data?.slack_user_id ?? undefined} users={mentionUsers.data ?? []}
           resizePosition={resizePosition} height={syncComposerHeight ? composerHeight : undefined}
-          onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля черновика"
+          onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля черновика" clearLabel="Очистить черновик ответа"
           id="chat-draft" aria-label="Черновик ответа" placeholder="Черновик ответа. Отредактируйте или напишите сообщение"
-          value={draft} onValueChange={(value) => { setDraft(value); setDirty(true); }} disabled={busy}
+          value={draft} onValueChange={setDraft} disabled={busy}
+          enterKeyHint="send" title="Enter — отправить сообщение; Ctrl+Enter — новая строка"
+          onSubmit={() => { if (!busy && draft.trim()) send.mutate(); }}
           className={cn(textareaClass, "min-h-16")} />
       </FieldActions>
       </ExpandableComposer>
       </div>
       </div>
+      {editor.conflict && <div role="alert" className="min-w-0 space-y-2 break-words text-small">
+        <p>Текст на сервере изменён. Ваша копия сохранена в этом браузере.</p>
+        <details><summary>Текст на сервере</summary><pre className="whitespace-pre-wrap break-words">{editor.conflict.prompt}</pre><pre className="whitespace-pre-wrap break-words">{editor.conflict.draft}</pre></details>
+        <button type="button" disabled={save.isPending || editor.actionPending} onClick={() => save.mutate("server")}>Использовать серверный текст</button>{" "}
+        <button type="button" disabled={save.isPending || editor.actionPending} onClick={() => save.mutate("local")}>Сохранить мой вариант</button>
+      </div>}
+      {!editor.conflict && (editor.saving || editor.saved || editor.error) && <div aria-live="polite" className="min-w-0 break-words text-small text-text-muted">
+        {editor.error ? <span className="text-danger">Не удалось сохранить. Текст остаётся {editor.localCopy ? "в этом браузере" : "в этой вкладке"}. <button type="button" className="underline" onClick={() => save.mutate()}>Повторить сохранение</button></span>
+          : editor.saving ? "Сохранение…" : "Сохранено"}
+      </div>}
       </ComposerPanel>
       )}
       </ChatMessageFeed>
     </Card>
   );
 }
+
 
 function ChatListGroup({ title, chats, selected, onSelect, onVisibilityChange, visibilityPending }: {
   title: string;
@@ -478,11 +503,18 @@ function ChatListGroup({ title, chats, selected, onSelect, onVisibilityChange, v
               className={cn("h-auto min-h-11 min-w-0 flex-1 justify-start whitespace-normal px-2 py-3 text-left font-medium",
                 selected === chat.id && "bg-accent-tint text-accent hover:bg-accent-tint hover:text-accent")}
               onClick={() => onSelect(chat.id)}>
-              <Icon aria-hidden="true" />
-              {chat.unread && <span aria-label="Непрочитанные сообщения" className="size-2 shrink-0 rounded-full bg-red-500" />}
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                <Icon aria-hidden="true" className="size-4" />
+                {chat.unread && <span aria-label="Непрочитанные сообщения"
+                  className={cn("absolute -right-0.5 -top-0.5 size-2 rounded-full bg-red-500 ring-2",
+                    selected === chat.id ? "ring-accent-tint" : "ring-surface")} />}
+              </span>
               <span className="flex min-w-0 flex-1 flex-col items-start gap-1">
                 <span title={chat.title} className="min-w-0 line-clamp-2 [overflow-wrap:anywhere]">{chat.slack_team_id && chat.slack_thread_ts ? chat.title.replace(/^#/, "") : chat.title}</span>
-                <MessageTime value={chat.last_message_at} withDate />
+                <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption font-normal text-text-3">
+                  <MessageTime value={chat.last_message_at} withDate />
+                  <ChatAutosaveIndicator chatId={chat.id} />
+                </span>
               </span>
             </Button>
             <VisibilityButton isHidden={chat.hidden ?? false}
@@ -543,9 +575,8 @@ export function ChatsPage() {
   const channels = (chats.data ?? []).filter((chat) => chat.slack_team_id && chat.slack_thread_ts);
   return (
     <div ref={pageRef} style={{ height: availableHeight }} className={cn(PAGE_ROOT, mobileConversation && "min-h-0 overflow-hidden short:h-full")}>
-      <PageHeader className={mobileConversation && !selectedChat.data?.llm_account_id ? "hidden" : undefined} title="Чаты" actions={selectedChat.data?.llm_account_id
-        ? <LlmAccountBadge accountId={selectedChat.data.llm_account_id} /> : undefined}
-        actionsClassName="min-w-0 max-w-full lg:max-w-[75%]" />
+      <PageHeader title="Чаты" actions={<ChatLlmAccountBadge accountId={selectedChat.data?.llm_account_id} />}
+        actionsClassName="w-full min-w-0 max-w-full lg:w-auto lg:max-w-[75%]" />
       <div className={cn(PAGE_BODY, "px-3 lg:px-8", mobileConversation && "flex min-h-0 flex-col overflow-hidden p-0 short:flex-1 short:overflow-hidden")}>
         <div className={cn(selected && !listVisible && "hidden md:block")}><SearchInput id="chat-search" aria-label="Поиск по чатам" placeholder="Название чата или текст сообщения…" value={search}
           onChange={(event) => setSearch(event.target.value)} onClear={() => setSearch("")} />

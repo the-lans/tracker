@@ -1,0 +1,93 @@
+[
+  {
+    "case": "remember",
+    "status": "completed",
+    "final": "SAVED",
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 2,
+      "item/completed": 2,
+      "item/agentMessage/delta": 2,
+      "thread/tokenUsage/updated": 1,
+      "turn/completed": 1
+    }
+  },
+  {
+    "case": "resume",
+    "status": "completed",
+    "final": "ORANGE-417",
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 2,
+      "item/completed": 2,
+      "item/agentMessage/delta": 4,
+      "thread/tokenUsage/updated": 1,
+      "turn/completed": 1
+    }
+  },
+  {
+    "case": "fork",
+    "status": "completed",
+    "final": "ORANGE-417",
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 2,
+      "item/completed": 2,
+      "item/agentMessage/delta": 4,
+      "thread/tokenUsage/updated": 1,
+      "turn/completed": 1
+    }
+  },
+  {
+    "case": "steer",
+    "status": "completed",
+    "final": "STEER_APPLIED",
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 5,
+      "item/completed": 5,
+      "item/agentMessage/delta": 19,
+      "thread/tokenUsage/updated": 3,
+      "turn/completed": 1
+    }
+  },
+  {
+    "case": "interrupt",
+    "status": "interrupted",
+    "final": null,
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 4,
+      "item/completed": 3,
+      "item/agentMessage/delta": 15,
+      "thread/tokenUsage/updated": 1,
+      "turn/completed": 1
+    }
+  },
+  {
+    "case": "after-interrupt",
+    "status": "completed",
+    "final": "AFTER_INTERRUPT",
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 2,
+      "item/completed": 2,
+      "item/agentMessage/delta": 3,
+      "thread/tokenUsage/updated": 1,
+      "turn/completed": 1
+    }
+  },
+  {
+    "case": "after-compact",
+    "status": "completed",
+    "final": "ORANGE-417",
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 2,
+      "item/completed": 2,
+      "item/agentMessage/delta": 4,
+      "thread/tokenUsage/updated": 1,
+      "turn/completed": 1
+    }
+  }
+]

@@ -8,11 +8,14 @@ function usagePart(label: string, pct: string | null): string | null {
 }
 
 /** Общая строка LLM-аккаунта, модели и расхода лимитов. */
-export function LlmAccountBadge({ accountId }: { accountId?: string | null }) {
-  const { data: accounts } = useLlmAccounts();
+export function LlmAccountBadge({ accountId, label = "Текущий LLM-аккаунт" }: { accountId?: string | null; label?: string }) {
+  const { data: accounts, isPending, isError } = useLlmAccounts();
   const { data: providers } = useLlmProviders();
   const account = accounts?.find((item) => item.id === accountId);
-  if (!account) return null;
+  if (!accountId) return null;
+  if (!account) return <p role="status" className="text-meta text-text-2">
+    {isError ? "Не удалось загрузить LLM-аккаунт" : isPending ? "Загрузка LLM-аккаунта…" : "LLM-аккаунт недоступен"}
+  </p>;
   const provider = providers?.find((item) => item.id === account.provider);
   const usage = account.reports_usage === false ? "" : [
     account.usage_5h_supported === false
@@ -27,7 +30,7 @@ export function LlmAccountBadge({ accountId }: { accountId?: string | null }) {
 
   return (
     <div
-      aria-label="Текущий LLM-аккаунт"
+      aria-label={label}
       className="flex min-w-0 items-center gap-1.5 text-meta text-text-2"
       title={account.default_model ?? undefined}
     >

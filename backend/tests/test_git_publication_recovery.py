@@ -21,7 +21,7 @@ from claude_agent_sdk import (
 )
 from claude_agent_sdk.types import McpSdkServerConfig
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import MergeStatus
 from services import git_agent, git_ops, task_workspace
 from services.errors import ConflictError
@@ -231,7 +231,7 @@ class TestPublicationEvents:
             ]
         )
         outcome = await execute_llm_node(
-            ClaudeCodeSession(fake, publication_guard=guard), "publish"
+            ClaudeCodeSession(client=fake, publication_guard=guard), "publish"
         )
         assert not outcome.success
         assert outcome.operation_failed
@@ -279,7 +279,7 @@ class TestPublicationEvents:
             ]
         )
         outcome = await execute_llm_node(
-            ClaudeCodeSession(fake, publication_guard=guard), "publish"
+            ClaudeCodeSession(client=fake, publication_guard=guard), "publish"
         )
         assert outcome.success
 
@@ -316,7 +316,7 @@ class TestPublicationEvents:
             ),
             make_result_message(),
         ]
-        session = ClaudeCodeSession(fake, publication_guard=git_agent.GitPublicationGuard())
+        session = ClaudeCodeSession(client=fake, publication_guard=git_agent.GitPublicationGuard())
         turn = asyncio.create_task(execute_llm_node(session, "work"))
         async with asyncio.timeout(5):
             while session.injection_refusal() == "no_turn":
@@ -337,7 +337,9 @@ class TestPublicationEvents:
             ]
         )
         assert not (
-            await execute_llm_node(ClaudeCodeSession(fake, publication_guard=guard), "publish")
+            await execute_llm_node(
+                ClaudeCodeSession(client=fake, publication_guard=guard), "publish"
+            )
         ).success
 
 

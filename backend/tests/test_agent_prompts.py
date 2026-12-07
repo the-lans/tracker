@@ -9,7 +9,8 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession, TrackerSdkClient, build_claude_agent_options
+from clients.agent_session import AgentSession as ClaudeCodeSession
+from clients.claude_agent import TrackerSdkClient, build_claude_agent_options
 from db.models.enums import NodeType, TaskStatus
 from db.models.pipelines import Node
 from prompts.catalog import definitions, prompt_text
@@ -38,11 +39,19 @@ class TestPromptCatalog:
         assert "./access_task.txt" in translation.read_text()
         assert "prompts/README.md" in definitions()["system.chat"].description
 
+    def test_slack_draft_formatting_is_scoped_in_system_prompt(self) -> None:
+        text = prompt_text("system.chat")
+        assert "Slack mrkdwn" in text
+        assert "*bold*, _italic_, ~strikethrough~" in text
+        assert "Do not use Markdown **bold**" in text
+        assert "Preserve Slack mentions" in text
+        assert "not to local discussions" in text
+
     async def test_defaults(self, admin_client: AsyncClient, db_session: AsyncSession) -> None:
         response = await admin_client.get("/agent-prompts")
         assert response.status_code == 200
         entries = response.json()
-        assert len(entries) == len(definitions()) == 15
+        assert len(entries) == len(definitions()) == 16
         assert all(not entry["overridden"] and entry["revision"] == 0 for entry in entries)
         assert await load_prompt_texts(db_session) == {
             key: entry.text for key, entry in definitions().items()
@@ -121,7 +130,7 @@ class TestPromptSnapshot:
             enable_remote_control=False,
             prompt_texts=first,
         )
-        session = ClaudeCodeSession(TrackerSdkClient(options=options, prompt_texts=first))
+        session = ClaudeCodeSession(client=TrackerSdkClient(options=options, prompt_texts=first))
         response = await admin_client.put(
             "/agent-prompts/system.git", json={"text": "new session rules", "revision": 0}
         )
@@ -140,7 +149,7 @@ class TestPromptSnapshot:
         assert isinstance(restored_options.system_prompt, dict)
         assert restored_options.system_prompt.get("append") == "new session rules"
         restored = ClaudeCodeSession(
-            TrackerSdkClient(options=restored_options, prompt_texts=latest)
+            client=TrackerSdkClient(options=restored_options, prompt_texts=latest)
         )
         assert restored.prompt_text("system.git") == "new session rules"
 
@@ -165,7 +174,7 @@ class TestRuntimePrompts:
         assert saved.status_code == 200
         client = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
         client.prompt_texts = await load_prompt_texts(db_session)
-        session = ClaudeCodeSession(client)
+        session = ClaudeCodeSession(client=client)
         repository_id = uuid.uuid4()
         outcome = await execute_node(
             Node(node_type=NodeType.PLAIN_PROMPT, test_repository_id=repository_id),
@@ -205,7 +214,7 @@ class TestRuntimePrompts:
         old.prompt_texts = {"message.ci_agent": "old instruction"}
         replacement = FakeClaudeAgentClient(messages_per_query=[])
         replacement.prompt_texts = {"message.ci_agent": "new instruction"}
-        session = ClaudeCodeSession(old)
+        session = ClaudeCodeSession(client=old)
         await session.connect()
         assert session.prompt_text("message.ci_agent") == "old instruction"
         await session.replace_client(replacement)

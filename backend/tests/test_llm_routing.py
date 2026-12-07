@@ -94,3 +94,17 @@ class TestRoute:
 
     async def test_missing(self, redis_client: Redis) -> None:
         assert await read_route(redis_client, uuid.uuid4()) is None
+
+
+async def test_budget_follows_token_lifetime(redis_client: Redis) -> None:
+    from services.model_request_budget import budget_key, model_request_budget
+
+    task_id = uuid.uuid4()
+    token = await issue_session_token(redis_client, task_id)
+    async with model_request_budget(token, 2):
+        key = budget_key(token)
+        await redis_client.expire(key, 1)
+        await renew_session_token(redis_client, task_id=task_id, token=token)
+        assert await redis_client.ttl(key) > SESSION_TOKEN_TTL_SECONDS
+        await revoke_session_token(redis_client, task_id=task_id, token=token)
+        assert await redis_client.get(key) is None

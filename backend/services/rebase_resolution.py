@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from clients.claude_agent import ClaudeCodeSession
+    from clients.agent_session import AgentSession as ClaudeCodeSession
     from db.models.repositories import Repository
     from db.models.tasks import Task
     from services.plan_mode import ActiveNodeContext

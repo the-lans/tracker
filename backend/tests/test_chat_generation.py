@@ -20,14 +20,16 @@ from claude_agent_sdk.types import ToolPermissionContext
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from clients.host_tools import definitions as tool_definitions
 from db.models.agent_prompts import AgentPromptOverride
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.enums import McpAuthType, McpIsolationMode, ReasoningEffort
+from db.models.knowledge import KnowledgeSection
 from db.models.mcp import McpServer
 from db.models.repositories import Template, TemplateMcpServer
 from db.models.users import User
 from prompts.catalog import prompt_text
-from services import chat_generation
+from services import chat_generation, docker_mounts, knowledge_agent
 from services.chat_paths import session_directory
 from services.chat_workspace import RepositoryVersion
 from services.chats import create_chat, list_messages
@@ -201,6 +203,7 @@ async def _check_generation(
     failover_outcome: str = "success",
     with_mcp: bool = False,
     newer_unread: bool = False,
+    with_knowledge: bool = False,
 ) -> None:
     account = await make_llm_account(db_session, owner_id=current_user.id)
     backup = await make_llm_account(db_session, owner_id=current_user.id) if account_error else None
@@ -305,6 +308,25 @@ async def _check_generation(
         repository.default_template_id = template.id
         db_session.add(TemplateMcpServer(template_id=template.id, mcp_server_id=server.id))
         await db_session.commit()
+    section = None
+    if with_knowledge:
+        monkeypatch.setenv("TRACKER_KNOWLEDGE_ROOT", str(tmp_path / "knowledge"))
+        section = KnowledgeSection(
+            name="Правила переписки",
+            user_read=True,
+            user_write=True,
+            created_by=current_user.id,
+        )
+        db_session.add(section)
+        await db_session.commit()
+        monkeypatch.setattr(
+            knowledge_agent, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+
+        async def host_mount(root: Path) -> None:
+            return None
+
+        monkeypatch.setattr(docker_mounts, "resolve_root_mount", host_mount)
     observed: dict[str, Any] = {}
     monkeypatch.setattr(
         chat_generation, "async_session_factory", _non_closing_session_factory(db_session)
@@ -359,6 +381,12 @@ async def _check_generation(
         return TurnRoute(selected.id, "prefix", "model", ReasoningEffort.LOW, ReasoningEffort.LOW)
 
     async def cli_env(**kwargs: Any) -> tuple[dict[str, str], Path, Path, Path]:
+        if section is not None:
+            assert any(
+                f"/workspace/knowledge/{section.id}" in arg
+                and (arg.endswith(",readonly") or arg.endswith(":ro"))
+                for arg in kwargs["knowledge_mounts"]
+            )
         return {}, tmp_path, tmp_path, tmp_path
 
     async def publish(*args: Any) -> None:
@@ -372,8 +400,37 @@ async def _check_generation(
         async def connect(self) -> None:
             pass
 
-        async def send_and_collect_text(self, prompt: str) -> Any:
+        async def send_and_collect_text(
+            self, prompt: str, *, route: TurnRoute | None = None
+        ) -> Any:
+            assert route is not None
+            current = await db_session.get(Chat, chat.id, populate_existing=True)
+            assert current is not None and current.generation_status == "running"
+            # Даже первый ответ и переключение аккаунта видны до результата модели.
+            assert current.llm_account_id == route.account_id
             observed["prompt"] = prompt
+            if section is not None:
+                tools = {
+                    item.name: item
+                    for item in tool_definitions(observed["mcp_servers"]["tracker-knowledge"])
+                }
+                result = await tools["write"].handler(
+                    {
+                        "section_id": str(section.id),
+                        "path": "chat-rule.md",
+                        "content": "Правило из чата",
+                        "expected_version": 0,
+                    }
+                )
+                assert not result.get("is_error"), result
+            if not discussion and not overridden:
+                # Правило передаётся и при resume с прежним системным промптом.
+                assert "Slack mrkdwn: *жирный*, _курсив_" in prompt
+                assert "Не используй Markdown **жирный**" in prompt
+                assert "Сохраняй Slack-упоминания" in prompt
+            if not overridden:
+                assert "через MCP tracker-knowledge" in prompt
+                assert "не заявляй о сохранении без успешного результата" in prompt
             observed["turns"] = observed.get("turns", 0) + 1
             if account_error and observed["turns"] == 1:
                 return SimpleNamespace(is_error=True, text="", assistant_error=account_error)
@@ -387,9 +444,12 @@ async def _check_generation(
 
     def options(**kwargs: Any) -> Any:
         observed["mcp_servers"] = kwargs["mcp_servers"]
+        assert "tracker-knowledge" in kwargs["mcp_servers"]
+        if section is not None:
+            assert f"/workspace/knowledge/{section.id}" in kwargs["add_dirs"]
         observed["resume"] = kwargs["resume_session_id"]
         observed["system"] = kwargs["additional_system_prompt"]
-        return SimpleNamespace(tools=None, max_turns=None)
+        return SimpleNamespace(tools=None, max_turns=None, env={})
 
     monkeypatch.setattr(chat_generation, "redis_connection", redis_connection)
     monkeypatch.setattr(chat_generation, "llm_session_token", token)
@@ -430,6 +490,10 @@ async def _check_generation(
         assert await redis_client.get(reservation_key(current_user.id, generation_id)) is None
         return
     assert retry_at is None
+    if section is not None:
+        assert (tmp_path / "knowledge/views" / str(section.id) / "chat-rule.md").read_text() == (
+            "Правило из чата"
+        )
     assert observed["resume"] == (None if reset_context or fresh_session else "old-session")
     if slack_direct:
         assert chat.session_history_days == 15
@@ -696,4 +760,26 @@ class TestChatSession:
             reset_context=False,
             fresh_session=True,
             newer_unread=True,
+        )
+
+
+class TestChatGenerationContext:
+    def test_discussion_format_is_local(self) -> None:
+        result = chat_generation._prompt("Объясни **Markdown**", [], [], discussion=True)
+        assert "Объясни **Markdown**" in result
+        assert "Slack mrkdwn" not in result
+        assert "Не используй Markdown" not in result
+
+    @pytest.mark.parametrize("discussion", [False, True])
+    async def test_write_without_task(
+        self, generation_check: GenerationCheck, discussion: bool
+    ) -> None:
+        await generation_check(
+            prompt="Сохрани правило в базу знаний",
+            fails=False,
+            overridden=False,
+            discussion=discussion,
+            reset_context=False,
+            fresh_session=False,
+            with_knowledge=True,
         )

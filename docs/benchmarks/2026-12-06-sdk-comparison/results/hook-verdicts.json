@@ -1,0 +1,14 @@
+[
+  {
+    "mode": "deny",
+    "marker_exists": false
+  },
+  {
+    "mode": "allow",
+    "marker_exists": true
+  },
+  {
+    "mode": "crash",
+    "marker_exists": true
+  }
+]

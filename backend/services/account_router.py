@@ -184,6 +184,10 @@ class TaskAccountRouter:
         self.route_in_use = compact_with
         return TurnPlan(route=route, compact_with=compact_with)
 
+    async def prepare_handoff(self, route: TurnRoute) -> None:
+        await publish_route(self._redis, self._task.id, route)
+        self.route_in_use = route
+
     async def finish_compaction(self, plan: TurnPlan, *, succeeded: bool) -> None:
         """
         Сжатие выполнено: событие `llm_context_compacted` и маршрут самого хода.
@@ -618,6 +622,7 @@ def _turn_route(
         model=account.default_model,
         effort=chosen_effort,
         provider_effort=provider_effort(get_provider(account.provider), chosen_effort),
+        provider=account.provider,
         switch_reason=switch_reason,
     )
 

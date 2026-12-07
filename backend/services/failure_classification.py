@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from claude_agent_sdk import ClaudeSDKError, CLINotFoundError, ResultMessage
 
+from clients.agent_types import AgentError
+
 # `AssistantMessage.error` (claude_agent_sdk.types.AssistantMessageError):
 # неверный логин, неоплаченный аккаунт и отклонённый запрос не исправятся
 # повтором; `rate_limit`, `server_error` и `unknown` — временные.
@@ -39,10 +41,12 @@ def is_transient_assistant_error(assistant_error: str | None) -> bool:
     return assistant_error not in PERMANENT_ASSISTANT_ERRORS
 
 
-def is_transient_sdk_exception(exc: ClaudeSDKError) -> bool:
+def is_transient_sdk_exception(exc: ClaudeSDKError | AgentError) -> bool:
     """
     Не найденный CLI — ошибка установки, повтор бесполезен. Остальные
     исключения SDK (упавший процесс CLI, обрыв соединения, ошибка разбора
     потока) — временные: после переподключения сессии ход можно повторить.
     """
+    if isinstance(exc, AgentError):
+        return exc.failure.retryable
     return not isinstance(exc, CLINotFoundError)

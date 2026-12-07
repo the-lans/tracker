@@ -106,3 +106,13 @@ test("inline-код охватывает несколько частей, вкл
   expect(container.querySelectorAll("p")).toHaveLength(1);
   expect(container).toHaveTextContent("До @Илья после");
 });
+
+test("редактор сохраняет переводы строк без блочных обёрток", () => {
+  const text = "Длинный текст\n@Иван\n\n";
+  const { container } = render(<MessageText content={text} parts={[
+    { text: "Длинный текст\n" }, { text: "@Иван", user_id: "U1" }, { text: "\n\n" },
+  ]} editing />);
+  expect(container.textContent).toBe(text);
+  expect(container.querySelector("div, p, br")).toBeNull();
+  expect(container.querySelector("span")).toHaveTextContent("@Иван");
+});

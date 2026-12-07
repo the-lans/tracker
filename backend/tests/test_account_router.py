@@ -520,6 +520,25 @@ class TestWindows:
 class TestCompaction:
     """Раздел 19.7, «Сжатие контекста»: `/compact` перед ходом на новом аккаунте."""
 
+    async def test_handoff_route(
+        self,
+        *,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        fake_cliproxy: FakeCliproxy,
+        setup: Setup,
+        recorded: Recorded,
+    ) -> None:
+        task, previous, _ = await self._switching(setup)
+        router = _router(db_session, redis_client, fake_cliproxy, task)
+        plan = await router.plan_turn(effort=None, node_type=None, has_history=True)
+        assert plan.compact_with is not None
+        assert plan.compact_with.account_id == previous.id
+        await router.prepare_handoff(plan.route)
+        assert await read_route(redis_client, task.id) == plan.route
+        assert router.route_in_use == plan.route
+        assert not any(log["message"] == "llm_context_compacted" for log in recorded.app_logs)
+
     async def _switching(
         self,
         setup: Setup,

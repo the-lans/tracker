@@ -28,6 +28,7 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
 from app_logging.config import get_logger
+from clients.agent_types import AgentError, InjectionDeliveryPendingError
 from clients.claude_agent import InjectionRefusedError
 from db.models.enums import (
     ManualRequestStatus,
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
     from redis.asyncio import Redis
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from clients.claude_agent import ClaudeCodeSession
+    from clients.agent_session import AgentSession as ClaudeCodeSession
 
 logger = get_logger("prompt_injection")
 
@@ -257,6 +258,13 @@ class PromptInjector:
                     self._forget(request.id)
                     await _release(db_session, request.id)
                     return InjectionReply(ok=False, reason=refused.reason)
+                except InjectionDeliveryPendingError as error:
+                    return InjectionReply(
+                        ok=False,
+                        reason="delivery_pending",
+                        message=str(error),
+                        request_id=str(request.id),
+                    )
                 except AppError as error:
                     self._forget(request.id)
                     await _release(db_session, request.id)
@@ -270,8 +278,10 @@ class PromptInjector:
                     )
                     continue
                 except BaseException:
-                    self._forget(request.id)
-                    await _release(db_session, request.id)
+                    capabilities = getattr(self._session, "capabilities", None)
+                    if capabilities is None or capabilities.retract:
+                        self._forget(request.id)
+                        await _release(db_session, request.id)
                     raise
                 logger.info(
                     "prompt_injected",
@@ -301,6 +311,9 @@ class PromptInjector:
         self._injected_at.pop(request_id, None)
 
     async def _cancel(self) -> InjectionReply:
+        capabilities = getattr(self._session, "capabilities", None)
+        if capabilities is not None and not capabilities.retract:
+            return InjectionReply(ok=False, reason="cannot_retract")
         async with self._session_factory() as db_session:
             request_id = await db_session.scalar(
                 sa.select(TaskManualRequestQueue.id)
@@ -369,6 +382,28 @@ class PromptInjector:
             request_id=message_id,
             wait_ms=wait_ms,
         )
+
+    async def recover(self, db_session: AsyncSession) -> None:
+        message_ids = {
+            str(value)
+            for value in await db_session.scalars(
+                sa.select(TaskManualRequestQueue.id).where(
+                    TaskManualRequestQueue.task_id == self._task_id,
+                    TaskManualRequestQueue.status == ManualRequestStatus.INJECTED,
+                )
+            )
+        }
+        if not message_ids:
+            return
+        reconcile = getattr(self._session, "reconcile_injections", None)
+        try:
+            if reconcile is not None and await reconcile(message_ids):
+                return
+        except AgentError:
+            # Неизвестная доставка остаётся injected: слепой повтор может дублировать действия.
+            logger.warning("injection_delivery_unconfirmed", task_id=str(self._task_id))
+            return
+        await return_leftover_injections(db_session, self._task_id)
 
     async def returned(self, message_id: str) -> None:
         """Сообщение вернулось, не дойдя до агента: запрос снова в очереди."""

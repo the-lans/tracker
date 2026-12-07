@@ -76,7 +76,12 @@ from services.plan_mode import (
     PlanDecisionOption,
     encode_decision,
 )
-from services.prompt_injection import InjectionAction, InjectionReply, send_injection_command
+from services.prompt_injection import (
+    InjectionAction,
+    InjectionReply,
+    PromptInjector,
+    send_injection_command,
+)
 from services.session_context import clear_task_session_context
 from services.session_heartbeat import is_session_alive
 from services.session_recovery_metrics import read_recovery_metrics
@@ -2968,7 +2973,7 @@ class TestInjection:
                 db_session,
                 task_id=task.id,
                 redis_client=redis_client,
-                injector=None,  # type: ignore[arg-type]
+                injector=PromptInjector(task_id=task.id, session_factory=lambda: db_session),
                 enabled=True,
             ):
                 await started.wait()

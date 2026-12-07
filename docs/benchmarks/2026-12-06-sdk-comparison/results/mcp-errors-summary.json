@@ -1,0 +1,39 @@
+[
+  {
+    "case": "codex-mcp",
+    "status": "completed",
+    "final": "MCP_RESULT=42",
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 3,
+      "item/completed": 3,
+      "thread/tokenUsage/updated": 3,
+      "item/agentMessage/delta": 5,
+      "turn/completed": 1
+    }
+  },
+  {
+    "case": "codex-error-401",
+    "status": "failed",
+    "final": null,
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 1,
+      "item/completed": 1,
+      "error": 1,
+      "turn/completed": 1
+    }
+  },
+  {
+    "case": "codex-error-429",
+    "status": "failed",
+    "final": null,
+    "event_counts": {
+      "turn/started": 1,
+      "item/started": 1,
+      "item/completed": 1,
+      "error": 1,
+      "turn/completed": 1
+    }
+  }
+]

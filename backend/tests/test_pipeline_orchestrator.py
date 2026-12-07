@@ -20,7 +20,7 @@ from claude_agent_sdk.types import AssistantMessageError
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import (
     NodeLogStatus,
     NodeLogTriggerType,
@@ -183,7 +183,7 @@ async def test_run_pipeline_executes_nodes_in_order_and_threads_output(
             [make_result_message()],
         ],
     )
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await run_pipeline(db_session, task=task, claude_session=session, repos_path=tmp_path)
 
@@ -224,7 +224,7 @@ async def test_run_pipeline_skips_disabled_nodes_without_node_log(
     fake = FakeClaudeAgentClient(
         messages_per_query=[[make_result_message()], [make_result_message()]],
     )
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await run_pipeline(db_session, task=task, claude_session=session, repos_path=tmp_path)
 
@@ -264,7 +264,7 @@ async def test_run_pipeline_retries_and_fails_after_exhausting_attempts(
             [make_result_message(is_error=True)],
         ],
     )
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await run_pipeline(db_session, task=task, claude_session=session, repos_path=tmp_path)
 
@@ -299,7 +299,7 @@ async def test_run_pipeline_stops_at_clear_context_and_reports_order_index(
     )
     task.session_id = "sess-to-be-cleared"
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await run_pipeline(db_session, task=task, claude_session=session, repos_path=tmp_path)
 
@@ -336,7 +336,7 @@ async def test_run_pipeline_start_after_order_index_skips_earlier_nodes(
         prompt_template="продолжение",
     )
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await run_pipeline(
         db_session,
@@ -365,7 +365,7 @@ async def test_run_pipeline_executes_script_node_in_docker(
         script_language=ScriptLanguage.PYTHON,
         script_content="print('из оркестратора')",
     )
-    session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[]))
+    session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[]))
 
     outcome = await run_pipeline(db_session, task=task, claude_session=session, repos_path=tmp_path)
 
@@ -411,7 +411,7 @@ class TestScriptEnv:
                 "import os\nprint(os.environ['API_URL'], 'glpat-secret' in str(os.environ))"
             ),
         )
-        session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[]))
+        session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[]))
 
         outcome = await run_pipeline(
             db_session,
@@ -466,7 +466,7 @@ async def test_run_pipeline_executes_plan_prompt_node_with_active_node_context(
         messages_per_query=[[make_result_message()] for _ in range(3)],
         on_query=_accept_plan_for_current_node,
     )
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await run_pipeline(
         db_session,
@@ -504,7 +504,7 @@ async def test_run_pipeline_saves_session_id_after_first_turn(
     await run_pipeline(
         db_session,
         task=task,
-        claude_session=ClaudeCodeSession(fake),
+        claude_session=ClaudeCodeSession(client=fake),
         repos_path=tmp_path,
     )
 
@@ -544,7 +544,7 @@ async def test_checkpoint_runs_before_each_enabled_node_and_can_stop(
     outcome = await run_pipeline(
         db_session,
         task=task,
-        claude_session=ClaudeCodeSession(fake),
+        claude_session=ClaudeCodeSession(client=fake),
         repos_path=tmp_path,
         checkpoint=checkpoint,
     )
@@ -605,7 +605,7 @@ class TestCompositionChangedWhileRunning:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             checkpoint=checkpoint,
         )
@@ -649,7 +649,7 @@ class TestCompositionChangedWhileRunning:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
         )
 
@@ -691,7 +691,7 @@ class TestCompositionChangedWhileRunning:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
         )
 
@@ -719,7 +719,7 @@ class TestCompositionChangedWhileRunning:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             checkpoint=checkpoint,
         )
@@ -758,7 +758,7 @@ class TestCompositionChangedWhileRunning:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             checkpoint=checkpoint,
         )
@@ -793,7 +793,7 @@ class TestCompositionChangedWhileRunning:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             checkpoint=checkpoint,
         )
@@ -837,7 +837,7 @@ async def test_stop_during_node_marks_it_stopped_without_retry(
         run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             stop_guard=StopGuard(redis_client=redis_client, task_id=task.id),
         ),
@@ -921,7 +921,7 @@ class TestPlanContinuation:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(first_cli),
+            claude_session=ClaudeCodeSession(client=first_cli),
             repos_path=tmp_path,
             active_node_context=context,
             stop_guard=StopGuard(redis_client=redis_client, task_id=task.id),
@@ -950,7 +950,7 @@ class TestPlanContinuation:
         resumed = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(resumed_cli),
+            claude_session=ClaudeCodeSession(client=resumed_cli),
             repos_path=tmp_path,
             active_node_context=context,
             start_after_order_index=resume_at - 1,
@@ -1006,7 +1006,7 @@ class TestFailureKinds:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
         )
 
@@ -1026,7 +1026,7 @@ class TestFailureKinds:
             failures_per_query={0: ProcessError("CLI упал", exit_code=1)},
         )
         replacement = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-        session = ClaudeCodeSession(crashed)
+        session = ClaudeCodeSession(client=crashed)
         recoveries: list[str] = []
 
         async def recover() -> None:
@@ -1074,7 +1074,7 @@ class TestFailureKinds:
             failures_mid_turn={0: ProcessError("CLI упал", exit_code=1)},
         )
         replacement = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-        session = ClaudeCodeSession(crashed)
+        session = ClaudeCodeSession(client=crashed)
 
         async def recover() -> None:
             await session.replace_client(replacement)
@@ -1095,6 +1095,9 @@ class TestFailureKinds:
         [(logged_task_id, logged_message)] = logged
         assert logged_task_id == task.id
         assert "CLI упал" in str(logged_message)
+        assert logs[0].error_message == (
+            "Сбой сессии агента — подробности в журнале ошибок у администратора"
+        )
 
     async def test_missing_cli_is_not_retried(
         self,
@@ -1113,7 +1116,7 @@ class TestFailureKinds:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             recover_session=recover,
         )
@@ -1135,7 +1138,7 @@ class TestFailureKinds:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
         )
 
@@ -1161,7 +1164,7 @@ class TestFailureKinds:
             await run_pipeline(
                 db_session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 repos_path=tmp_path,
                 recover_session=recover,
             )
@@ -1207,7 +1210,7 @@ class TestNodeOutputOnRetry:
             failures_mid_turn={1: ProcessError("CLI упал", exit_code=1)},
         )
         replacement = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-        session = ClaudeCodeSession(first)
+        session = ClaudeCodeSession(client=first)
 
         async def recover() -> None:
             await session.replace_client(replacement)
@@ -1267,7 +1270,7 @@ class TestPauseAfterNode:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             pause_after_node=pause,
         )
@@ -1298,7 +1301,7 @@ class TestPauseAfterNode:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             pause_after_node=pause,
         )
@@ -1326,7 +1329,7 @@ class TestPauseAfterNode:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             pause_after_node=pause,
         )
@@ -1360,7 +1363,7 @@ class TestPauseAfterNode:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             pause_after_node=stop,
         )
@@ -1397,7 +1400,7 @@ class TestPauseAfterNode:
         await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             pause_after_node=pause,
         )
@@ -1445,7 +1448,7 @@ class TestCustomTaskNode:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
         )
 
@@ -1514,7 +1517,7 @@ class TestExecutionSettings:
         result = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             checkpoint=checkpoint,
         )
@@ -1637,7 +1640,7 @@ class TestLibraryLink:
         outcome = await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             active_node_context=context,
             pause_after_node=pause,
@@ -1653,7 +1656,7 @@ class TestLibraryLink:
             outcome = await run_pipeline(
                 db_session,
                 task=task,
-                claude_session=ClaudeCodeSession(fake),
+                claude_session=ClaudeCodeSession(client=fake),
                 repos_path=tmp_path,
                 active_node_context=context,
                 start_after_order_index=outcome.failed_order_index - 1,
@@ -1709,7 +1712,10 @@ class TestLibraryLink:
         fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
 
         outcome = await run_pipeline(
-            db_session, task=task, claude_session=ClaudeCodeSession(fake), repos_path=tmp_path
+            db_session,
+            task=task,
+            claude_session=ClaudeCodeSession(client=fake),
+            repos_path=tmp_path,
         )
 
         assert outcome.completed is True
@@ -1747,7 +1753,10 @@ class TestLibraryLink:
         fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
 
         outcome = await run_pipeline(
-            db_session, task=task, claude_session=ClaudeCodeSession(fake), repos_path=tmp_path
+            db_session,
+            task=task,
+            claude_session=ClaudeCodeSession(client=fake),
+            repos_path=tmp_path,
         )
 
         assert outcome.completed is True
@@ -1782,7 +1791,7 @@ class TestLibraryLink:
             .execution_options(synchronize_session=False),
         )
         session = ClaudeCodeSession(
-            FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
+            client=FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
         )
 
         outcome = await run_pipeline(
@@ -1830,7 +1839,10 @@ class TestLibraryLink:
         fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
 
         outcome = await run_pipeline(
-            db_session, task=task, claude_session=ClaudeCodeSession(fake), repos_path=tmp_path
+            db_session,
+            task=task,
+            claude_session=ClaudeCodeSession(client=fake),
+            repos_path=tmp_path,
         )
 
         assert outcome.completed is True
@@ -1860,7 +1872,7 @@ class TestLibraryLink:
             library_node_id=source.id,
             library_arguments=arguments,
         )
-        session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[]))
+        session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[]))
 
         outcome = await run_pipeline(
             db_session, task=task, claude_session=session, repos_path=tmp_path

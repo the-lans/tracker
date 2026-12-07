@@ -14,18 +14,18 @@ from pathlib import Path
 from typing import Any
 
 import sqlalchemy as sa
-from claude_agent_sdk import create_sdk_mcp_server, tool
+from claude_agent_sdk import RateLimitInfo
 from claude_agent_sdk.types import (
-    AssistantMessage,
     McpSdkServerConfig,
-    RateLimitEvent,
-    ResultMessage,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app_logging.config import get_logger
+from clients.agent_session import AgentSession
+from clients.agent_types import TurnPayload
 from clients.claude_agent import TrackerSdkClient, build_claude_agent_options
 from clients.cliproxy import open_cliproxy_client
+from clients.host_tools import create_sdk_mcp_server, tool
 from db.models.enums import LlmAccountStatus, NodeLogStatus, ReasoningEffort
 from db.models.llm import LlmAccount
 from db.models.logs import NodeLog
@@ -421,6 +421,7 @@ async def ci_agent_route(owner_id: uuid.UUID, *, run_id: uuid.UUID | None = None
                     return TurnRoute(
                         account_id=account.id,
                         prefix=account.cliproxy_prefix,
+                        provider=account.provider,
                         model=owner.ci_agent_model,
                         effort=ReasoningEffort(owner.ci_agent_effort),
                         provider_effort=provider_effort(
@@ -572,7 +573,8 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
     invoked = False
     monitor = None
     deferred = False
-    result_message: ResultMessage | None = None
+    result_message: TurnPayload | None = None
+    turn: asyncio.Task[Any] | None = None
     account_error: str | None = None
 
     async def monitor_agent() -> None:
@@ -585,8 +587,10 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
                     await redis.expire(reservation_key(task.created_by, run_id), CI_KEY_TTL_SECONDS)
                     next_heartbeat = now + CI_AGENT_HEARTBEAT_SECONDS
                 await asyncio.sleep(CI_GATE_POLL_SECONDS)
-                if await cancelled(run_id) and client is not None:
-                    await client.interrupt()
+                if await cancelled(run_id) and client is not None and turn is not None:
+                    turn.cancel()
+                    await asyncio.gather(turn, return_exceptions=True)
+                    await client.abort_turn()
                     return
 
     try:
@@ -681,32 +685,30 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
             options.tools = []
             options.allowed_tools = ["mcp__tracker-tests__execute"]
             options.max_turns = CI_AGENT_MAX_TURNS
-            client = TrackerSdkClient(options=options, prompt_texts=prompt_texts)
+
+            async def rate_limit(info: RateLimitInfo) -> None:
+                if info.status != "rejected":
+                    return
+                reset = datetime.fromtimestamp(info.resets_at, tz=UTC) if info.resets_at else None
+                async with async_session_factory() as db:
+                    await mark_account_rate_limited(db, route.account_id, resets_at=reset)
+
+            client = AgentSession(
+                client=TrackerSdkClient(options=options, prompt_texts=prompt_texts),
+                on_rate_limit=rate_limit,
+            )
             async with asyncio.timeout(
                 run.profile["timeout_seconds"] + CI_AGENT_SHUTDOWN_TIMEOUT_SECONDS
             ):
                 await client.connect()
-                await client.query(prompt_text("message.ci_agent", prompt_texts))
-                async for message in client.receive_response():
-                    if (
-                        isinstance(message, RateLimitEvent)
-                        and message.rate_limit_info.status == "rejected"
-                    ):
-                        info = message.rate_limit_info
-                        reset = (
-                            datetime.fromtimestamp(info.resets_at, tz=UTC)
-                            if info.resets_at
-                            else None
-                        )
-                        async with async_session_factory() as db:
-                            await mark_account_rate_limited(db, route.account_id, resets_at=reset)
-                    if isinstance(message, AssistantMessage):
-                        account_error = message.error or account_error
-                    if isinstance(message, ResultMessage):
-                        result_message = message
-                    if await cancelled(run_id):
-                        await client.interrupt()
-                        break
+                turn = asyncio.create_task(
+                    client.send_and_collect_text(
+                        prompt_text("message.ci_agent", prompt_texts), route=route
+                    )
+                )
+                result = await turn
+                result_message = result.result
+                account_error = result.assistant_error
             if (
                 (result_message is None or result_message.is_error)
                 and account_error in ("rate_limit", "authentication_failed")
@@ -774,6 +776,9 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
             except Exception:
                 logger.exception("ci_agent_monitor_failed", run_id=str(run_id))
         if client is not None:
+            if turn is not None and turn.cancelled():
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await client.abort_turn()
             with contextlib.suppress(Exception):
                 await client.disconnect()
         if not deferred:

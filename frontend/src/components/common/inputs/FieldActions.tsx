@@ -21,7 +21,7 @@ export function FieldActions({ children, actions, resizePosition, matchActionsHe
     return () => observer?.disconnect();
   }, [matchActionsHeight, actions]);
   return <div style={matchActionsHeight ? { "--field-actions-height": `${actionHeight ?? 64}px` } as CSSProperties : undefined} className="@container flex min-h-0 min-w-0 flex-1 flex-col">
-    <div className="flex min-w-0 flex-1 items-end gap-2">
+    <div className={cn("flex min-w-0 flex-1 gap-2", resizePosition === "top" ? "items-end" : "items-start")}>
       <div className={cn("min-w-0 flex-1", resizePosition === "top" && "self-end", matchActionsHeight && "[&_textarea]:h-[max(var(--field-actions-height),var(--field-min-height,0px))]")}>{children}</div>
       <div ref={actionColumn} className="flex shrink-0 flex-col gap-2">{actions}</div>
     </div>

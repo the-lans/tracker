@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import EnvVariableScope, NodeType
 from db.models.env_vars import EnvVariable, TaskEnvVariable
 from services.crypto import encrypt
@@ -112,7 +112,7 @@ class TestNodeLog:
         await run_pipeline(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(client),
+            claude_session=ClaudeCodeSession(client=client),
             repos_path=tmp_path,
         )
 

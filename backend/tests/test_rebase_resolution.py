@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import (
     MergeStatus,
     NodeLogStatus,
@@ -114,7 +114,7 @@ async def test_agent_resolving_conflict_unblocks_task(
     resolved = await resolve_rebase_conflict(
         db_session,
         task=task,
-        claude_session=ClaudeCodeSession(fake),
+        claude_session=ClaudeCodeSession(client=fake),
         workspace=workspace,
     )
 
@@ -139,7 +139,7 @@ async def test_unresolved_conflict_reports_failure(
     resolved = await resolve_rebase_conflict(
         db_session,
         task=task,
-        claude_session=ClaudeCodeSession(fake),
+        claude_session=ClaudeCodeSession(client=fake),
         workspace=workspace,
     )
 
@@ -159,7 +159,7 @@ async def test_branch_already_on_base_needs_no_agent(
     resolved = await resolve_rebase_conflict(
         db_session,
         task=task,
-        claude_session=ClaudeCodeSession(fake),
+        claude_session=ClaudeCodeSession(client=fake),
         workspace=workspace,
     )
 
@@ -190,7 +190,7 @@ class TestConflictMarks:
         resolved = await resolve_rebase_conflict(
             db_session,
             task=task,
-            claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),
+            claude_session=ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[])),
             workspace=workspace,
         )
 

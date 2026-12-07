@@ -1,0 +1,58 @@
+[
+  {
+    "kind": "tool_started",
+    "text": null,
+    "call_id": "call_LxNi3iWR5bORwWFsZ06JULz0",
+    "tool": "Skill",
+    "status": null
+  },
+  {
+    "kind": "tool_finished",
+    "text": null,
+    "call_id": "call_LxNi3iWR5bORwWFsZ06JULz0",
+    "tool": null,
+    "status": "completed"
+  },
+  {
+    "kind": "tool_started",
+    "text": null,
+    "call_id": "call_3tac4hgjhjwI5ZfZ6j7e4sED",
+    "tool": "Bash",
+    "status": null
+  },
+  {
+    "kind": "tool_finished",
+    "text": null,
+    "call_id": "call_3tac4hgjhjwI5ZfZ6j7e4sED",
+    "tool": null,
+    "status": "completed"
+  },
+  {
+    "kind": "text_delta",
+    "text": "COMMON",
+    "call_id": null,
+    "tool": null,
+    "status": null
+  },
+  {
+    "kind": "text_delta",
+    "text": "_OK",
+    "call_id": null,
+    "tool": null,
+    "status": null
+  },
+  {
+    "kind": "final",
+    "text": "COMMON_OK",
+    "call_id": null,
+    "tool": null,
+    "status": null
+  },
+  {
+    "kind": "turn_finished",
+    "text": null,
+    "call_id": null,
+    "tool": null,
+    "status": "completed"
+  }
+]

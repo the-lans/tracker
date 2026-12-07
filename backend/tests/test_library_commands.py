@@ -14,7 +14,7 @@ from httpx import AsyncClient
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession
+from clients.agent_session import AgentSession as ClaudeCodeSession
 from db.models.enums import EnvVariableScope, NodeLogStatus, NodeType, ScriptLanguage, TaskStatus
 from db.models.env_vars import EnvVariable
 from db.models.logs import NodeLog
@@ -295,7 +295,7 @@ class TestCommandExecution:
         count = await process_manual_queue_once(
             db_session,
             task=command_task,
-            claude_session=ClaudeCodeSession(fake),
+            claude_session=ClaudeCodeSession(client=fake),
             repos_path=tmp_path,
             redis_client=redis_client,
         )
@@ -495,7 +495,7 @@ class TestCommandExecution:
         await process_manual_queue_once(
             db_session,
             task=command_task,
-            claude_session=ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[])),
+            claude_session=ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[])),
             repos_path=repos_path,
             redis_client=redis_client,
         )

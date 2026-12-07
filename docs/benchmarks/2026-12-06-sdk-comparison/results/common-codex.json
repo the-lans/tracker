@@ -1,0 +1,44 @@
+[
+  {
+    "kind": "tool_started",
+    "text": null,
+    "call_id": "exec-9fa4cd2f-90cf-4638-b1ff-48fbb403598a",
+    "tool": "commandExecution",
+    "status": "inProgress"
+  },
+  {
+    "kind": "tool_finished",
+    "text": null,
+    "call_id": "exec-9fa4cd2f-90cf-4638-b1ff-48fbb403598a",
+    "tool": "commandExecution",
+    "status": "completed"
+  },
+  {
+    "kind": "text_delta",
+    "text": "COMMON",
+    "call_id": null,
+    "tool": null,
+    "status": null
+  },
+  {
+    "kind": "text_delta",
+    "text": "_OK",
+    "call_id": null,
+    "tool": null,
+    "status": null
+  },
+  {
+    "kind": "final",
+    "text": "COMMON_OK",
+    "call_id": null,
+    "tool": null,
+    "status": null
+  },
+  {
+    "kind": "turn_finished",
+    "text": null,
+    "call_id": null,
+    "tool": null,
+    "status": "completed"
+  }
+]

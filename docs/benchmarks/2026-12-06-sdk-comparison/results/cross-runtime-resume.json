@@ -1,0 +1,4 @@
+{
+  "exception": "InvalidRequestError",
+  "message": "JSON-RPC error -32600: no rollout found for thread id 476bf160-4c91-494d-bb74-b5386ca39dfe"
+}

@@ -1,0 +1,5 @@
+{
+  "container_stopped": true,
+  "wait_seconds_after_stop": 16,
+  "marker_exists": false
+}

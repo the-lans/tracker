@@ -65,11 +65,25 @@ _CPU_LIMIT = "2.0"
 # Пользователю воркера в контейнере может не найтись записи в /etc/passwd,
 # а CLI пишет в домашний каталог.
 _CONTAINER_HOME = "/tmp"
+_KUBERNETES_DIR_ENV = "TRACKER_SESSION_KUBERNETES_DIR"
+_KUBECONFIG_ENV = "KUBECONFIG"
+_KUBECONFIG_PATH = "/opt/tracker-kubernetes/config"
+
+
+def kubernetes_env() -> dict[str, str]:
+    """
+    Путь в контейнере; служит также признаком доступа для инструкций модели.
+    """
+    if not os.environ.get(_KUBERNETES_DIR_ENV):
+        return {}
+    return {_KUBECONFIG_ENV: _KUBECONFIG_PATH}
 
 
 def kubernetes_args() -> list[str]:
-    """Необязательные доступы к кластерам: файлы хоста, только для чтения."""
-    directory = os.environ.get("TRACKER_SESSION_KUBERNETES_DIR", "")
+    """
+    Необязательные доступы к кластерам: файлы хоста, только для чтения.
+    """
+    directory = os.environ.get(_KUBERNETES_DIR_ENV, "")
     if not directory:
         return []
     root = Path(directory)
@@ -79,9 +93,8 @@ def kubernetes_args() -> list[str]:
         "--mount",
         f"type=bind,src={root / 'kubectl'},dst=/usr/local/bin/kubectl,readonly",
         "--mount",
-        f"type=bind,src={root / 'config'},dst=/opt/tracker-kubernetes/config,readonly",
-        "-e",
-        "KUBECONFIG=/opt/tracker-kubernetes/config",
+        f"type=bind,src={root / 'config'},dst={_KUBECONFIG_PATH},readonly",
+        *_env_args(kubernetes_env()),
     ]
 
 
@@ -176,6 +189,7 @@ async def build_session_cli_env(
     }
     return {
         **(twg_environment or {}),
+        **kubernetes_env(),
         SESSION_DOCKER_SPEC_ENV: json.dumps(spec),
         "ANTHROPIC_BASE_URL": os.environ.get(LLM_GATEWAY_URL_ENV, DEFAULT_LLM_GATEWAY_URL),
         "ANTHROPIC_AUTH_TOKEN": session_token,

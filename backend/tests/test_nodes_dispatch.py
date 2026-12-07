@@ -14,7 +14,8 @@ from claude_agent_sdk import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from clients.claude_agent import ClaudeCodeSession, UserWaitClock
+from clients.agent_session import AgentSession as ClaudeCodeSession
+from clients.claude_agent import UserWaitClock
 from db.models.enums import (
     NodeLogStatus,
     NodeLogTriggerType,
@@ -150,7 +151,7 @@ async def test_resolve_node_prompt_raises_when_plain_prompt_missing_template(
 
 async def test_execute_llm_node_returns_success_outcome() -> None:
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await execute_llm_node(session, "hi")
 
@@ -160,7 +161,7 @@ async def test_execute_llm_node_returns_success_outcome() -> None:
 
 async def test_execute_llm_node_returns_failure_outcome_on_error_result() -> None:
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message(is_error=True)]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await execute_llm_node(session, "hi")
 
@@ -170,7 +171,7 @@ async def test_execute_llm_node_returns_failure_outcome_on_error_result() -> Non
 
 async def test_execute_llm_node_with_timeout_succeeds_within_budget() -> None:
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await execute_llm_node_with_timeout(
         session,
@@ -183,7 +184,7 @@ async def test_execute_llm_node_with_timeout_succeeds_within_budget() -> None:
 
 async def test_execute_llm_node_with_timeout_interrupts_and_fails_on_timeout() -> None:
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await execute_llm_node_with_timeout(session, "hi", timeout_seconds=0.001)
 
@@ -260,7 +261,7 @@ async def test_execute_node_dispatches_script_type_to_docker(tmp_path: Path) -> 
         is_library_item=True,
         is_archived=False,
     )
-    session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[]))
+    session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[]))
 
     outcome = await execute_node(
         node,
@@ -283,7 +284,7 @@ async def test_execute_node_raises_when_llm_node_has_no_prompt(tmp_path: Path) -
         is_library_item=True,
         is_archived=False,
     )
-    session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[]))
+    session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[]))
 
     with pytest.raises(ValueError, match="prompt"):
         await execute_node(
@@ -350,7 +351,7 @@ class TestPlanAcceptedMode:
         )
 
         outcome = await execute_plan_prompt_node(
-            ClaudeCodeSession(fake),
+            ClaudeCodeSession(client=fake),
             "составь план",
             db_session=db_session,
             node_log_id=node_log.id,
@@ -365,7 +366,7 @@ class TestPlanAcceptedMode:
         fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
 
         await execute_plan_prompt_node(
-            ClaudeCodeSession(fake),
+            ClaudeCodeSession(client=fake),
             "составь план",
             db_session=db_session,
             node_log_id=node_log.id,
@@ -380,7 +381,7 @@ async def test_execute_plan_prompt_node_fails_when_plan_never_accepted(
 ) -> None:
     _task, node_log = await _make_task_with_node_log(db_session)
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await execute_plan_prompt_node(
         session,
@@ -397,7 +398,7 @@ async def test_execute_plan_prompt_node_fails_when_plan_never_accepted(
 async def test_execute_plan_prompt_node_propagates_llm_error(db_session: AsyncSession) -> None:
     _task, node_log = await _make_task_with_node_log(db_session)
     fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message(is_error=True)]])
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await execute_plan_prompt_node(
         session,
@@ -433,7 +434,7 @@ async def test_execute_node_dispatches_plan_prompt_type(
         messages_per_query=[[make_result_message()], [make_result_message()]],
         on_query=_accept_plan,
     )
-    session = ClaudeCodeSession(fake)
+    session = ClaudeCodeSession(client=fake)
 
     outcome = await execute_node(
         node,
@@ -460,7 +461,7 @@ async def test_execute_node_plan_prompt_requires_db_session_and_node_log_id(
         is_library_item=False,
         is_archived=False,
     )
-    session = ClaudeCodeSession(FakeClaudeAgentClient(messages_per_query=[]))
+    session = ClaudeCodeSession(client=FakeClaudeAgentClient(messages_per_query=[]))
 
     with pytest.raises(ValueError, match="db_session"):
         await execute_node(
@@ -525,7 +526,7 @@ class TestTimeoutExcludesUserWait:
     async def test_outcome(self, user_wait_seconds: float, success: bool) -> None:
         fake = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
         fake.message_delay_seconds = 0.6
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
 
         async def user_decides() -> None:
             session.user_wait_clock.begin()
@@ -554,7 +555,7 @@ class TestTimeoutCountsFromLastActivity:
         # Ход идёт ~1,2 с, но события приходят каждые 0,2 с — таймаут 0,5 с не срабатывает.
         fake = FakeClaudeAgentClient(messages_per_query=[self._chatty_turn(5)])
         fake.message_delay_seconds = 0.2
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
 
         outcome = await execute_llm_node_with_timeout(session, "hi", timeout_seconds=0.5)
 
@@ -564,7 +565,7 @@ class TestTimeoutCountsFromLastActivity:
     async def test_silence_after_activity_interrupts(self) -> None:
         fake = FakeClaudeAgentClient(messages_per_query=[self._chatty_turn(3)])
         fake.message_delays = {0: 0.05, 1: 0.05, 2: 0.05, 3: 1.0}
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
 
         outcome = await execute_llm_node_with_timeout(session, "hi", timeout_seconds=0.4)
 
@@ -591,7 +592,7 @@ class TestTimeoutCountsFromLastActivity:
             )
         fake = FakeClaudeAgentClient(messages_per_query=[[*tool_turn, make_result_message()]])
         fake.message_delay_seconds = 0.15
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
 
         outcome = await execute_llm_node_with_timeout(session, "hi", timeout_seconds=0.4)
 
@@ -601,7 +602,7 @@ class TestTimeoutCountsFromLastActivity:
     async def test_user_wait_after_activity_is_still_excluded(self) -> None:
         fake = FakeClaudeAgentClient(messages_per_query=[self._chatty_turn(1)])
         fake.message_delays = {0: 0.05, 1: 0.7}
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
 
         async def user_decides() -> None:
             await asyncio.sleep(0.1)
@@ -619,7 +620,7 @@ class TestTimeoutCountsFromLastActivity:
         fake = FakeClaudeAgentClient(
             messages_per_query=[[make_result_message()], [make_result_message()]],
         )
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
         await execute_llm_node_with_timeout(session, "первый", timeout_seconds=5)
         await asyncio.sleep(0.3)
         fake.message_delay_seconds = 1.0
@@ -671,7 +672,7 @@ class TestPartialReply:
         )
         # Часть ответа пришла сразу, затем модель замолчала дольше таймаута.
         fake.message_delays = {0: 0.01, 1: 0.8}
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
 
         outcome = await execute_llm_node_with_timeout(session, "hi", timeout_seconds=0.4)
 
@@ -688,7 +689,7 @@ class TestPartialReply:
                 ],
             ],
         )
-        session = ClaudeCodeSession(fake)
+        session = ClaudeCodeSession(client=fake)
 
         outcome = await execute_llm_node_with_timeout(session, "hi", timeout_seconds=5)
 
@@ -808,7 +809,7 @@ class TestTurnAccount:
     ) -> None:
         router = FakeTurnRouter()
         session = ClaudeCodeSession(
-            FakeClaudeAgentClient(messages_per_query=[[make_result_message()]]),
+            client=FakeClaudeAgentClient(messages_per_query=[[make_result_message()]]),
             router=router,
         )
 
@@ -825,7 +826,7 @@ class TestTurnAccount:
 
     async def test_no_account_is_transient_failure(self) -> None:
         client = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
-        session = ClaudeCodeSession(client, router=FakeTurnRouter(available=False))
+        session = ClaudeCodeSession(client=client, router=FakeTurnRouter(available=False))
 
         outcome = await execute_llm_node(session, "go")
 
@@ -848,7 +849,7 @@ class TestTurnAccount:
             make_result_message(is_error=True),
         ]
         session = ClaudeCodeSession(
-            FakeClaudeAgentClient(messages_per_query=[messages]),
+            client=FakeClaudeAgentClient(messages_per_query=[messages]),
             router=FakeTurnRouter(transient=account_transient),
         )
 
@@ -861,7 +862,7 @@ class TestTurnAccount:
     async def test_boundary_routed(self, boundary: bool) -> None:
         router = FakeTurnRouter()
         session = ClaudeCodeSession(
-            FakeClaudeAgentClient(messages_per_query=[[make_result_message()]]),
+            client=FakeClaudeAgentClient(messages_per_query=[[make_result_message()]]),
             router=router,
         )
 
@@ -877,7 +878,7 @@ class TestTurnAccount:
     async def test_timeout_keeps_route(self) -> None:
         client = FakeClaudeAgentClient(messages_per_query=[[make_result_message()]])
         client.message_delay_seconds = 1.0
-        session = ClaudeCodeSession(client, router=FakeTurnRouter())
+        session = ClaudeCodeSession(client=client, router=FakeTurnRouter())
 
         outcome = await execute_llm_node_with_timeout(session, "go", timeout_seconds=0.05)
 

@@ -50,6 +50,7 @@ from claude_agent_sdk import (
 )
 
 from app_logging.config import get_logger
+from clients.agent_timing import UserWaitClock as UserWaitClock
 from prompts.catalog import PromptTexts, prompt_text
 from services import agent_metrics
 from services.activity_status import activity_status
@@ -158,6 +159,8 @@ class TurnRouter(Protocol):
         has_history: bool,
     ) -> TurnPlan: ...
 
+    async def prepare_handoff(self, route: TurnRoute) -> None: ...
+
     async def finish_compaction(self, plan: TurnPlan, *, succeeded: bool) -> None: ...
 
     async def report_error(self, route: TurnRoute, assistant_error: str | None) -> bool | None: ...
@@ -220,6 +223,8 @@ class TrackerSdkClient(ClaudeSDKClient):
         self, *, options: ClaudeAgentOptions, prompt_texts: PromptTexts | None = None
     ) -> None:
         super().__init__(options=options)
+        self.runtime_options = options
+        self.handoff_context = ""
         self.prompt_texts = dict(prompt_texts or {})
 
     async def inject_message(self, text: str, message_id: str) -> None:
@@ -308,6 +313,7 @@ def build_claude_agent_options(
         prompt_text(key, prompt_texts)
         for key, enabled in (
             ("system.knowledge", "tracker-knowledge" in mcp_servers),
+            ("system.kubernetes", bool(cli_env and cli_env.get("KUBECONFIG"))),
             ("system.twg", load_twg),
             ("system.git", "tracker-git" in mcp_servers),
             ("system.tests", "tracker-tests" in mcp_servers),
@@ -438,37 +444,6 @@ class PublicationGuard(Protocol):
     def tool_started(self, call_id: str, name: str, args: dict[str, Any]) -> None: ...
 
     def tool_finished(self, call_id: str, *, error: bool, content: Any) -> None: ...
-
-
-class UserWaitClock:
-    """
-    Раздел 7.3: таймаут ноды ограничивает ожидание ответа LLM, а не решения
-    пользователя — время, пока ход ждёт ответа в виджете выбора (9.6), в него
-    не входит. Не входит и служебный ход сжатия контекста (раздел 19.7): у
-    него свой предел `COMPACT_TIMEOUT_SECONDS`.
-    """
-
-    def __init__(self, now: Callable[[], float] = time.monotonic) -> None:
-        self._now = now
-        self._waited = 0.0
-        self._started: float | None = None
-
-    def begin(self) -> None:
-        if self._started is None:
-            self._started = self._now()
-
-    def end(self) -> None:
-        if self._started is not None:
-            self._waited += self._now() - self._started
-            self._started = None
-
-    def is_waiting(self) -> bool:
-        return self._started is not None
-
-    def waited_seconds(self) -> float:
-        """Сколько всего ход ждал пользователя, включая идущее сейчас ожидание."""
-        current = self._now() - self._started if self._started is not None else 0.0
-        return self._waited + current
 
 
 class ClaudeCodeSession:

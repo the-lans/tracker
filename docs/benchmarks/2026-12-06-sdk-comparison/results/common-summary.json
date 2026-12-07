@@ -1,0 +1,12 @@
+[
+  {
+    "runtime": "codex",
+    "events": 6,
+    "checks": "passed"
+  },
+  {
+    "runtime": "claude",
+    "events": 8,
+    "checks": "passed"
+  }
+]

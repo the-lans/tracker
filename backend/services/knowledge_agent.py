@@ -10,10 +10,10 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
-from claude_agent_sdk import create_sdk_mcp_server, tool
 from claude_agent_sdk.types import McpSdkServerConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from clients.host_tools import create_sdk_mcp_server, tool
 from db.models.knowledge import KnowledgeEntry
 from db.models.tasks import Task
 from db.models.users import User
@@ -37,7 +37,7 @@ class KnowledgeAgentTools:
         self,
         *,
         user: User,
-        task_id: uuid.UUID,
+        task_id: uuid.UUID | None,
         sections: list[KnowledgeSectionSnapshot],
         session_factory: SessionFactory,
     ) -> None:
@@ -164,10 +164,23 @@ async def build_knowledge_tools(
     user = await queries.owner(db, task.created_by)
     if user is None:
         raise NotFoundError("Автор задачи не найден")
+    return await build_user_knowledge_tools(
+        db, user=user, task_id=task.id, sections=sections, session_factory=session_factory
+    )
+
+
+async def build_user_knowledge_tools(
+    db: AsyncSession,
+    *,
+    user: User,
+    task_id: uuid.UUID | None = None,
+    sections: list[KnowledgeSectionSnapshot] | None = None,
+    session_factory: SessionFactory | None = None,
+) -> McpSdkServerConfig:
     snapshot = sections if sections is not None else await section_snapshot(db, user=user)
     agent = KnowledgeAgentTools(
         user=user,
-        task_id=task.id,
+        task_id=task_id,
         sections=snapshot,
         session_factory=session_factory or async_session_factory,
     )

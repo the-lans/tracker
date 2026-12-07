@@ -43,6 +43,10 @@ class TestChatMounts:
             chat_id=chat_id,
             repositories=[RepositoryVersion(uuid.uuid4(), "service", "abc123")],
             session_token="test-only-token",
+            knowledge_mounts=[
+                "--mount",
+                "type=bind,src=/test/knowledge,dst=/workspace/knowledge/shared,readonly",
+            ],
         )
         # До запуска Docker SDK создаёт процесс-обёртку на воркере с этим cwd.
         process = await asyncio.create_subprocess_exec(
@@ -59,6 +63,7 @@ class TestChatMounts:
         mounts = [args[i + 1] for i, value in enumerate(args) if value == "--mount"]
         code = next(value for value in mounts if f"dst={cwd}/repositories/service" in value)
         assert code.endswith(",readonly")
+        assert "type=bind,src=/test/knowledge,dst=/workspace/knowledge/shared,readonly" in mounts
         assert str((shared / "service").resolve()) in code
         assert all("/repositories/other" not in value for value in mounts)
         assert any(f"dst={cwd},readonly" in value for value in mounts)
@@ -78,6 +83,18 @@ class TestChatMounts:
         )
         assert isinstance(allowed, PermissionResultAllow)
         assert isinstance(denied, PermissionResultDeny)
+        assert isinstance(
+            await callback(
+                "Write",
+                {"file_path": "/workspace/knowledge/shared/rules.md"},
+                ToolPermissionContext(),
+            ),
+            PermissionResultDeny,
+        )
+        assert isinstance(
+            await callback("mcp__tracker-knowledge__write", {}, ToolPermissionContext()),
+            PermissionResultAllow,
+        )
 
 
 class TestChatKubernetes:
@@ -97,6 +114,7 @@ class TestChatKubernetes:
         args = json.loads(env[SESSION_DOCKER_SPEC_ENV])["docker_args"]
         assert "type=bind,src=/host/kubernetes/kubectl,dst=/usr/local/bin/kubectl,readonly" in args
         assert "KUBECONFIG=/opt/tracker-kubernetes/config" in args
+        assert env["KUBECONFIG"] == "/opt/tracker-kubernetes/config"
         callback = output_permission(tmp_path / "output", tmp_path)
         assert isinstance(
             await callback("Bash", {"command": "kubectl get pods"}, ToolPermissionContext()),
