@@ -100,6 +100,7 @@ export function prepareDescriptionHtml(
     FORBID_TAGS: FORBIDDEN_TAGS,
     FORBID_ATTR: FORBIDDEN_ATTRIBUTES,
   });
+  if (fragment === null) return document.createDocumentFragment();
   fragment
     .querySelectorAll(IMAGE_SELECTOR)
     .forEach((image) => bindImage(image, artifacts));
