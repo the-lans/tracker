@@ -7,15 +7,18 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import tempfile
 import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
-from claude_agent_sdk import ClaudeAgentOptions
+from claude_agent_sdk import ClaudeAgentOptions, PermissionResultDeny
 
 from clients.agent_client import AgentClient, ClientCallbacks
 from clients.agent_permissions import ToolDecision
@@ -33,9 +36,10 @@ from clients.claude_agent import TrackerSdkClient
 from clients.codex_agent import CodexRuntime, CodexRuntimeConfig
 from clients.codex_client import CodexClient
 from clients.codex_prompts import expand_command, workspace_instructions
-from clients.host_tools import HostTool
+from clients.host_tools import HostTool, create_sdk_mcp_server
 from clients.runtime_factory import RuntimeFactory
 from db.models.enums import ReasoningEffort
+from prompts.agent import PLAN_ACCEPTED_MESSAGE, PLAN_REVISE_DENIED
 from services.chat_generation import output_permission
 from services.git_agent import GitPublicationGuard
 from services.llm_routing import TurnPlan, TurnRoute
@@ -253,6 +257,70 @@ class TestSessionRecovery:
         options.fork_session = False
         parent = AgentSession(client=TrackerSdkClient(options=options))
         assert parent.session_id == "parent"
+
+
+class TestChatKnowledgeUpgrade:
+    @pytest.mark.parametrize("failed", [False, True])
+    async def test_old_codex_session_gets_tools_with_context_handoff(
+        self, tmp_path: Path, route: TurnRoute, monkeypatch: pytest.MonkeyPatch, failed: bool
+    ) -> None:
+        checkpoint = tmp_path / "tracker-session.json"
+        checkpoint.write_text(
+            json.dumps(
+                {
+                    "requested": "codex:old",
+                    "active": "codex:old",
+                    "context": "Сохранённая история",
+                }
+            )
+        )
+        options = ClaudeAgentOptions(
+            resume="codex:old",
+            cwd=str(tmp_path),
+            env={"CLAUDE_CONFIG_DIR": str(tmp_path)},
+            mcp_servers={
+                "tracker-knowledge": create_sdk_mcp_server(
+                    name="tracker-knowledge", tools=[HostTool("write", "Save", {}, AsyncMock())]
+                )
+            },
+        )
+        session = AgentSession(
+            client=TrackerSdkClient(options=options),
+            handoff_context="История чата",
+            required_mcp_servers=("tracker-knowledge",),
+        )
+        old = create_autospec(AgentClient, instance=True)
+        old.session_ref = SessionRef("codex", "old")
+        target = create_autospec(AgentClient, instance=True)
+        target.session_ref = SessionRef("codex", "new")
+        summary = TurnResult("Сводка", TurnPayload(session_id="codex:new", is_error=failed))
+        target.run.side_effect = [
+            summary,
+            TurnResult("Сохранено", TurnPayload(session_id="codex:new")),
+        ]
+        session._client = old
+        factory = Mock(return_value=target)
+        monkeypatch.setattr(session._factory, "create", factory)
+        result = await session.send_and_collect_text("Сохрани правило", route=route)
+        factory.assert_called_once_with("codex")
+        assert "Сохранённая история" in target.run.call_args_list[0].args[0]
+        if failed:
+            assert result.is_error and session._needs_tools_refresh
+            old.disconnect.assert_not_awaited()
+            assert json.loads(checkpoint.read_text())["active"] == "codex:old"
+            return
+        assert result.text == "Сохранено" and not session._needs_tools_refresh
+        assert target.run.call_args_list[1].args[0] == "Сохрани правило"
+        target.compact.assert_not_awaited()
+        old.disconnect.assert_awaited_once()
+        saved = json.loads(checkpoint.read_text())
+        assert saved["mcp_servers"] == ["tracker-knowledge"]
+        assert saved["active"] == "codex:new"
+        options.resume = "codex:new"
+        resumed = AgentSession(
+            client=TrackerSdkClient(options=options), required_mcp_servers=("tracker-knowledge",)
+        )
+        assert not resumed._needs_tools_refresh
 
 
 class TestCodexResults:
@@ -481,3 +549,186 @@ def test_instruction_replacement(
     with pytest.raises(AgentError, match="безопасно"):
         expand_command("/review", root)
     assert replaced
+
+
+class TestCodexMcpHeaders:
+    async def test_real_cli_preserves_authorization_and_isolation_header_names(
+        self, config: CodexRuntimeConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # AF_UNIX на macOS ограничивает длину пути сокета политики.
+        with tempfile.TemporaryDirectory(prefix="tracker-mcp-", dir="/tmp") as directory:
+            config.config_dir = Path(directory)
+            config.env = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}
+            config.mcp_servers = {
+                "qa-probe": {
+                    "type": "http",
+                    "url": "http://127.0.0.1:1/mcp",
+                    "headers": {
+                        "Authorization": "Bearer test-only-127",
+                        "X-Api-Key": "test-key-127",
+                        "X-Tracker-Isolation-Path": "/workspace/task/.mcp/qa-probe",
+                    },
+                },
+            }
+            sdk = Mock()
+            monkeypatch.setattr("clients.codex_agent.CodexSdkClient", sdk)
+            runtime = CodexRuntime(config)
+            try:
+                await runtime.connect()
+                settings = sdk.call_args.args[0]
+                args = ["codex"]
+                for override in settings.config_overrides:
+                    args.extend(["-c", override])
+                    assert "test-only-127" not in override and "test-key-127" not in override
+                args.extend(["mcp", "get", "qa-probe", "--json"])
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    args,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "CODEX_HOME": settings.env["CODEX_HOME"]},
+                )
+                transport = json.loads(result.stdout)["transport"]
+                mapped = transport["env_http_headers"]
+                assert set(mapped) == {"Authorization", "X-Api-Key", "X-Tracker-Isolation-Path"}
+                assert settings.env[mapped["Authorization"]] == "Bearer test-only-127"
+                assert settings.env[mapped["X-Api-Key"]] == "test-key-127"
+                assert settings.env[mapped["X-Tracker-Isolation-Path"]] == (
+                    "/workspace/task/.mcp/qa-probe"
+                )
+            finally:
+                await runtime.close()
+
+
+class TestCodexToolNames:
+    @pytest.mark.parametrize("accepted", [True, False])
+    async def test_plan_decision_is_not_a_tool_failure(self, accepted: bool) -> None:
+        message = PLAN_ACCEPTED_MESSAGE if accepted else PLAN_REVISE_DENIED
+        callback = AsyncMock(return_value=PermissionResultDeny(message=message, interrupt=accepted))
+        factory = RuntimeFactory(
+            TrackerSdkClient(options=ClaudeAgentOptions(can_use_tool=callback)), ClientCallbacks()
+        )
+        result = await factory._tracker_tools()["tracker_submit_plan"].handler({"plan": "План"})
+        assert result["is_error"] is not accepted
+        assert result["content"] == [{"type": "text", "text": message}]
+        assert callback.call_args.args[0] == "ExitPlanMode"
+
+    async def test_real_cli_accepts_tracker_tools(self) -> None:
+        # Реальный App Server проверяет dynamicTools при thread/start, без хода модели.
+        with tempfile.TemporaryDirectory(prefix="tracker-codex-", dir="/tmp") as directory:
+            config = CodexRuntimeConfig(
+                cwd=directory,
+                config_dir=Path(directory),
+                cli_path=None,
+                env={
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
+                    "ANTHROPIC_AUTH_TOKEN": "test",
+                },
+                authorize=AsyncMock(return_value=ToolDecision(True)),
+                host_tools={
+                    "mcp__tracker-tests__profiles": HostTool(
+                        "profiles", "Профили", {}, AsyncMock()
+                    ),
+                    "mcp__tracker-git__push": HostTool("push", "Push", {}, AsyncMock()),
+                },
+            )
+            runtime = CodexRuntime(config)
+            try:
+                async with asyncio.timeout(30):
+                    await runtime.open_thread(model="test-model")
+                assert runtime.native_id
+            finally:
+                await runtime.close()
+
+    async def test_native_registration_and_dispatch(
+        self, config: CodexRuntimeConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        name = "mcp__tracker-tests__profiles"
+        handler = AsyncMock(return_value={"content": [{"type": "text", "text": "готово"}]})
+        config.host_tools[name] = HostTool("profiles", "Профили", {}, handler)
+        config.instructions = f"Вызови {name}"
+        authorize = AsyncMock(return_value=ToolDecision(True))
+        config.authorize = authorize
+        runtime = CodexRuntime(config)
+        native = Mock()
+        native.thread_start.return_value = Mock(thread=Mock(id="native"))
+        runtime._client = native
+        monkeypatch.setattr(runtime, "connect", AsyncMock())
+
+        await runtime.open_thread(model="test")
+        options = native.thread_start.call_args.args[0]
+        wire = options["dynamicTools"][0]["name"]
+        assert wire == "tracker_mcp__tracker-tests__profiles"
+        assert not wire.startswith("mcp__")
+        assert options["developerInstructions"].startswith(f"Вызови {wire}")
+        assert f"{name} -> {wire}" in options["developerInstructions"]
+        assert runtime._wire_text(f"{name} {name}_other") == f"{wire} {name}_other"
+        assert (await runtime._authorize_hook(wire, {})).allow
+        response = await runtime._handle_request("item/tool/call", {"tool": wire, "arguments": {}})
+        assert response["success"]
+        authorize.assert_awaited_once_with(name, {})
+        handler.assert_awaited_once_with({})
+
+        async def stream(turn_id: str) -> AsyncIterator[AgentEvent]:
+            yield AgentEvent(kind="turn/completed", turn_id=turn_id, event_id="done", payload={})
+
+        native.turn_start.return_value = Mock(turn=Mock(id="turn"))
+        monkeypatch.setattr(runtime, "_stream", stream)
+        async for _ in runtime.events(f"Вызови {name}", model="test", effort="low", mode=None):
+            pass
+        assert native.turn_start.call_args.args[1] == [{"type": "text", "text": f"Вызови {name}"}]
+
+    async def test_alias_does_not_bypass_denial(self, config: CodexRuntimeConfig) -> None:
+        handler = AsyncMock()
+        config.host_tools["mcp__tracker-git__push"] = HostTool("push", "Push", {}, handler)
+        config.authorize = AsyncMock(return_value=ToolDecision(False, "Запрещено"))
+        runtime = CodexRuntime(config)
+        response = await runtime._handle_request(
+            "item/tool/call", {"tool": "tracker_mcp__tracker-git__push", "arguments": {}}
+        )
+        assert not response["success"]
+        config.authorize.assert_awaited_once_with("mcp__tracker-git__push", {})
+        handler.assert_not_awaited()
+
+    async def test_activity_keeps_publication_tool_name(self, config: CodexRuntimeConfig) -> None:
+        config.host_tools["mcp__tracker-git__push"] = HostTool("push", "Push", {}, AsyncMock())
+        runtime = CodexRuntime(config)
+        runtime._client = Mock()
+        runtime._client.next_turn_notification.side_effect = [
+            SimpleNamespace(
+                method="item/started",
+                payload=SimpleNamespace(
+                    params={
+                        "item": {
+                            "type": "dynamicToolCall",
+                            "id": "call",
+                            "tool": "tracker_mcp__tracker-git__push",
+                        }
+                    }
+                ),
+            ),
+            SimpleNamespace(
+                method="turn/completed",
+                payload=SimpleNamespace(params={"turn": {"status": "completed"}}),
+            ),
+        ]
+        events = [event async for event in runtime._stream("turn")]
+        assert events[0].payload["item"]["tool"] == "mcp__tracker-git__push"
+
+
+class TestCodexDocuments:
+    async def test_tool_text_is_unchanged(self, config: CodexRuntimeConfig) -> None:
+        text = 'Документ\n{"tool": "mcp__tracker-knowledge__write", "value": "текст"}'
+        config.host_tools["mcp__tracker-knowledge__write"] = HostTool(
+            "write",
+            "Write",
+            {},
+            AsyncMock(return_value={"content": [{"type": "text", "text": text}]}),
+        )
+        config.authorize = AsyncMock(return_value=ToolDecision(True))
+        runtime = CodexRuntime(config)
+        response = await runtime._handle_request(
+            "item/tool/call", {"tool": "tracker_mcp__tracker-knowledge__write", "arguments": {}}
+        )
+        assert response == {"success": True, "contentItems": [{"type": "inputText", "text": text}]}

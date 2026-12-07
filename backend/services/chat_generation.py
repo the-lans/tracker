@@ -45,6 +45,9 @@ from services.claude_config import ensure_history_retention, history_retention_d
 from services.crypto import decrypt, encrypt
 from services.errors import ConflictError, ExternalServiceError, NotFoundError, ValidationError
 from services.failure_classification import AUTHENTICATION_FAILED
+from services.knowledge_agent import build_user_knowledge_tools
+from services.knowledge_sections import section_snapshot
+from services.knowledge_views import knowledge_mounts
 from services.llm_account_checks import require_login
 from services.llm_account_choice import LlmLimitWaitError
 from services.llm_accounts import mark_account_rate_limited
@@ -358,8 +361,16 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     )
                     for server in servers
                 }
+                knowledge_sections = await section_snapshot(db, user=user)
+                knowledge_args = await knowledge_mounts(db, user=user, sections=knowledge_sections)
+                knowledge_dirs = [
+                    f"/workspace/knowledge/{section.id}" for section in knowledge_sections
+                ]
                 mcp_servers: dict[str, McpServerConfig] = {
-                    name: config for name, config in http_configs.items()
+                    **http_configs,
+                    "tracker-knowledge": await build_user_knowledge_tools(
+                        db, user=user, sections=knowledge_sections
+                    ),
                 }
                 header_secrets = tuple(
                     value.removeprefix("Bearer ")
@@ -376,6 +387,7 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     chat_id=chat_id,
                     repositories=versions,
                     session_token=token,
+                    knowledge_mounts=knowledge_args,
                 )
                 config = chat_config_dir(chat_id)
                 ensure_history_retention(str(config), days=history_retention_days())
@@ -391,7 +403,7 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     can_use_tool=output_permission(
                         output, cwd, workspace=session_directory(chat_id)
                     ),
-                    add_dirs=[str(incoming), str(output)],
+                    add_dirs=[str(incoming), str(output), *knowledge_dirs],
                     cli_path=str(SESSION_CLI_PATH),
                     cli_env=cli_env,
                 )
@@ -432,11 +444,27 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                 )
                 rejected_accounts: set[uuid.UUID] = set()
                 while True:
+                    # Маршрут виден UI до первого ответа и сразу после смены аккаунта.
+                    async with async_session_factory() as db:
+                        routed = await db.scalar(
+                            sa.update(Chat)
+                            .where(
+                                Chat.id == chat_id,
+                                Chat.generation_id == generation_id,
+                                Chat.generation_status == "running",
+                            )
+                            .values(llm_account_id=route.account_id)
+                            .returning(Chat.id)
+                        )
+                        await db.commit()
+                        if routed is None:
+                            raise RuntimeError("Сессия чата больше не принадлежит этому воркеру")
                     session = ClaudeCodeSession(
                         client=TrackerSdkClient(options=options),
                         on_rate_limit=rate_limit,
                         on_activity=activity,
                         handoff_context=request,
+                        required_mcp_servers=("tracker-knowledge",),
                     )
                     if heartbeat.done():
                         heartbeat.result()

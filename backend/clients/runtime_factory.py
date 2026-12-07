@@ -23,6 +23,7 @@ from clients.codex_agent import CodexRuntimeConfig
 from clients.codex_client import CodexClient
 from clients.codex_prompts import workspace_instructions
 from clients.host_tools import HostTool, definitions
+from prompts.agent import PLAN_ACCEPTED_MESSAGE
 
 if TYPE_CHECKING:
     from clients.claude_agent import ClaudeAgentClientProtocol
@@ -230,7 +231,7 @@ class RuntimeFactory:
         async def submit_plan(args: dict[str, Any]) -> dict[str, Any]:
             decision = await self.authorize("ExitPlanMode", args)
             return {
-                "is_error": not decision.allow,
+                "is_error": not decision.allow and decision.message != PLAN_ACCEPTED_MESSAGE,
                 "content": [{"type": "text", "text": decision.message}],
             }
 

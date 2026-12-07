@@ -49,3 +49,34 @@ test("нижняя ручка увеличивает поле стрелкой �
   await user.keyboard("{ArrowUp}");
   expect(field).toHaveStyle({ height: "64px" });
 });
+
+test("слой текста повторяет стили поля и прокрутку без лишней строки", () => {
+  const { container } = renderWithProviders(<ResizableTextarea aria-label="Ответ" textOverlay="Строка\n" className="p-3 text-base" />);
+  const field = screen.getByLabelText("Ответ");
+  const overlay = container.querySelector('[aria-hidden="true"]') as HTMLDivElement;
+  expect(overlay).toHaveClass("p-3", "text-base");
+  expect(overlay.style.scrollbarGutter).toBe("stable");
+  expect(field.style.scrollbarGutter).toBe("stable");
+  expect(overlay.querySelector("br")).toBeNull();
+  fireEvent.scroll(field, { target: { scrollTop: 140, scrollLeft: 20 } });
+  expect(overlay.scrollTop).toBe(140);
+  expect(overlay.scrollLeft).toBe(20);
+});
+
+test("кнопка очистки заблокирована вместе с полем и для чтения", () => {
+  const clear = vi.fn();
+  const { rerender } = renderWithProviders(<ResizableTextarea value="Текст" onClear={clear} disabled />);
+  expect(screen.getByRole("button", { name: "Очистить текст" })).toBeDisabled();
+  rerender(<ResizableTextarea value="Текст" onClear={clear} readOnly />);
+  expect(screen.getByRole("button", { name: "Очистить текст" })).toBeDisabled();
+  expect(clear).not.toHaveBeenCalled();
+});
+
+
+test("очистка находится в одной колонке с ручкой внутри поля", () => {
+  const clear = vi.fn();
+  const { rerender } = renderWithProviders(<ResizableTextarea value="Текст" onClear={clear} />);
+  expect(screen.getByRole("button", { name: "Очистить текст" })).toHaveClass("right-0", "top-8");
+  rerender(<ResizableTextarea value="Текст" onClear={clear} resizePosition="bottom" />);
+  expect(screen.getByRole("button", { name: "Очистить текст" })).toHaveClass("right-0", "bottom-8");
+});

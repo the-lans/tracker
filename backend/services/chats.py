@@ -13,7 +13,7 @@ from db.models.users import User
 from services.access import get_personal_or_404
 from services.chat_history_policy import allowed_chat, direct_cutoff, visible_message
 from services.chat_titles import short_chat_title
-from services.errors import ConflictError, NotFoundError, ValidationError
+from services.errors import ChatComposerConflictError, ConflictError, NotFoundError, ValidationError
 from services.system_settings import get_system_settings
 from services.tracker_day import day_bounds, day_of
 
@@ -193,7 +193,15 @@ async def add_local_message(
     return message
 
 
-async def save_draft(db: AsyncSession, *, chat: Chat, draft: str) -> Chat:
+async def save_draft(
+    db: AsyncSession,
+    *,
+    chat: Chat,
+    draft: str | None = None,
+    prompt: str | None = None,
+    expected_draft: str | None = None,
+    expected_prompt: str | None = None,
+) -> Chat:
     locked = await db.scalar(
         sa.select(Chat)
         .where(Chat.id == chat.id)
@@ -202,9 +210,23 @@ async def save_draft(db: AsyncSession, *, chat: Chat, draft: str) -> Chat:
     )
     if locked is None:
         raise ConflictError("Чат больше не существует")
-    if locked.generation_status in ("queued", "running", "awaiting_limit"):
-        raise ConflictError("Дождитесь завершения генерации ответа")
-    locked.draft = draft
+    # Сравниваем оба поля до изменения: конфликт не должен частично записать второе.
+    for value, expected, current in (
+        (draft, expected_draft, locked.draft),
+        (prompt, expected_prompt, locked.reply_prompt),
+    ):
+        if value is not None and expected is not None and current not in (expected, value):
+            raise ChatComposerConflictError(
+                "Текст на сервере изменён. Сравните варианты перед записью"
+            )
+    if draft is not None:
+        if locked.generation_status in ("queued", "running", "awaiting_limit"):
+            raise ConflictError("Дождитесь завершения генерации ответа")
+        if locked.delivery_status in ("sending", "unknown"):
+            raise ConflictError("Сначала проверьте результат отправки")
+        locked.draft = draft
+    if prompt is not None:
+        locked.reply_prompt = prompt
     await db.commit()
     await db.refresh(locked)
     return locked

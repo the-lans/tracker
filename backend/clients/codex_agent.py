@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import re
 import threading
 import uuid
 from collections.abc import AsyncIterator, Mapping
@@ -31,6 +32,8 @@ CLIENT_CLOSE_TIMEOUT_SECONDS = 10
 CONTAINER_STOP_TIMEOUT_SECONDS = 15
 INSTANCE_ID_LENGTH = 12
 CODEX_HOME_DIRECTORY = "codex"
+_RESERVED_MCP_PREFIX = "mcp__"
+_HOST_TOOL_PREFIX = "tracker_"
 
 
 def _request_failure(method: str) -> dict[str, Any]:
@@ -63,6 +66,11 @@ class CodexRuntimeConfig:
 class CodexRuntime:
     def __init__(self, config: CodexRuntimeConfig) -> None:
         self.config = config
+        # Префикс mcp__ зарезервирован Codex для настоящих MCP-серверов.
+        self._tool_names = {
+            (f"{_HOST_TOOL_PREFIX}{name}" if name.startswith(_RESERVED_MCP_PREFIX) else name): name
+            for name in config.host_tools
+        }
         self._has_history = bool(config.resume)
         self.native_id: str | None = config.resume
         self._client: Any = None
@@ -78,6 +86,13 @@ class CodexRuntime:
             config.config_dir / f"policy-{self._instance}.sock", self._authorize_hook
         )
         self._mode: str | None = None
+
+    def _wire_text(self, text: str) -> str:
+        names = {name: wire for wire, name in self._tool_names.items() if wire != name}
+        if not names:
+            return text
+        pattern = r"(?<![\w-])(?:" + "|".join(map(re.escape, names)) + r")(?![\w-])"
+        return re.sub(pattern, lambda match: names[match[0]], text)
 
     async def connect(self) -> None:
         if self._client is not None:
@@ -119,7 +134,8 @@ class CodexRuntime:
                     f"TRACKER_MCP_HEADER_{sum(k.startswith('TRACKER_MCP_HEADER_') for k in env)}"
                 )
                 env[variable] = value
-                overrides[f'mcp_servers.{name}.env_http_headers."{key}"'] = variable
+                # CLI сохраняет кавычки в dotted key как часть имени заголовка.
+                overrides[f"mcp_servers.{name}.env_http_headers.{key}"] = variable
         settings = tuple(
             f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in overrides.items()
         )
@@ -144,13 +160,20 @@ class CodexRuntime:
         if self._turn_id is not None:
             raise AgentError("Предыдущий ход Codex ещё не завершён")
         self._mode = mode
+        aliases = [f"{name} -> {wire}" for wire, name in self._tool_names.items() if wire != name]
+        instructions = self._wire_text(self.config.instructions) + "\n".join(
+            [
+                "\nСоответствие имён инструментов (при вызове используйте транспортное имя):",
+                *aliases,
+            ]
+        )
         options: dict[str, Any] = {
             "cwd": self.config.cwd,
             "model": model,
             "modelProvider": "tracker",
             "sandbox": "danger-full-access",
             "approvalPolicy": "never",
-            "developerInstructions": self.config.instructions,
+            "developerInstructions": instructions,
         }
         if self.native_id:
             method = self._client.thread_fork if self.config.fork else self._client.thread_resume
@@ -160,8 +183,10 @@ class CodexRuntime:
             options["dynamicTools"] = [
                 {
                     "type": "function",
-                    "name": name,
-                    "description": tool.description,
+                    "name": f"{_HOST_TOOL_PREFIX}{name}"
+                    if name.startswith(_RESERVED_MCP_PREFIX)
+                    else name,
+                    "description": self._wire_text(tool.description),
                     "inputSchema": tool.schema(),
                     "deferLoading": False,
                 }
@@ -219,6 +244,8 @@ class CodexRuntime:
                 else payload.params
             )
             item = data.get("item", {})
+            if item.get("type") == "dynamicToolCall" and "tool" in item:
+                item["tool"] = self._tool_names.get(item["tool"], item["tool"])
             yield AgentEvent(
                 kind=notification.method,
                 turn_id=turn_id,
@@ -355,6 +382,7 @@ class CodexRuntime:
             self._request_tasks.discard(task)
 
     async def _authorize_hook(self, name: str, args: dict[str, Any]) -> ToolDecision:
+        name = self._tool_names.get(name, name)
         # Host tools проверяются в воркере непосредственно перед побочным эффектом.
         if name in self.config.host_tools:
             return ToolDecision(True)
@@ -381,7 +409,8 @@ class CodexRuntime:
 
     async def _handle_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "item/tool/call":
-            tool = self.config.host_tools.get(params.get("tool", ""))
+            name = self._tool_names.get(params.get("tool", ""), params.get("tool", ""))
+            tool = self.config.host_tools.get(name)
             if tool is None:
                 return _request_failure(method)
             arguments = params.get("arguments", {})
@@ -389,8 +418,8 @@ class CodexRuntime:
                 return _request_failure(method)
             # Проверяем аргументы в воркере независимо от схемы, полученной моделью.
             jsonschema.validate(arguments, tool.schema())
-            if params["tool"] not in {"tracker_submit_plan", "tracker_ask_questions"}:
-                decision = await self.config.authorize(params["tool"], arguments)
+            if name not in {"tracker_submit_plan", "tracker_ask_questions"}:
+                decision = await self.config.authorize(name, arguments)
                 if not decision.allow:
                     return {
                         "success": False,

@@ -8,6 +8,7 @@ import { CodeBlock } from "@/components/common/feedback/CodeBlock";
 /** Slack-разметка без HTML: код не превращается в ссылки или упоминания. */
 export function MessageText({ content, parts, emoji, editing = false }: { content: string; parts?: MessageTextPart[]; emoji?: MessageReaction[]; editing?: boolean }) {
   const source = parts?.length ? parts : [{ text: content }];
+  if (editing) return <MessageInlineText parts={source} editing emoji={emoji} />;
   const text = source.map(part => part.text).join("");
   const blocks: React.ReactNode[] = [];
   let start = 0;

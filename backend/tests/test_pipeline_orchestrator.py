@@ -1095,6 +1095,9 @@ class TestFailureKinds:
         [(logged_task_id, logged_message)] = logged
         assert logged_task_id == task.id
         assert "CLI упал" in str(logged_message)
+        assert logs[0].error_message == (
+            "Сбой сессии агента — подробности в журнале ошибок у администратора"
+        )
 
     async def test_missing_cli_is_not_retried(
         self,

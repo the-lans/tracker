@@ -20,6 +20,7 @@ from services.session_container import (
     SESSION_IMAGE_ENV,
     _isolation_args,
     kubernetes_args,
+    kubernetes_env,
 )
 from services.slack_events import chat_artifact_dir
 from services.task_artifacts import resolve_user_files_root
@@ -33,7 +34,11 @@ def chat_config_dir(chat_id: uuid.UUID) -> Path:
 
 
 async def build_chat_cli_env(
-    *, chat_id: uuid.UUID, repositories: list[RepositoryVersion], session_token: str
+    *,
+    chat_id: uuid.UUID,
+    repositories: list[RepositoryVersion],
+    session_token: str,
+    knowledge_mounts: list[str] | None = None,
 ) -> tuple[dict[str, str], Path, Path, Path]:
     # SDK запускает обёртку на воркере с тем же cwd, что используется внутри Docker.
     cwd = chat_workdir(chat_id, create=True)
@@ -62,6 +67,7 @@ async def build_chat_cli_env(
         *await mapped_mount_args(incoming, resolve_user_files_root(), incoming, readonly=True),
         *await mapped_mount_args(output, resolve_user_files_root(), output, readonly=False),
         *await mount_args(config, resolve_sessions_root()),
+        *(knowledge_mounts or []),
         "-w",
         str(cwd),
     ]
@@ -83,6 +89,7 @@ async def build_chat_cli_env(
     }
     return (
         {
+            **kubernetes_env(),
             SESSION_DOCKER_SPEC_ENV: json.dumps(spec),
             "ANTHROPIC_BASE_URL": os.environ.get(LLM_GATEWAY_URL_ENV, DEFAULT_LLM_GATEWAY_URL),
             "ANTHROPIC_AUTH_TOKEN": session_token,

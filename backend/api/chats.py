@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
@@ -36,6 +36,7 @@ from services.task_artifacts import resolve_inside
 
 router = APIRouter(prefix="/chats", tags=["chats"])
 logger = get_logger("chats_api")
+_COMPOSER_TEXT_MAX_LENGTH = 100000
 _IMAGE_PREVIEW_MAX_BYTES = 25 * 1024 * 1024
 # Только растровые изображения: SVG и HTML всегда скачиваются как файлы.
 _IMAGE_PREVIEW_MIME = {
@@ -71,6 +72,7 @@ class ChatResponse(BaseModel):
     hidden_at: datetime | None = None
     context_started_at: datetime | None = None
     draft: str
+    reply_prompt: str = ""
     created_at: datetime
     updated_at: datetime
     slack_team_id: str | None
@@ -147,7 +149,16 @@ class CreateChat(BaseModel):
 
 
 class DraftRequest(BaseModel):
-    draft: str = Field(max_length=100000)
+    draft: str | None = Field(default=None, max_length=_COMPOSER_TEXT_MAX_LENGTH)
+    prompt: str | None = Field(default=None, max_length=_COMPOSER_TEXT_MAX_LENGTH)
+    expected_draft: str | None = Field(default=None, max_length=_COMPOSER_TEXT_MAX_LENGTH)
+    expected_prompt: str | None = Field(default=None, max_length=_COMPOSER_TEXT_MAX_LENGTH)
+
+    @model_validator(mode="after")
+    def has_changes(self) -> DraftRequest:
+        if self.draft is None and self.prompt is None:
+            raise ValueError("Укажите черновик или промпт")
+        return self
 
 
 class ResolveDeliveryRequest(BaseModel):
@@ -156,12 +167,12 @@ class ResolveDeliveryRequest(BaseModel):
 
 class GenerateRequest(BaseModel):
     mode: Literal["draft", "discussion"] = "draft"
-    prompt: str = Field(default="", max_length=100000)
+    prompt: str = Field(default="", max_length=_COMPOSER_TEXT_MAX_LENGTH)
 
 
 class LocalMessageRequest(BaseModel):
     author: str = Field(min_length=1, max_length=200)
-    content: str = Field(min_length=1, max_length=100000)
+    content: str = Field(min_length=1, max_length=_COMPOSER_TEXT_MAX_LENGTH)
 
 
 @router.get("", response_model=list[ChatResponse])
@@ -246,7 +257,7 @@ class MentionUserResponse(BaseModel):
 
 
 class ChatPromptPreviewRequest(BaseModel):
-    text: str = Field(max_length=100000)
+    text: str = Field(max_length=_COMPOSER_TEXT_MAX_LENGTH)
 
 
 @router.get("/{chat_id}/commands", response_model=list[CommandResponse])
@@ -475,7 +486,14 @@ async def list_chat_outputs(
 @router.put("/{chat_id}/draft", response_model=ChatResponse)
 async def save_draft(chat_id: uuid.UUID, body: DraftRequest, db: Db, user: CurrentUser) -> Chat:
     chat = await chats.get_chat(db, user=user, chat_id=chat_id)
-    return await chats.save_draft(db, chat=chat, draft=body.draft)
+    return await chats.save_draft(
+        db,
+        chat=chat,
+        draft=body.draft,
+        prompt=body.prompt,
+        expected_draft=body.expected_draft,
+        expected_prompt=body.expected_prompt,
+    )
 
 
 @router.post("/{chat_id}/generate", response_model=ChatResponse, status_code=202)

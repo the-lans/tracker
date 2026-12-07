@@ -1,8 +1,14 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { expect, vi } from "vitest";
+import { beforeEach, expect, vi } from "vitest";
 import { ChatsPage } from "@/pages/ChatsPage";
 import { test } from "@/test/fixtures";
 import { renderWithProviders } from "@/test/renderWithProviders";
+
+beforeEach(() => {
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith("tracker.chat-composer:")) localStorage.removeItem(key);
+  }
+});
 
 async function openFields(user: ReturnType<typeof renderWithProviders>["user"]) {
   await user.click(await screen.findByRole("button", { name: "Открыть поле «Промт для ответа»" }));
@@ -33,7 +39,7 @@ test("показывает историю, недоступное вложени
   await user.clear(draft);
   await user.type(draft, "Новый ответ");
   await user.click(screen.getByRole("button", { name: "Сохранить черновик" }));
-  await waitFor(() => expect(api.mutations()).toContainEqual({ method: "PUT", path: "/chats/c1/draft", body: { draft: "Новый ответ" } }));
+  await waitFor(() => expect(api.mutations()).toContainEqual({ method: "PUT", path: "/chats/c1/draft", body: { draft: "Новый ответ", expected_draft: "Старый ответ" } }));
 });
 
 test("не позволяет повторить отправку с неизвестным результатом", async ({ api }) => {
@@ -288,6 +294,14 @@ test("локальный промпт добавляется в ленту и н
   api.respond("GET /chats", [chat]); api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/messages/page", messagePage([])); api.respond("GET /chats/c1/outputs", []);
   api.respond("POST /chats/c1/generate", queued);
+  let persisted = { ...chat, reply_prompt: "" };
+  api.respond("PUT /chats/c1/draft", (body: unknown) => {
+    const value = body as { draft?: string; prompt?: string };
+    persisted = { ...persisted, draft: value.draft ?? persisted.draft, reply_prompt: value.prompt ?? persisted.reply_prompt };
+    return persisted;
+  });
+  api.respond("GET /chats/c1", () => persisted);
+  api.respond("POST /chats/c1/generate", () => ({ ...persisted, generation_status: "queued", generation_mode: "discussion" }));
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   await openFields(user);
@@ -297,7 +311,7 @@ test("локальный промпт добавляется в ленту и н
   const draft = screen.getByLabelText("Черновик ответа");
   await user.clear(draft); await user.type(draft, "Не терять этот черновик");
   await user.click(action);
-  await expect.poll(() => api.mutations()).toEqual([{
+  await expect.poll(() => api.mutations().filter(request => request.method === "POST")).toEqual([{
     method: "POST", path: "/chats/c1/generate", body: { prompt: "Почему выбран этот подход?", mode: "discussion" },
   }]);
   expect(draft).toHaveValue("Не терять этот черновик");
@@ -513,7 +527,7 @@ test("после сброса перемещает кнопку из начал�
   expect(marker.compareDocumentPosition(yesterday) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   await user.click(within(marker).getByRole("button", { name: "Сбросить контекст" }));
   await user.click(screen.getByRole("button", { name: "Начать заново" }));
-  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Контекст с 04.12.2026"));
+  await waitFor(() => expect(within(screen.getByRole("group", { name: "Контекст переписки" })).getByRole("status")).toHaveTextContent("Контекст с 04.12.2026"));
   const moved = screen.getByRole("group", { name: "Контекст переписки" });
   expect(yesterday.compareDocumentPosition(moved) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(moved.compareDocumentPosition(morning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -591,6 +605,14 @@ test("повторяет ошибочный запрос из истории б�
     local_prompt: "Исходный запрос", local_status: "failed", local_error: "Нет связи", attachments: [] }]));
   api.respond("GET /chats/c1/outputs", []);
   api.respond("POST /chats/c1/generate", { ...chat, generation_status: "queued" });
+  let persisted = { ...chat, reply_prompt: "" };
+  api.respond("PUT /chats/c1/draft", (body: unknown) => {
+    const value = body as { draft?: string; prompt?: string };
+    persisted = { ...persisted, draft: value.draft ?? persisted.draft, reply_prompt: value.prompt ?? persisted.reply_prompt };
+    return persisted;
+  });
+  api.respond("GET /chats/c1", () => persisted);
+  api.respond("POST /chats/c1/generate", () => ({ ...persisted, generation_status: "queued", generation_mode: "discussion" }));
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   await openFields(user);
@@ -598,7 +620,7 @@ test("повторяет ошибочный запрос из истории б�
   const draft = screen.getByRole("textbox", { name: "Черновик ответа" });
   await user.clear(draft); await user.type(draft, "Сохранить текст");
   await user.click(within(screen.getByRole("region", { name: "История сообщений" })).getByRole("button", { name: "Повторить запрос" }));
-  await waitFor(() => expect(api.mutations()).toEqual([{
+  await waitFor(() => expect(api.mutations().filter(request => request.method === "POST")).toEqual([{
     method: "POST", path: "/chats/c1/generate", body: { prompt: "Исходный запрос", mode: "discussion" },
   }]));
   expect(screen.getByRole("textbox", { name: "Промт для ответа" })).toHaveValue("Следующее указание");
@@ -619,7 +641,7 @@ test.for([
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   expect(await screen.findByRole("button", { name: "Повторить запрос" })).toBeDisabled();
-  expect(api.mutations()).toEqual([]);
+  expect(api.mutations().filter(request => request.method === "POST")).toEqual([]);
 });
 
 
@@ -791,4 +813,251 @@ test.for([true, false])("снимает только совпадающий сн
   } else {
     expect(api.mutations().filter(value => value.path.endsWith("/read"))).toHaveLength(0);
   }
+});
+
+test("кнопки очистки независимы, возвращают фокус и сохраняют пустой черновик", async ({ api }) => {
+  api.respond("GET /chats", [chat]);
+  api.respond("GET /chats/c1", chat);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  const prompt = screen.getByLabelText("Промт для ответа");
+  const draft = screen.getByLabelText("Черновик ответа");
+  const clearPrompt = screen.getByRole("button", { name: "Очистить промпт" });
+  const clearDraft = screen.getByRole("button", { name: "Очистить черновик ответа" });
+  expect(clearPrompt).toBeVisible();
+  expect(clearPrompt).toBeDisabled();
+  await user.type(prompt, "Очистить только этот промпт");
+  await user.click(clearPrompt);
+  expect(prompt).toHaveValue("");
+  expect(prompt).toHaveFocus();
+  expect(draft).toHaveValue("Старый ответ");
+  await user.type(prompt, "Оставить промпт");
+  await user.click(clearDraft);
+  expect(draft).toHaveValue("");
+  expect(draft).toHaveFocus();
+  expect(prompt).toHaveValue("Оставить промпт");
+  expect(clearDraft).toBeDisabled();
+  expect(api.mutations()).toEqual([]);
+  api.respond("GET /chats/c1", { ...chat, draft: "" });
+  api.respond("PUT /chats/c1/draft", { ...chat, draft: "" });
+  await user.click(screen.getByRole("button", { name: "Сохранить черновик" }));
+  await waitFor(() => expect(api.mutations()).toEqual([
+    { method: "PUT", path: "/chats/c1/draft", body: { draft: "", prompt: "Оставить промпт", expected_draft: "Старый ответ", expected_prompt: "" } },
+  ]));
+});
+
+
+test("очистка сообщения собеседника сохраняет промпт и черновик", async ({ api }) => {
+  const local = { ...chat, slack_team_id: null };
+  api.respond("GET /chats", [local]);
+  api.respond("GET /chats/c1", local);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  const incoming = screen.getByLabelText("Сообщение собеседника");
+  const prompt = screen.getByLabelText("Промт для ответа");
+  const clear = screen.getByRole("button", { name: "Очистить сообщение собеседника" });
+  expect(clear).toBeVisible();
+  expect(clear).toBeDisabled();
+  await user.type(incoming, "Проверяемое сообщение");
+  await user.type(prompt, "Сохранить этот промпт");
+  await user.click(clear);
+  expect(incoming).toHaveValue("");
+  expect(incoming).toHaveFocus();
+  expect(prompt).toHaveValue("Сохранить этот промпт");
+  expect(screen.getByLabelText("Черновик ответа")).toHaveValue("Старый ответ");
+  expect(clear).toBeDisabled();
+  expect(api.mutations()).toEqual([]);
+});
+
+test("аккаунт и лимиты остаются видимы в полноэкранной переписке", async ({ api }) => {
+  const selected = { ...chat, llm_account_id: "a1" };
+  api.respond("GET /chats", [selected]);
+  api.respond("GET /chats/c1", selected);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  api.respond("GET /llm-accounts", [{ id: "a1", label: "Codex — основной", provider: "openai", default_model: "gpt-6.1-sol", reports_usage: true, usage_5h_pct: "26", usage_week_pct: "64" }]);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await user.click(await screen.findByRole("button", { name: "Развернуть ленту на весь экран" }));
+  const conversation = screen.getByRole("region", { name: "Переписка" });
+  expect(await within(conversation).findByLabelText("Текущий LLM-аккаунт")).toHaveTextContent("5 ч 26% · нед. 64%");
+});
+
+
+test("переключение между двумя чатами автоматически сохраняет оба редактора", async ({ api }) => {
+  const other = { ...chat, id: "c2", title: "Второй чат", draft: "Ответ второго" };
+  api.respond("GET /chats", [chat, other]);
+  api.respond("GET /chats/c1", chat); api.respond("GET /chats/c2", other);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  api.respond("GET /chats/c2/messages/page", messagePage([]));
+  api.respond("PUT /chats/c1/draft", (body: unknown) => {
+    const value = body as { draft?: string; prompt?: string };
+    const saved = { ...chat, draft: value.draft ?? chat.draft, reply_prompt: value.prompt ?? "" };
+    api.respond("GET /chats/c1", saved); return saved;
+  });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  fireEvent.change(screen.getByLabelText("Черновик ответа"), { target: { value: "Ответ первого" } });
+  fireEvent.change(screen.getByLabelText("Промт для ответа"), { target: { value: "Промпт первого" } });
+  await user.click(screen.getByRole("button", { name: "Второй чат" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual({
+    method: "PUT", path: "/chats/c1/draft", body: { draft: "Ответ первого", prompt: "Промпт первого", expected_draft: "Старый ответ", expected_prompt: "" },
+  }));
+  await user.click(screen.getByRole("button", { name: "Обсуждение" }));
+  expect(screen.getByLabelText("Черновик ответа")).toHaveValue("Ответ первого");
+  expect(screen.getByLabelText("Промт для ответа")).toHaveValue("Промпт первого");
+});
+
+
+test.for(["prompt", "draft"])("Enter отправляет нужное поле, Ctrl+Enter переносит строку: %s", async (target, { api }) => {
+  let persisted = { ...chat, reply_prompt: "" };
+  api.respond("GET /chats", [chat]); api.respond("GET /chats/c1", () => persisted);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  api.respond("PUT /chats/c1/draft", (body: unknown) => {
+    const value = body as { draft?: string; prompt?: string };
+    persisted = { ...persisted, draft: value.draft ?? persisted.draft, reply_prompt: value.prompt ?? persisted.reply_prompt };
+    return persisted;
+  });
+  api.respond("POST /chats/c1/generate", () => ({ ...persisted, generation_status: "queued", generation_mode: "discussion" }));
+  api.respond("POST /chats/c1/send", () => { persisted = { ...persisted, draft: "" }; return { id: "sent", author: "Я", content: "A\nD" }; });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" })); await openFields(user);
+  const field = screen.getByLabelText(target === "prompt" ? "Промт для ответа" : "Черновик ответа") as HTMLTextAreaElement;
+  fireEvent.change(field, { target: { value: "ABCD" } }); await user.click(field); field.setSelectionRange(1, 3);
+  await user.keyboard("{Control>}{Enter}{/Control}");
+  expect(field).toHaveValue("A\nD"); expect(field.selectionStart).toBe(2);
+  expect(api.mutations().filter(request => request.method === "POST")).toEqual([]);
+  fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+  fireEvent.keyDown(field, { key: "Enter", repeat: true });
+  expect(api.mutations().filter(request => request.method === "POST")).toEqual([]);
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(api.mutations().filter(request => request.method === "POST")).toEqual([
+    target === "prompt" ? { method: "POST", path: "/chats/c1/generate", body: { prompt: "A\nD", mode: "discussion" } }
+      : { method: "POST", path: "/chats/c1/send", body: undefined },
+  ]));
+});
+
+
+test.for(["empty", "generating", "uncertain"])("Enter не отправляет пустые или заблокированные поля: %s", async (state, { api }) => {
+  const blocked = { ...chat, draft: state === "empty" ? "" : chat.draft,
+    reply_prompt: state === "empty" ? "   " : "Промпт",
+    generation_status: state === "generating" ? "running" : "idle",
+    delivery_status: state === "uncertain" ? "unknown" : null };
+  api.respond("GET /chats", [blocked]); api.respond("GET /chats/c1", blocked);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" })); await openFields(user);
+  for (const label of ["Промт для ответа", "Черновик ответа"]) {
+    fireEvent.keyDown(screen.getByLabelText(label), { key: "Enter" });
+  }
+  expect(api.mutations().filter(request => request.method === "POST")).toEqual([]);
+});
+
+
+test("подпись автосохранения рядом со временем появляется только после записи непустого текста", async ({ api }) => {
+  let persisted = { ...chat, draft: "", reply_prompt: "", last_message_at: "2026-12-07T12:15:00Z" };
+  api.respond("GET /chats", [persisted]); api.respond("GET /chats/c1", () => persisted);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  let release: ((value: typeof persisted) => void) | undefined;
+  api.respond("PUT /chats/c1/draft", () => new Promise(resolve => { release = resolve; }));
+  const { user } = renderWithProviders(<ChatsPage />);
+  const row = await screen.findByRole("button", { name: "Обсуждение" });
+  expect(within(row).queryByText("Автосохранение")).toBeNull();
+  await user.click(row); await openFields(user);
+  const draft = screen.getByLabelText("Черновик ответа");
+  fireEvent.change(draft, { target: { value: "Сохранить текст" } });
+  await user.click(screen.getByRole("button", { name: "Сохранить черновик" }));
+  await waitFor(() => expect(release).toBeDefined());
+  expect(within(row).queryByText("Автосохранение")).toBeNull();
+  persisted = { ...persisted, draft: "Сохранить текст" }; release!(persisted);
+  const label = await within(row).findByText("Автосохранение");
+  expect(label.parentElement?.querySelector("time")).not.toBeNull();
+  expect(row).toHaveAttribute("aria-label", "Обсуждение");
+  api.respond("PUT /chats/c1/draft", (body: unknown) => {
+    const value = body as { draft?: string; prompt?: string };
+    persisted = { ...persisted, draft: value.draft ?? persisted.draft, reply_prompt: value.prompt ?? persisted.reply_prompt };
+    return persisted;
+  });
+  fireEvent.change(draft, { target: { value: "   " } });
+  expect(within(row).queryByText("Автосохранение")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Сохранить черновик" }));
+  await screen.findByText("Сохранено", { exact: true });
+  expect(within(row).queryByText("Автосохранение")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Промт для ответа"), { target: { value: "Один непустой промпт" } });
+  await user.click(screen.getByRole("button", { name: "Сохранить черновик" }));
+  expect(await within(row).findByText("Автосохранение")).toBeVisible();
+  api.respond("PUT /chats/c1/draft", { error: { status: 503, message: "Нет связи" } });
+  fireEvent.change(draft, { target: { value: "Ещё не сохранено" } });
+  await user.click(screen.getByRole("button", { name: "Сохранить черновик" }));
+  await screen.findByRole("button", { name: "Повторить сохранение" });
+  expect(within(row).queryByText("Автосохранение")).toBeNull();
+});
+
+
+test.for(["prompt", "draft"] as const)("поздний ответ сохраняет новый %s после переключения чатов", async (field, { api }) => {
+  let server = { ...chat, draft: "Первый ответ", reply_prompt: "Первый промпт", slack_team_id: null };
+  const second = { ...server, id: "c2", title: "Второй чат" };
+  api.respond("GET /chats", [server, second]);
+  api.respond("GET /chats/c1", () => server);
+  api.respond("GET /chats/c2", second);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  api.respond("GET /chats/c2/messages/page", messagePage([]));
+  let release!: (value: unknown) => void;
+  api.respond(field === "prompt" ? "POST /chats/c1/generate" : "POST /chats/c1/send", () => new Promise(resolve => { release = resolve; }));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  const action = field === "prompt" ? "Обсудить в чате" : "Отправить";
+  await user.click(screen.getByRole("button", { name: action }));
+  await waitFor(() => expect(release).toBeDefined());
+  await user.click(screen.getByRole("button", { name: "Второй чат" }));
+  await user.click(screen.getByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  expect(screen.getByRole("button", { name: action })).toBeDisabled();
+  const label = field === "prompt" ? "Промт для ответа" : "Черновик ответа";
+  fireEvent.change(screen.getByLabelText(label), { target: { value: "Новый текст" } });
+  if (field === "draft") server = { ...server, draft: "" };
+  release(field === "prompt" ? server : { id: "sent", content: "Первый ответ" });
+  await waitFor(() => expect(screen.getByRole("button", { name: action })).not.toBeDisabled());
+  expect(screen.getByLabelText(label)).toHaveValue("Новый текст");
+  expect(JSON.parse(localStorage.getItem("tracker.chat-composer:u1:c1")!)).toMatchObject({ [field]: "Новый текст" });
+});
+
+
+test.for(["draft", "prompt"] as const)("выбор версии защищает %s после возврата в чат", async (field, { api }) => {
+  const key = "tracker.chat-composer:u1:c1";
+  localStorage.setItem(key, JSON.stringify({ draft: "Локальная копия", expected_draft: "Устаревший" }));
+  const server = { ...chat, reply_prompt: "Серверный промпт" };
+  const second = { ...server, id: "c2", title: "Второй чат" };
+  api.respond("GET /chats", [server, second]);
+  api.respond("GET /chats/c1", server);
+  api.respond("GET /chats/c2", second);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  api.respond("GET /chats/c2/messages/page", messagePage([]));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await screen.findByRole("button", { name: "Использовать серверный текст" });
+  let release!: (value: unknown) => void;
+  api.respond("GET /chats/c1", () => new Promise(resolve => { release = resolve; }));
+  await user.click(screen.getByRole("button", { name: "Использовать серверный текст" }));
+  await waitFor(() => expect(release).toBeDefined());
+  const resolveChoice = release;
+  api.respond("GET /chats/c1", server);
+  await user.click(screen.getByRole("button", { name: "Второй чат" }));
+  await user.click(screen.getByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  expect(screen.getByRole("button", { name: "Использовать серверный текст" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Сохранить мой вариант" })).toBeDisabled();
+  const input = screen.getByLabelText(field === "draft" ? "Черновик ответа" : "Промт для ответа");
+  expect(input).toBeDisabled();
+  // Дополнительно проверяем защиту редакции при программной правке во время запроса.
+  fireEvent.change(input, { target: { value: "Новый текст" } });
+  resolveChoice(server);
+  await waitFor(() => expect(input).not.toBeDisabled());
+  expect(input).toHaveValue("Новый текст");
+  expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ [field]: "Новый текст" });
 });

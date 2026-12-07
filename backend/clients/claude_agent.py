@@ -313,6 +313,7 @@ def build_claude_agent_options(
         prompt_text(key, prompt_texts)
         for key, enabled in (
             ("system.knowledge", "tracker-knowledge" in mcp_servers),
+            ("system.kubernetes", bool(cli_env and cli_env.get("KUBECONFIG"))),
             ("system.twg", load_twg),
             ("system.git", "tracker-git" in mcp_servers),
             ("system.tests", "tracker-tests" in mcp_servers),

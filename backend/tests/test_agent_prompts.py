@@ -39,11 +39,19 @@ class TestPromptCatalog:
         assert "./access_task.txt" in translation.read_text()
         assert "prompts/README.md" in definitions()["system.chat"].description
 
+    def test_slack_draft_formatting_is_scoped_in_system_prompt(self) -> None:
+        text = prompt_text("system.chat")
+        assert "Slack mrkdwn" in text
+        assert "*bold*, _italic_, ~strikethrough~" in text
+        assert "Do not use Markdown **bold**" in text
+        assert "Preserve Slack mentions" in text
+        assert "not to local discussions" in text
+
     async def test_defaults(self, admin_client: AsyncClient, db_session: AsyncSession) -> None:
         response = await admin_client.get("/agent-prompts")
         assert response.status_code == 200
         entries = response.json()
-        assert len(entries) == len(definitions()) == 15
+        assert len(entries) == len(definitions()) == 16
         assert all(not entry["overridden"] and entry["revision"] == 0 for entry in entries)
         assert await load_prompt_texts(db_session) == {
             key: entry.text for key, entry in definitions().items()

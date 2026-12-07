@@ -40,6 +40,7 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     context_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     history_cleared_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     draft: Mapped[str] = mapped_column(sa.Text, default="", server_default="")
+    reply_prompt: Mapped[str] = mapped_column(sa.Text, default="", server_default="")
     slack_team_id: Mapped[str | None] = mapped_column(sa.String(64))
     slack_channel_id: Mapped[str | None] = mapped_column(sa.String(64))
     slack_thread_ts: Mapped[str | None] = mapped_column(sa.String(32))

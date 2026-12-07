@@ -13,7 +13,7 @@ from db.models.enums import NodeLogStatus, NodeType
 from services.plan_execution import PLAN_COMPLETE
 
 # Причина в ленте (раздел 15.2); подробности сбоя — в `app_logs`, не пользователю.
-SESSION_ERROR_MESSAGE = "Сбой сессии Claude Code — подробности в журнале ошибок у администратора"
+SESSION_ERROR_MESSAGE = "Сбой сессии агента — подробности в журнале ошибок у администратора"
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession

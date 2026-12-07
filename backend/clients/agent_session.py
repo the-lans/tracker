@@ -66,6 +66,7 @@ class AgentSession:
         injection_observer: InjectionObserver | None = None,
         publication_guard: PublicationGuard | None = None,
         handoff_context: str = "",
+        required_mcp_servers: tuple[str, ...] = (),
     ) -> None:
         async def text_delta(text: str) -> None:
             if not self._factory.context_only and on_text_delta is not None:
@@ -99,7 +100,13 @@ class AgentSession:
         if resume:
             self._ref = SessionRef.parse(resume)
         self._requested_ref = resume
+        self._session_mcp_servers: set[str] = set()
         self._restore_checkpoint()
+        self._needs_tools_refresh = bool(
+            self._ref is not None
+            and self._ref.runtime == "codex"
+            and not set(required_mcp_servers).issubset(self._session_mcp_servers)
+        )
         self._client = self._factory.create(self._ref.runtime if self._ref else "claude", self._ref)
         self.user_wait_clock = UserWaitClock()
         self._attach_clock()
@@ -222,6 +229,14 @@ class AgentSession:
                     if failed is not None:
                         self.turn_route = route
                         return failed
+            if self._needs_tools_refresh:
+                if route is None:
+                    raise AgentError("Не выбран маршрут для обновления инструментов сессии")
+                runtime: Runtime = "codex" if route.provider == "openai" else "claude"
+                failed = await self._switch(runtime, route, compact_context=False)
+                if failed is not None:
+                    self.turn_route = route
+                    return failed
             self.turn_route = route
             if self._notice and boundary and not prompt.lstrip().startswith("/"):
                 prompt, self._notice = f"{self._notice}\n\n{prompt}", None
@@ -245,7 +260,9 @@ class AgentSession:
             self._save_checkpoint()
             return result
 
-    async def _switch(self, runtime: Runtime, route: TurnRoute) -> TurnResult | None:
+    async def _switch(
+        self, runtime: Runtime, route: TurnRoute, *, compact_context: bool = True
+    ) -> TurnResult | None:
         previous = self._client
         previous_ref = previous.session_ref or self._ref
         target = self._factory.create(runtime)
@@ -271,9 +288,11 @@ class AgentSession:
                 if not summary.text.strip():
                     raise AgentError("Не удалось подготовить передачу контекста")
                 self._history = summary.text[-HANDOFF_CONTEXT_CHARS:]
-                # Уменьшаем контекст новой native-сессии после получения сводки.
-                async with asyncio.timeout(HANDOFF_TIMEOUT_SECONDS):
-                    await target.compact()
+                if compact_context:
+                    # При обновлении инструментов достаточно короткой сводки;
+                    # новая сессия ещё не накопила большой контекст.
+                    async with asyncio.timeout(HANDOFF_TIMEOUT_SECONDS):
+                        await target.compact()
             await previous.disconnect()
         except BaseException:
             await target.disconnect()
@@ -283,6 +302,7 @@ class AgentSession:
             self.user_wait_clock.end()
         self._client = target
         self._ref = target.session_ref
+        self._needs_tools_refresh = False
         self._attach_clock()
         self._save_checkpoint()
         return None
@@ -359,12 +379,14 @@ class AgentSession:
         }:
             self._ref = SessionRef.parse(data["active"])
             self._history = data.get("context", "")[-HANDOFF_CONTEXT_CHARS:]
+            self._session_mcp_servers = set(data.get("mcp_servers", []))
 
     def _save_checkpoint(self) -> None:
         path = self._checkpoint
         if path is None or self.session_id is None:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
+        servers = self._factory.options.mcp_servers if self._factory.options else {}
         temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
         descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(descriptor, "w") as stream:
@@ -373,6 +395,7 @@ class AgentSession:
                     "requested": self._requested_ref,
                     "active": self.session_id,
                     "context": self._history,
+                    "mcp_servers": sorted(servers) if isinstance(servers, dict) else [],
                 },
                 stream,
                 ensure_ascii=False,

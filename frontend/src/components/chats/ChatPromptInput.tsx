@@ -9,16 +9,17 @@ import { errorMessage } from "@/lib/errors";
 
 interface PromptVariable { name: string; description: string }
 
-type Props = Omit<ComponentProps<typeof ResizableTextarea>, "value" | "onChange"> & {
+type Props = Omit<ComponentProps<typeof ResizableTextarea>, "value" | "onChange" | "onClear"> & {
   chatId: string; value: string; onValueChange: (value: string) => void;
   floatingExtras?: boolean;
+  onSubmit?: () => void;
   variablesOpen: boolean; onVariablesOpenChange: (open: boolean) => void;
 };
 
 export interface ChatPromptControls { preview: () => void }
 
 export const ChatPromptInput = forwardRef<ChatPromptControls, Props>(function ChatPromptInput(
-  { chatId, value, onValueChange, variablesOpen, onVariablesOpenChange, floatingExtras = false, ...props }, controlsRef,
+  { chatId, value, onValueChange, variablesOpen, onVariablesOpenChange, floatingExtras = false, onSubmit, ...props }, controlsRef,
 ) {
   const field = useRef<HTMLTextAreaElement>(null);
   const revision = useRef(0);
@@ -88,15 +89,34 @@ export const ChatPromptInput = forwardRef<ChatPromptControls, Props>(function Ch
     {showCommands && extra(<PromptCommandMenu id="chat-command-options" commands={choices} selected={selected}
       loading={commands.isFetching} error={commands.isError} onChoose={choose} />)}
     <ResizableTextarea {...props} ref={field} value={value}
+      onClear={() => change("")}
       aria-autocomplete="list" aria-controls={showCommands ? "chat-command-options" : undefined}
       aria-activedescendant={showCommands && choices[selected] ? `chat-command-options-${selected}` : undefined}
       onChange={event => change(event.target.value)} onKeyDown={event => {
-        if (event.nativeEvent.isComposing || !showCommands || !choices.length) return;
-        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-          event.preventDefault(); setSelected(index => (index + (event.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length);
-        } else if (event.key === "Tab" || event.key === "Enter") {
-          event.preventDefault(); choose(choices[selected] ?? choices[0]!);
-        } else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); change(value + " "); }
+        if (event.nativeEvent.isComposing || props.disabled || props.readOnly) return;
+        if (onSubmit && event.key === "Enter" && event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          const { selectionStart: start, selectionEnd: end } = event.currentTarget;
+          pendingCaret.current = start + 1;
+          change(value.slice(0, start) + "\n" + value.slice(end));
+          return;
+        }
+        if (showCommands && choices.length) {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault(); setSelected(index => (index + (event.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length);
+            return;
+          }
+          if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey)) {
+            event.preventDefault();
+            if (!event.repeat) choose(choices[selected] ?? choices[0]!);
+            return;
+          }
+          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); change(value + " "); return; }
+        }
+        if (onSubmit && event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          if (!event.repeat) onSubmit();
+        }
       }} />
     {variablesOpen && extra(<div className="flex flex-wrap gap-2 rounded-md bg-surface-2 p-2 text-small">
       {variableCatalog.isPending && <p role="status">Загрузка переменных…</p>}

@@ -40,6 +40,14 @@ class ConflictError(AppError):
     code = "conflict"
 
 
+class ChatComposerConflictError(ConflictError):
+    """
+    Текст редактора изменён после снимка, на основе которого сделана правка.
+    """
+
+    code = "chat_composer_conflict"
+
+
 class InvalidTaskCodeError(ValidationError):
     """
     Код задачи недопустим как каталог или ветка (раздел 3.1 ТЗ): форма
