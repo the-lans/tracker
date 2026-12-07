@@ -497,7 +497,10 @@ class TestActivityDelivery:
             raise TimeoutError()
 
         if loss == "queue":
-            for number in range(QUEUE_LIMIT):
+            # Маленькая очередь воспроизводит потерю старта без долгой записи в БД.
+            queue_limit = 2
+            monkeypatch.setattr(activity_stream, "QUEUE_LIMIT", queue_limit)
+            for number in range(queue_limit):
                 await publisher(event(number, kind="text"))
         with monkeypatch.context() as failure:
             if loss == "context":

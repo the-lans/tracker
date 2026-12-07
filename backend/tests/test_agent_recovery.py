@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
 from claude_agent_sdk import ClaudeAgentOptions, PermissionResultDeny
+from codex_cli_bin import bundled_codex_path  # type: ignore[import-untyped]
 
 from clients.agent_client import AgentClient, ClientCallbacks
 from clients.agent_permissions import ToolDecision
@@ -576,7 +577,7 @@ class TestCodexMcpHeaders:
             try:
                 await runtime.connect()
                 settings = sdk.call_args.args[0]
-                args = ["codex"]
+                args = [str(bundled_codex_path())]
                 for override in settings.config_overrides:
                     args.extend(["-c", override])
                     assert "test-only-127" not in override and "test-key-127" not in override
@@ -587,7 +588,7 @@ class TestCodexMcpHeaders:
                     check=True,
                     capture_output=True,
                     text=True,
-                    env={**os.environ, "CODEX_HOME": settings.env["CODEX_HOME"]},
+                    env={**os.environ, "PATH": "", "CODEX_HOME": settings.env["CODEX_HOME"]},
                 )
                 transport = json.loads(result.stdout)["transport"]
                 mapped = transport["env_http_headers"]
