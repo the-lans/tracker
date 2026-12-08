@@ -9,8 +9,11 @@ import json
 import threading
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 import sqlalchemy as sa
@@ -25,6 +28,7 @@ from services import session_test_environment, test_agent, test_runs
 from services.ci_turn_gate import reservation_key, reservations
 from services.errors import ConflictError, ValidationError
 from services.test_profile import detect_directory
+from services.test_run_metrics import ContainerResources, RunResources, TestRunMonitor
 from tests.factories import make_task
 from tests.test_plan_mode import _non_closing_session_factory
 
@@ -1090,7 +1094,7 @@ class TestExecutionDiagnostics:
         original_update = test_runs.update_run
 
         async def update(run_id: uuid.UUID, **values: Any) -> None:
-            if set(values) != {"heartbeat_at"}:
+            if "heartbeat_at" not in values:
                 await original_update(run_id, **values)
 
         async def prepare(*args: Any, **kwargs: Any) -> None:
@@ -1207,3 +1211,183 @@ class TestNewRunArtifacts:
         )
         await db_session.refresh(task)
         assert task.artifacts_cleaned_at is None
+
+
+class TestDependencyResourceDiagnostics:
+    async def test_preparation_oom(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(test_runs, "run_directory", lambda *_: tmp_path)
+        original_update = test_runs.update_run
+
+        async def update(run_id: uuid.UUID, **values: Any) -> None:
+            if "heartbeat_at" not in values:
+                await original_update(run_id, **values)
+
+        monkeypatch.setattr(test_runs, "update_run", update)
+        cleaned = False
+
+        async def prepare(*args: Any) -> None:
+            raise test_runs.ComposeFailed(1, "dependency exited")
+
+        async def finish(self: Any, *, failed: bool) -> RunResources:
+            assert not cleaned and failed
+            return RunResources(
+                finalized=True,
+                containers=[
+                    ContainerResources(
+                        id="mysql",
+                        name="mysql",
+                        service="master_db",
+                        status="exited",
+                        measured_at=datetime.now(UTC),
+                        oom_killed=True,
+                        exit_code=1,
+                        logs="Unable to start server",
+                    )
+                ],
+            )
+
+        async def cleanup(*args: Any, **kwargs: Any) -> None:
+            nonlocal cleaned
+            await db_session.refresh(run)
+            assert run.resource_usage is not None
+            assert RunResources.model_validate(run.resource_usage).containers[0].oom_killed
+            cleaned = True
+
+        async def sample(self: Any) -> RunResources:
+            return RunResources()
+
+        async def reports(*args: Any, **kwargs: Any) -> list[str]:
+            return []
+
+        monkeypatch.setattr(test_runs, "prepare", prepare)
+        monkeypatch.setattr(TestRunMonitor, "finish", finish)
+        monkeypatch.setattr(TestRunMonitor, "sample", sample)
+        monkeypatch.setattr(test_runs, "save_reports", reports)
+        monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
+        await test_runs.execute_run(run.id)
+        await db_session.refresh(run)
+        assert cleaned
+        assert run.status == "ci_error" and run.termination_reason == "oom_killed"
+        assert run.error and "master_db" in run.error
+
+
+class TestResourceApi:
+    async def test_list_and_detail(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        authed_client: AsyncClient,
+    ) -> None:
+
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        run.resource_usage = RunResources(
+            finalized=True,
+            containers=[
+                ContainerResources(
+                    id="mysql",
+                    name="mysql",
+                    service="master_db",
+                    status="exited",
+                    measured_at=datetime.now(UTC),
+                    oom_killed=True,
+                    logs="Saved stderr",
+                )
+            ],
+        ).model_dump(mode="json")
+        await db_session.commit()
+        listing = await authed_client.get(f"/tasks/{task.id}/test-runs")
+        assert listing.status_code == 200
+        row = listing.json()[0]["resource_usage"]["containers"][0]
+        assert row["oom_killed"] and row["logs"] is None
+        detail = await authed_client.get(f"/tasks/{task.id}/test-runs/{run.id}")
+        assert detail.status_code == 200
+        assert detail.json()["resource_usage"]["containers"][0]["logs"] == "Saved stderr"
+
+
+class TestMetricFailureIsolation:
+    async def test_result_and_cleanup(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(test_runs, "run_directory", lambda *_: tmp_path)
+        original_update = test_runs.update_run
+
+        async def update(run_id: uuid.UUID, **values: Any) -> None:
+            if "heartbeat_at" not in values:
+                await original_update(run_id, **values)
+
+        monkeypatch.setattr(test_runs, "update_run", update)
+        monkeypatch.setattr(test_runs, "prepare", AsyncMock())
+        monkeypatch.setattr(
+            test_runs.ComposeExecutor,
+            "command",
+            AsyncMock(side_effect=test_runs.ComposeFailed(1, "test failed")),
+        )
+        monkeypatch.setattr(TestRunMonitor, "sample", AsyncMock(return_value=RunResources()))
+        monkeypatch.setattr(
+            TestRunMonitor, "finish", AsyncMock(side_effect=RuntimeError("diagnostic failed"))
+        )
+        monkeypatch.setattr(test_runs, "save_reports", AsyncMock(return_value=[]))
+        cleanup = AsyncMock()
+        monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
+        await test_runs.execute_run(run.id)
+        await db_session.refresh(run)
+        assert run.status == "failed" and run.exit_code == 1
+        assert run.finished_at is not None
+        assert RunResources.model_validate(run.resource_usage).finalized
+        cleanup.assert_awaited_once()
+
+    async def test_invalid_utf8_logs(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+
+        process = SimpleNamespace(
+            returncode=0, communicate=AsyncMock(return_value=(b"out\xff", b"err\xfe"))
+        )
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+        output = await test_runs.docker_command("logs", "container")
+        assert "out" in output and "err" in output and "\ufffd" in output

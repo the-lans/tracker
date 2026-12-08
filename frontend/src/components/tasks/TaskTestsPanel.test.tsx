@@ -65,3 +65,32 @@ for (const { status, started, finished, duration } of timeCases) {
     expect(screen.getByText(/Создан:/)).toBeInTheDocument();
   });
 }
+
+test("диагностика контейнера остаётся доступной после очистки прогона", async ({ api }) => {
+  api.respond("GET /tasks/task/test-runs", [{
+    id: "run", task_id: "task", repository_id: "repo", check: "integration", source: "manual",
+    status: "ci_error", cleanup_status: "done", cleanup_error: null, exit_code: 1,
+    logs: "", error: "OOM", report_files: [], created_at: "2026-12-08T12:00:00Z",
+    started_at: null, finished_at: null,
+    resource_usage: {
+      measured_at: "2026-12-08T12:01:00Z", finalized: true, collection_error: null,
+      containers: [{
+        id: "mysql", name: "tracker-check-mysql", service: "master_db",
+        measured_at: "2026-12-08T12:01:00Z", status: "exited",
+        memory_bytes: null, memory_peak_bytes: 250 * 1024 ** 2,
+        memory_limit_bytes: 256 * 1024 ** 2, cpu_percent: null, cpu_peak_percent: 23,
+        cpu_limit: 0.25, pids: null, pids_limit: 128, exit_code: 1, oom_killed: true,
+        health: null, error: null, logs: "Unable to start server",
+      }],
+    },
+  }]);
+  const { user } = renderWithProviders(<TaskTestsPanel taskId="task" />);
+  const summary = await screen.findByText("Ресурсы контейнеров", { selector: "summary" });
+  expect(summary.parentElement).not.toHaveAttribute("open");
+  await user.click(summary);
+  expect(screen.getByText("OOM: нехватка памяти")).toBeInTheDocument();
+  expect(screen.getByText(/250.0 МБ/)).toBeInTheDocument();
+  expect(screen.getByText(/CPU 100% = одно ядро/)).toBeInTheDocument();
+  await user.click(screen.getByText(/Диагностика: master_db/));
+  expect(screen.getByText("Unable to start server")).toBeVisible();
+});

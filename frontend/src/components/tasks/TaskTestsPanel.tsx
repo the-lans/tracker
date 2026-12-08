@@ -1,3 +1,4 @@
+import { TestRunResources } from "@/components/tasks/TestRunResources";
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
@@ -78,6 +79,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
           href={`/api/tasks/${taskId}/artifacts/${run.log_artifact.split("/").map(encodeURIComponent).join("/")}`}>
           Скачать полный журнал
         </a>}
+        <TestRunResources resources={run.resource_usage} taskId={taskId} runId={run.id} />
         <TestRunLogs taskId={taskId} runId={run.id} />
         {run.report_files.length > 0 && <div className="flex flex-wrap gap-3 text-small">
           {run.report_files.map((path) => <a key={path} className="text-accent underline" download
