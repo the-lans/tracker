@@ -69,7 +69,12 @@ async def list_test_runs(
         .order_by(TestRun.created_at.desc())
         .limit(100)
     )
-    return [dict(row) for row in rows.mappings()]
+    result = [dict(row) for row in rows.mappings()]
+    for row in result:
+        if row["resource_usage"]:
+            for container in row["resource_usage"].get("containers", []):
+                container["logs"] = None
+    return result
 
 
 @router.get("/{task_id}/test-runs/{run_id}", response_model=TestRunResponse)

@@ -32,6 +32,7 @@ class TestRun(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     cleanup_status: Mapped[str] = mapped_column(sa.String, default="pending")
     cleanup_error: Mapped[str | None] = mapped_column(sa.Text)
     exit_code: Mapped[int | None]
+    resource_usage: Mapped[JsonValue | None] = mapped_column(JSONB)
     logs: Mapped[str] = mapped_column(sa.Text, default="")
     error: Mapped[str | None] = mapped_column(sa.Text)
     log_artifact: Mapped[str | None] = mapped_column(sa.Text)

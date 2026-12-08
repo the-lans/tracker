@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import { expect } from "vitest";
 import { RepositoryTestingForm } from "@/components/repositories/RepositoryTestingForm";
 import { test } from "@/test/fixtures";
@@ -50,4 +50,16 @@ test("системные коды нельзя объявить провалом
   await user.click(screen.getByRole("button", { name: "Сохранить" }));
   expect(api.mutations()).toEqual([]);
   expect(toasts.error).toHaveBeenCalledWith("Коды провала проверки задаются числами от 1 до 124 через запятую");
+});
+
+test("lint по умолчанию без зависимостей, при необходимости их можно включить", async ({ api }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  const lint = screen.getByRole("switch", { name: "Линтеры: запускать зависимости Compose" });
+  expect(lint).toHaveAttribute("aria-checked", "false");
+  expect(screen.getByRole("switch", { name: "Unit-тесты: запускать зависимости Compose" })).toHaveAttribute("aria-checked", "true");
+  await user.click(lint);
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual(expect.objectContaining({
+    method: "PATCH", body: { test_profile: expect.objectContaining({ start_dependencies: { lint: true } }) },
+  })));
 });

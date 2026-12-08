@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from services import test_runs
 from services.errors import ValidationError
 from services.test_resources import MIB, limit_test_services, memory_bytes
 from services.test_resources import TestResourceBudget as Budget
+from services.test_run_metrics import RunResources, TestRunMonitor
 
 
 class TestResourceBudget:
@@ -121,8 +123,8 @@ class TestResourceBudget:
         else:
             await test_runs.build_test_images(executor)
         create, build = commands
-        assert "memory=1073741824" in create
-        assert "memory-swap=1073741824" in create
+        assert "memory=2147483648" in create
+        assert "memory-swap=2147483648" in create
         assert "cpu-quota=100000" in create
         assert "default-load=true" in create
         assert "--builder" in build
@@ -155,3 +157,239 @@ class TestResourceBudget:
         )
         with pytest.raises(RuntimeError, match="Сбой сборки" if build_failed else "Сбой очистки"):
             await test_runs.build_test_images(executor)
+
+
+class TestRoleBudgets:
+    def test_selected_app_gets_remaining_memory(self) -> None:
+        services: dict[str, Any] = {
+            "app": {},
+            "master_db": {"image": "mysql:8.0"},
+            "db": {"image": "postgres:16-alpine"},
+            "cache": {"image": "redis:7"},
+        }
+        limit_test_services(services, Budget(2048 * MIB, 1, 128), main_service="app")
+        assert {k: v["mem_limit"] // MIB for k, v in services.items()} == {
+            "app": 1216,
+            "master_db": 512,
+            "db": 256,
+            "cache": 64,
+        }
+        assert sum(v["cpus"] for v in services.values()) == 1
+        assert services["master_db"]["cpus"] == 0.25
+
+    def test_lint_gets_entire_budget(self) -> None:
+        services: dict[str, Any] = {"app": {}}
+        limit_test_services(services, Budget(2048 * MIB, 1, 128), main_service="app")
+        assert services["app"]["mem_limit"] == 2048 * MIB
+        assert services["app"]["cpus"] == 1
+
+    def test_smaller_dependency_cap(self) -> None:
+        services: dict[str, Any] = {"app": {}, "db": {"image": "postgres:16", "mem_limit": "128m"}}
+        limit_test_services(services, Budget(2048 * MIB, 1, 128), main_service="app")
+        assert services["db"]["mem_limit"] == 128 * MIB
+        assert services["app"]["mem_limit"] == 1920 * MIB
+
+    def test_small_budget_rejected_before_launch(self) -> None:
+        with pytest.raises(ValidationError, match="недостаточно"):
+            limit_test_services(
+                {"app": {}, "db": {"image": "mysql:8"}},
+                Budget(512 * MIB, 1, 128),
+                main_service="app",
+            )
+
+    def test_lint_without_dependencies(self) -> None:
+        config: dict[str, Any] = {"services": {"app": {"depends_on": {"db": {}}}}}
+        selected = test_runs.select_test_services(config, "app", start_dependencies=False)
+        assert list(selected["services"]) == ["app"]
+        assert selected["services"]["app"]["depends_on"] == {}
+        assert config["services"]["app"]["depends_on"] == {"db": {}}
+        with pytest.raises(ValidationError):
+            test_runs.select_test_services(config, "app")
+
+    def test_tests_keep_transitive_dependencies(self) -> None:
+        config: dict[str, Any] = {
+            "services": {
+                "app": {"depends_on": {"db": {}}},
+                "db": {"depends_on": {"cache": {}}},
+                "cache": {},
+                "unused": {},
+            }
+        }
+        selected = test_runs.select_test_services(config, "app")
+        assert set(selected["services"]) == {"app", "db", "cache"}
+
+
+class TestLintPreparation:
+    @pytest.mark.parametrize("dependencies", [False, True])
+    async def test_selected_services(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        dependencies: bool,
+    ) -> None:
+        repository = tmp_path / "repository"
+        (repository / ".git").mkdir(parents=True)
+        directory = tmp_path / "runs" / "run"
+        directory.mkdir(parents=True)
+        run = TestRun(
+            id=uuid.uuid4(),
+            task_id=uuid.uuid4(),
+            logs="",
+            check="lint",
+            repository_name="repository",
+            profile={
+                "compose_files": ["compose.yml"],
+                "service": "app",
+                "commands": {"lint": "ruff check app"},
+                "start_dependencies": {"lint": True} if dependencies else {},
+            },
+        )
+        executor = test_runs.ComposeExecutor(run, directory)
+        config: dict[str, Any] = {
+            "services": {
+                "app": {"depends_on": {"master_db": {}, "db": {}, "redis": {}}},
+                "master_db": {"image": "mysql:8"},
+                "db": {"image": "postgres:16"},
+                "redis": {"image": "redis:7"},
+            }
+        }
+        commands: list[list[str]] = []
+
+        def snapshot(source: Path, destination: Path) -> None:
+            destination.mkdir()
+            (destination / "compose.yml").write_text("services: {}")
+
+        async def command(args: list[str], **kwargs: Any) -> str:
+
+            commands.append(args)
+            return json.dumps(config)
+
+        monkeypatch.setattr(test_runs, "snapshot_repository", snapshot)
+        monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=None))
+        monkeypatch.setattr(test_runs, "prepare_local_base_images", AsyncMock())
+        monkeypatch.setattr(executor, "command", command)
+        monkeypatch.setenv("TRACKER_TEST_MEMORY_MB", "2048")
+        await test_runs.prepare(executor)
+
+        result = json.loads((directory / "compose.json").read_text())
+        assert (len(result["services"]) == 4) is dependencies
+        assert any("up" in args for args in commands) is dependencies
+        assert result["services"]["app"]["mem_limit"] == (1216 if dependencies else 2048) * MIB
+
+
+class TestBuiltDatabaseBudget:
+    async def test_built_mysql_budget(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=None))
+        monkeypatch.setenv("TRACKER_TEST_MEMORY_MB", "2048")
+        run_id = uuid.uuid4()
+        result = await test_runs.isolated_config(
+            {
+                "services": {
+                    "app": {},
+                    "master_db": {
+                        "image": "mysql:8.0",
+                        "build": {"context": str(tmp_path)},
+                    },
+                }
+            },
+            snapshot=tmp_path,
+            run_id=run_id,
+            main_service="app",
+        )
+        mysql = result["services"]["master_db"]
+        assert mysql["image"] == f"{test_runs.project_name(run_id)}-master_db:latest"
+        assert mysql["mem_limit"] == 512 * MIB
+        assert mysql["cpus"] == pytest.approx(4 / 13)
+
+
+class TestUnusedComposeResources:
+    @pytest.mark.parametrize("enabled", [False, True])
+    async def test_external_resources(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        enabled: bool,
+    ) -> None:
+        monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=None))
+        config: dict[str, Any] = {
+            "services": {
+                "app": {"depends_on": {"db": {}}},
+                "db": {
+                    "image": "mysql:8",
+                    "networks": {"database": {}},
+                    "volumes": [{"type": "volume", "source": "data", "target": "/var/lib/mysql"}],
+                    "configs": [{"source": "db_config"}],
+                    "secrets": ["db_password"],
+                },
+            },
+            "volumes": {"data": {"external": True}},
+            "networks": {"default": {}, "database": {"external": True}},
+            "configs": {"db_config": {"file": "db.conf"}},
+            "secrets": {"db_password": {"file": "secret.txt"}},
+        }
+        selected = test_runs.select_test_services(config, "app", start_dependencies=enabled)
+        if enabled:
+            with pytest.raises(ValidationError, match="внешние тома"):
+                await test_runs.isolated_config(
+                    selected, snapshot=tmp_path, run_id=uuid.uuid4(), main_service="app"
+                )
+        else:
+            assert not selected["volumes"] and not selected["configs"] and not selected["secrets"]
+            assert list(selected["networks"]) == ["default"]
+            result = await test_runs.isolated_config(
+                selected, snapshot=tmp_path, run_id=uuid.uuid4(), main_service="app"
+            )
+            assert list(result["services"]) == ["app"]
+        assert config["volumes"]["data"]["external"] is True
+
+
+class TestBuilderDiagnosticOrder:
+    @pytest.mark.parametrize("failure", [None, "build", "capture"])
+    async def test_capture_before_cleanup(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        failure: str | None,
+    ) -> None:
+
+        run_id = uuid.uuid4()
+        executor = test_runs.ComposeExecutor(TestRun(id=run_id, logs=""), tmp_path)
+        monitor = TestRunMonitor(run_id, AsyncMock(), lambda t: t)
+        executor.resource_monitor = monitor
+        events: list[str] = []
+
+        async def command(args: list[str], **kwargs: Any) -> str:
+            if "build" in args and failure == "build":
+                raise RuntimeError("build failed")
+            return ""
+
+        async def capture(*, failed: bool) -> RunResources:
+            events.append("capture")
+            assert failed == (failure == "build")
+            if failure == "capture":
+                raise RuntimeError("metrics failed")
+            return RunResources()
+
+        async def update(*args: Any, **kwargs: Any) -> None:
+            events.append("persist")
+
+        async def remove(*args: str) -> str:
+            events.append("remove")
+            return ""
+
+        monkeypatch.setattr(executor, "command", command)
+        monkeypatch.setattr(monitor, "capture", capture)
+        monkeypatch.setattr(test_runs, "update_run", update)
+        monkeypatch.setattr(test_runs, "docker_command", remove)
+        if failure == "build":
+            with pytest.raises(RuntimeError, match="build failed"):
+                await test_runs.build_test_images(executor)
+        else:
+            await test_runs.build_test_images(executor)
+        assert events == (
+            ["capture", "remove"] if failure == "capture" else ["capture", "persist", "remove"]
+        )

@@ -22,6 +22,7 @@ class TestProfile(BaseModel):
     service: str = Field(default="app", min_length=1)
     working_directory: str | None = None
     commands: dict[str, str] = Field(default_factory=dict)
+    start_dependencies: dict[str, bool] = Field(default_factory=dict)
     failure_exit_codes: dict[str, list[int]] = Field(default_factory=dict)
     environment: dict[str, str] = Field(default_factory=dict)
     timeout_seconds: int = Field(

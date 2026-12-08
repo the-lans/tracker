@@ -8,6 +8,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field
 
 from services.test_profile_types import TestProfile as TestProfile
+from services.test_run_metrics import RunResources
 
 
 class DetectProfileRequest(BaseModel):
@@ -34,6 +35,7 @@ class TestRunResponse(BaseModel):
     cleanup_status: str
     cleanup_error: str | None
     exit_code: int | None
+    resource_usage: RunResources | None = None
     logs: str = ""
     error: str | None
     log_artifact: str | None = None

@@ -169,7 +169,7 @@ services:
       # воркера сессий (session-worker, `--concurrency`).
       SESSION_WORKER_CONCURRENCY: ${SESSION_WORKER_CONCURRENCY:-4}
       # Бюджет всего Compose-прогона; меньшие лимиты репозитория сохраняются.
-      TRACKER_TEST_MEMORY_MB: ${TRACKER_TEST_MEMORY_MB:-1024}
+      TRACKER_TEST_MEMORY_MB: ${TRACKER_TEST_MEMORY_MB:-2048}
       TRACKER_TEST_CPUS: ${TRACKER_TEST_CPUS:-1}
       TRACKER_TEST_PIDS_LIMIT: ${TRACKER_TEST_PIDS_LIMIT:-128}
       # Раздел 15.5: время развёртывания на странице «Мониторинг» — его пишет

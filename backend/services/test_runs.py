@@ -52,6 +52,7 @@ from services.test_resources import (
     limit_test_services,
     memory_bytes,
 )
+from services.test_run_metrics import SAMPLE_INTERVAL_SECONDS, TestRunMonitor
 
 SERVICE_FIELDS = frozenset(
     {
@@ -318,6 +319,7 @@ class ComposeExecutor:
         self.task_code = task_code
         self.archive_failed = False
         self.archive_created = False
+        self.resource_monitor: TestRunMonitor | None = None
 
         self.environment = {
             key: value for key, value in os.environ.items() if key in DOCKER_ENVIRONMENT_FIELDS
@@ -594,6 +596,7 @@ async def isolated_config(
     *,
     snapshot: Path,
     run_id: uuid.UUID,
+    main_service: str | None = None,
 ) -> dict[str, Any]:
     """
     Преобразует Compose в окружение без общих портов, сетей и данных.
@@ -680,7 +683,6 @@ async def isolated_config(
             for additional in build.get("additional_contexts", {}).values():
                 if not Path(additional).resolve().is_relative_to(snapshot.resolve()):
                     raise ValidationError("Контекст сборки должен находиться внутри снимка")
-            service["image"] = f"{name}-{service_name}:latest"
         mounts = []
         for index, entry in enumerate(service.get("volumes", [])):
             entry = dict(entry)
@@ -713,7 +715,12 @@ async def isolated_config(
                 )
             mounts.append(entry)
         service["volumes"] = mounts
-    limit_test_services(config["services"], TestResourceBudget.from_environment())
+    limit_test_services(
+        config["services"], TestResourceBudget.from_environment(), main_service=main_service
+    )
+    for service_name, service in config["services"].items():
+        if service.get("build"):
+            service["image"] = f"{name}-{service_name}:latest"
     return {
         "name": name,
         "services": config["services"],
@@ -722,12 +729,16 @@ async def isolated_config(
     }
 
 
-def select_test_services(config: dict[str, Any], selected: str) -> dict[str, Any]:
+def select_test_services(
+    config: dict[str, Any], selected: str, *, start_dependencies: bool = True
+) -> dict[str, Any]:
     """
     Выбранный сервис и его транзитивные зависимости; остальные не расходуют бюджет.
     """
     services = config.get("services", {})
     required: set[str] = set()
+    if not start_dependencies and selected in services:
+        services = {selected: {**services[selected], "depends_on": {}}}
 
     def visit(name: str) -> None:
         if name in required:
@@ -743,9 +754,35 @@ def select_test_services(config: dict[str, Any], selected: str) -> dict[str, Any
             visit(dependency)
 
     visit(selected)
-    return {
+    result = {
         **config,
         "services": {name: service for name, service in services.items() if name in required},
+    }
+    return prune_unused_resources(result)
+
+
+def prune_unused_resources(config: dict[str, Any]) -> dict[str, Any]:
+    """
+    Оставляет глобальные ресурсы только выбранных сервисов.
+    """
+    used: dict[str, set[str]] = {
+        key: set() for key in ("volumes", "networks", "configs", "secrets")
+    }
+    for service in config["services"].values():
+        used["networks"].update(service.get("networks", {"default": {}}))
+        for volume in service.get("volumes", []):
+            if volume.get("type") == "volume" and volume.get("source"):
+                used["volumes"].add(volume["source"])
+        for key in ("configs", "secrets"):
+            for entry in service.get(key, []):
+                used[key].add(entry if isinstance(entry, str) else entry["source"])
+    return {
+        **config,
+        **{
+            key: {name: value for name, value in config[key].items() if name in names}
+            for key, names in used.items()
+            if key in config
+        },
     }
 
 
@@ -820,8 +857,17 @@ async def prepare(executor: ComposeExecutor) -> None:
     config = json.loads(await executor.command(args, capture=True))
     if profile.service not in config.get("services", {}):
         raise ValidationError("Сервис выполнения отсутствует в Compose")
-    config = select_test_services(config, profile.service)
-    config = await isolated_config(config, snapshot=snapshot, run_id=run.id)
+    config = select_test_services(
+        config,
+        profile.service,
+        start_dependencies=profile.start_dependencies.get(run.check, run.check != "lint"),
+    )
+    config = await isolated_config(
+        config,
+        snapshot=snapshot,
+        run_id=run.id,
+        main_service=profile.service,
+    )
     if profile.working_directory:
         config["services"][profile.service]["working_dir"] = profile.working_directory
     for service in config["services"].values():
@@ -897,11 +943,27 @@ async def build_test_images(executor: ComposeExecutor) -> None:
         # Не используем executor: отмена прогона не должна отменять очистку builder.
         pending_error = sys.exception()
         try:
-            await docker_command("buildx", "rm", "--force", name)
-        except (RuntimeError, OSError, TimeoutError):
-            if pending_error is None:
-                raise
-            logger.warning("test_builder_cleanup_failed", run_id=str(executor.run.id))
+            if executor.resource_monitor is not None:
+                try:
+                    resources = await executor.resource_monitor.capture(
+                        failed=pending_error is not None
+                    )
+                    await update_run(
+                        executor.run.id, resource_usage=resources.model_dump(mode="json")
+                    )
+                except Exception:
+                    logger.warning("test_builder_metrics_failed", run_id=str(executor.run.id))
+        finally:
+            await remove_test_builder(executor.run.id, pending_error=pending_error)
+
+
+async def remove_test_builder(run_id: uuid.UUID, *, pending_error: BaseException | None) -> None:
+    try:
+        await docker_command("buildx", "rm", "--force", project_name(run_id))
+    except (RuntimeError, OSError, TimeoutError):
+        if pending_error is None:
+            raise
+        logger.warning("test_builder_cleanup_failed", run_id=str(run_id))
 
 
 async def docker_command(*args: str) -> str:
@@ -921,7 +983,8 @@ async def docker_command(*args: str) -> str:
         raise
     if process.returncode:
         raise RuntimeError(stderr.decode(errors="replace")[-2000:])
-    return stdout.decode().strip()
+    output = stdout + stderr if args and args[0] == "logs" else stdout
+    return output.decode(errors="replace").strip()
 
 
 async def cleanup_run(run_id: uuid.UUID, *, include_agent: bool = True) -> None:
@@ -1116,10 +1179,23 @@ async def execute_run(run_id: uuid.UUID) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     executor = ComposeExecutor(run, directory, task_code=task.code)
 
+    monitor = TestRunMonitor(
+        run_id,
+        docker_command,
+        lambda text: redact(text, run.profile.get("environment", {})),
+    )
+
+    executor.resource_monitor = monitor
+
     async def heartbeat() -> None:
         while True:
-            await update_run(run_id, heartbeat_at=datetime.now(UTC))
-            await asyncio.sleep(RUN_HEARTBEAT_SECONDS)
+            snapshot = await monitor.sample()
+            await update_run(
+                run_id,
+                heartbeat_at=datetime.now(UTC),
+                resource_usage=snapshot.model_dump(mode="json"),
+            )
+            await asyncio.sleep(SAMPLE_INTERVAL_SECONDS)
 
     pulse = asyncio.create_task(heartbeat())
     executing = False
@@ -1203,8 +1279,27 @@ async def execute_run(run_id: uuid.UUID) -> None:
             termination_reason=termination_reason,
         )
         pulse.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        try:
             await pulse
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.warning("test_metrics_sampling_failed", run_id=str(run_id))
+        try:
+            resources = await monitor.finish(failed=status != "passed")
+        except Exception:
+            logger.warning("test_metrics_finalization_failed", run_id=str(run_id))
+            resources = monitor.snapshot.model_copy(deep=True)
+            resources.collection_error = "Не удалось завершить сбор диагностики"
+            resources.finalized = True
+        if status not in {"passed", "cancelled", "timed_out"} and any(
+            row.oom_killed for row in resources.containers
+        ):
+            termination_reason = "oom_killed"
+            status = "ci_error"
+            error = "Docker подтвердил нехватку памяти (OOM): " + ", ".join(
+                row.service for row in resources.containers if row.oom_killed
+            )
         try:
             reports = await save_reports(run, task, directory, container_expected=executing)
         except (OSError, ValidationError, TimeoutError) as exc:
@@ -1214,6 +1309,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
                 exit_code=exit_code,
                 error=redact(str(exc), run.profile.get("environment", {})),
                 termination_reason="report_error",
+                resource_usage=resources.model_dump(mode="json"),
                 log_artifact=executor.log_artifact,
                 finished_at=datetime.now(UTC),
                 cleanup_status="failed",
@@ -1228,6 +1324,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
             finished_at=datetime.now(UTC),
             report_files=reports,
             termination_reason=termination_reason,
+            resource_usage=resources.model_dump(mode="json"),
             log_artifact=executor.log_artifact,
         )
         with contextlib.suppress(RuntimeError, OSError, TimeoutError):

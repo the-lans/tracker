@@ -1140,6 +1140,7 @@ export interface ApiErrorBody {
 
 
 export interface TestProfile {
+  start_dependencies?: Record<string, boolean>;
   failure_exit_codes?: Record<string, number[]>;
   working_directory?: string | null;
   compose_files: string[];
@@ -1150,7 +1151,36 @@ export interface TestProfile {
   report_paths: string[];
 }
 
+export interface ContainerResources {
+  id: string;
+  name: string;
+  service: string;
+  measured_at: string;
+  status: string;
+  memory_bytes: number | null;
+  memory_peak_bytes: number | null;
+  memory_limit_bytes: number | null;
+  cpu_percent: number | null;
+  cpu_peak_percent: number | null;
+  cpu_limit: number | null;
+  pids: number | null;
+  pids_limit: number | null;
+  exit_code: number | null;
+  oom_killed: boolean;
+  health: string | null;
+  error: string | null;
+  logs: string | null;
+}
+
+export interface RunResources {
+  measured_at: string | null;
+  containers: ContainerResources[];
+  collection_error: string | null;
+  finalized: boolean;
+}
+
 export interface TestRun {
+  resource_usage?: RunResources | null;
   id: string;
   task_id: string;
   repository_id: string;

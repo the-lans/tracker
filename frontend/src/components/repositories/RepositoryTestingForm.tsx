@@ -3,6 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { useUpdateRepository } from "@/hooks/useRepositories";
 import { api } from "@/lib/apiClient";
@@ -76,6 +77,13 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     {CHECKS.map(({ key, label }) => <div key={key}><Label htmlFor={`check-${key}`}>{label}</Label>
       <Input id={`check-${key}`} placeholder={`sh /app/scripts/${key}.sh`} value={profile.commands[key] ?? ""}
         onChange={(e) => setProfile({ ...profile, commands: { ...profile.commands, [key]: e.target.value } })} />
+      <div className="my-2 flex items-center gap-2">
+        <Switch id={`dependencies-${key}`} checked={profile.start_dependencies?.[key] ?? key !== "lint"}
+          onCheckedChange={(checked) => setProfile({ ...profile, start_dependencies: {
+            ...profile.start_dependencies, [key]: checked,
+          } })} />
+        <Label htmlFor={`dependencies-${key}`}>{label}: запускать зависимости Compose</Label>
+      </div>
       <Label htmlFor={`failure-${key}`}>{label}: коды провала проверки</Label>
       <Input id={`failure-${key}`} placeholder="Например: 1"
         value={failureCodes[key] ?? ""}

@@ -1,4 +1,6 @@
-"""Обязательный бюджет одноразового Compose-прогона на общем сервере."""
+"""
+Обязательный бюджет одноразового Compose-прогона на общем сервере.
+"""
 
 from __future__ import annotations
 
@@ -15,7 +17,7 @@ MIN_SERVICE_MEMORY = 64 * MIB
 MEMORY_BUDGET_ENV = "TRACKER_TEST_MEMORY_MB"
 CPU_BUDGET_ENV = "TRACKER_TEST_CPUS"
 PIDS_LIMIT_ENV = "TRACKER_TEST_PIDS_LIMIT"
-DEFAULT_MEMORY_MB = 1024
+DEFAULT_MEMORY_MB = 2048
 DEFAULT_CPUS = 1.0
 DEFAULT_PIDS_LIMIT = 128
 MIN_CPUS = 0.01
@@ -29,6 +31,11 @@ _CPU_ALIASES = (
     "cpu_rt_period",
 )
 CPU_PERIOD = 100_000
+DEPENDENCY_MEMORY_MB = {"mysql": 512, "mariadb": 512, "postgres": 256, "redis": 64}
+DEPENDENCY_CPU_WEIGHTS = {"mysql": 4, "mariadb": 4, "postgres": 2, "redis": 1}
+MAIN_CPU_WEIGHT = 9
+DEFAULT_DEPENDENCY_MEMORY_MB = 256
+DEFAULT_DEPENDENCY_CPU_WEIGHT = 2
 _MEMORY = re.compile(r"(\d+(?:\.\d+)?)\s*([bkmg]?(?:i?b)?)", re.I)
 
 
@@ -91,40 +98,100 @@ def _cpu_limit(service: dict[str, Any], limits: dict[str, Any], cap: float) -> f
     return _positive_min(cap, service.get("cpus"), limits.get("cpus"), quota_cpus)
 
 
-def limit_test_services(services: dict[str, Any], budget: TestResourceBudget) -> None:
+def _service_role(service: dict[str, Any]) -> str:
+    return str(service.get("image", "")).rsplit("/", 1)[-1].split(":")[0].split("@")[0]
+
+
+def _memory_caps(
+    services: dict[str, Any], budget: TestResourceBudget, main_service: str | None
+) -> dict[str, int]:
+    if main_service is None:
+        return {name: budget.memory // len(services) for name in services}
+    if main_service not in services:
+        raise ValidationError("Сервис выполнения отсутствует в окружении")
+    caps: dict[str, int] = {}
+    for name, service in services.items():
+        if name == main_service:
+            continue
+        configured = service.get("deploy", {}).get("resources", {}).get("limits", {})
+        cap = DEPENDENCY_MEMORY_MB.get(_service_role(service), DEFAULT_DEPENDENCY_MEMORY_MB) * MIB
+        caps[name] = int(
+            _positive_min(
+                cap,
+                *(
+                    memory_bytes(value)
+                    for value in (service.get("mem_limit"), configured.get("memory"))
+                    if value is not None
+                ),
+            )
+        )
+    caps[main_service] = budget.memory - sum(caps.values())
+    if caps[main_service] < MIN_SERVICE_MEMORY:
+        raise ValidationError("Бюджета памяти недостаточно для зависимостей и сервиса проверки")
+    return caps
+
+
+def limit_test_services(
+    services: dict[str, Any], budget: TestResourceBudget, *, main_service: str | None = None
+) -> None:
     """
     Сумма лимитов всех сервисов укладывается в бюджет; меньшие лимиты сохраняются.
     """
     count = len(services)
     if not count:
         return
-    memory_cap, cpu_cap = budget.memory // count, budget.cpus / count
-    if memory_cap < MIN_SERVICE_MEMORY or cpu_cap < MIN_CPUS:
-        raise ValidationError("Слишком много сервисов для бюджета тестового прогона")
-    for service in services.values():
-        resources = service.setdefault("deploy", {}).setdefault("resources", {})
-        limits = resources.setdefault("limits", {})
-        memory = int(
-            _positive_min(
-                memory_cap,
-                *(
-                    memory_bytes(value)
-                    for value in (service.get("mem_limit"), limits.get("memory"))
-                    if value is not None
-                ),
-            )
+    memory_caps = _memory_caps(services, budget, main_service)
+    weights = {
+        name: (
+            MAIN_CPU_WEIGHT
+            if name == main_service
+            else DEPENDENCY_CPU_WEIGHTS.get(_service_role(service), DEFAULT_DEPENDENCY_CPU_WEIGHT)
         )
-        cpus = _cpu_limit(service, limits, cpu_cap)
-        pids = int(_positive_min(budget.pids, service.get("pids_limit"), limits.get("pids")))
-        # Приводим к одной форме: Compose требует совпадения deploy и полей сервиса.
-        for key in _CPU_ALIASES:
-            service.pop(key, None)
-        service.update(mem_limit=memory, memswap_limit=memory, cpus=cpus, pids_limit=pids, scale=1)
-        limits.update(memory=str(memory), cpus=str(cpus), pids=pids)
-        if "mem_reservation" in service:
-            service["mem_reservation"] = min(memory, memory_bytes(service["mem_reservation"]))
-        reservations = resources.get("reservations", {})
-        if "memory" in reservations:
-            reservations["memory"] = str(min(memory, memory_bytes(reservations["memory"])))
-        if "cpus" in reservations:
-            reservations["cpus"] = str(_positive_min(cpus, reservations["cpus"]))
+        if main_service
+        else 1
+        for name, service in services.items()
+    }
+    if (
+        budget.memory // count < MIN_SERVICE_MEMORY
+        or budget.cpus * min(weights.values()) / sum(weights.values()) < MIN_CPUS
+    ):
+        raise ValidationError("Слишком много сервисов для бюджета тестового прогона")
+    for name, service in services.items():
+        memory_cap = memory_caps[name]
+        cpu_cap = budget.cpus * weights[name] / sum(weights.values())
+        _set_service_limits(service, budget=budget, memory_cap=memory_cap, cpu_cap=cpu_cap)
+
+
+def _set_service_limits(
+    service: dict[str, Any],
+    *,
+    budget: TestResourceBudget,
+    memory_cap: int,
+    cpu_cap: float,
+) -> None:
+    resources = service.setdefault("deploy", {}).setdefault("resources", {})
+    limits = resources.setdefault("limits", {})
+    memory = int(
+        _positive_min(
+            memory_cap,
+            *(
+                memory_bytes(value)
+                for value in (service.get("mem_limit"), limits.get("memory"))
+                if value is not None
+            ),
+        )
+    )
+    cpus = _cpu_limit(service, limits, cpu_cap)
+    pids = int(_positive_min(budget.pids, service.get("pids_limit"), limits.get("pids")))
+    # Приводим к одной форме: Compose требует совпадения deploy и полей сервиса.
+    for key in _CPU_ALIASES:
+        service.pop(key, None)
+    service.update(mem_limit=memory, memswap_limit=memory, cpus=cpus, pids_limit=pids, scale=1)
+    limits.update(memory=str(memory), cpus=str(cpus), pids=pids)
+    if "mem_reservation" in service:
+        service["mem_reservation"] = min(memory, memory_bytes(service["mem_reservation"]))
+    reservations = resources.get("reservations", {})
+    if "memory" in reservations:
+        reservations["memory"] = str(min(memory, memory_bytes(reservations["memory"])))
+    if "cpus" in reservations:
+        reservations["cpus"] = str(_positive_min(cpus, reservations["cpus"]))
