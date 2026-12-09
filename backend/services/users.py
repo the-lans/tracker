@@ -234,3 +234,10 @@ async def set_ci_agent_model(
     await db_session.commit()
     await db_session.refresh(user)
     return user
+
+
+async def set_chat_auto_hide_days(db_session: AsyncSession, *, user: User, days: int) -> User:
+    user.chat_auto_hide_days = days
+    await db_session.commit()
+    await db_session.refresh(user)
+    return user

@@ -145,7 +145,7 @@ class TestManualRuns:
         task, repository = configured_task
         key = uuid.uuid4()
         await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -154,7 +154,7 @@ class TestManualRuns:
         )
         with pytest.raises(ConflictError):
             await test_runs.create_run(
-                db_session,
+                db=db_session,
                 task=task,
                 repository_id=uuid.uuid4(),
                 check="unit",
@@ -600,7 +600,7 @@ class TestRunCleanup:
 
         task, repository = configured_task
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -733,7 +733,7 @@ class TestCiSessionAccount:
         repository.test_profile["commands"]["lint"] = "echo lint"
         await db_session.commit()
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -890,7 +890,7 @@ class TestCiSessionAccount:
         repository.test_profile["commands"]["lint"] = "echo lint"
         await db_session.commit()
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -955,7 +955,7 @@ class TestCiSessionAccount:
         repository.test_profile["commands"]["lint"] = "echo lint"
         await db_session.commit()
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -1019,7 +1019,7 @@ class TestCiSessionAccount:
 
         task, repository = configured_task
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -1080,7 +1080,7 @@ class TestExecutionDiagnostics:
     ) -> None:
         task, repository = configured_task
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -1159,7 +1159,7 @@ class TestAgentFailureRace:
     ) -> None:
         task, repository = configured_task
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -1202,7 +1202,7 @@ class TestNewRunArtifacts:
         task.artifacts_cleaned_at = task.created_at
         await db_session.commit()
         await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -1224,7 +1224,7 @@ class TestDependencyResourceDiagnostics:
 
         task, repository = configured_task
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -1300,7 +1300,7 @@ class TestResourceApi:
 
         task, repository = configured_task
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",
@@ -1342,7 +1342,7 @@ class TestMetricFailureIsolation:
 
         task, repository = configured_task
         run = await test_runs.create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=repository.id,
             check="unit",

@@ -51,6 +51,7 @@ from claude_agent_sdk import (
 
 from app_logging.config import get_logger
 from clients.agent_timing import UserWaitClock as UserWaitClock
+from prompts.agent import TEST_COMMAND_INSTRUCTIONS
 from prompts.catalog import PromptTexts, prompt_text
 from services import agent_metrics
 from services.activity_status import activity_status
@@ -113,7 +114,9 @@ AbortHandler = Callable[[], Awaitable[None]]
 
 
 class ClaudeAgentClientProtocol(Protocol):
-    """Часть интерфейса `ClaudeSDKClient`, которой пользуется `ClaudeCodeSession`."""
+    """
+    Часть интерфейса `ClaudeSDKClient`, которой пользуется `ClaudeCodeSession`.
+    """
 
     def connect(self) -> Awaitable[None]: ...
     def disconnect(self) -> Awaitable[None]: ...
@@ -265,6 +268,7 @@ def build_claude_agent_options(
     cli_path: str | None = None,
     cli_env: Mapping[str, str] | None = None,
     prompt_texts: PromptTexts | None = None,
+    test_orchestrator: bool = True,
     additional_system_prompt: str | None = None,
 ) -> ClaudeAgentOptions:
     """
@@ -316,10 +320,12 @@ def build_claude_agent_options(
             ("system.kubernetes", bool(cli_env and cli_env.get("KUBECONFIG"))),
             ("system.twg", load_twg),
             ("system.git", "tracker-git" in mcp_servers),
-            ("system.tests", "tracker-tests" in mcp_servers),
+            ("system.tests", test_orchestrator and "tracker-tests" in mcp_servers),
         )
         if enabled
     ]
+    if test_orchestrator and "tracker-tests" in mcp_servers:
+        system_parts.append(TEST_COMMAND_INSTRUCTIONS)
     if additional_system_prompt:
         system_parts.append(additional_system_prompt)
     return ClaudeAgentOptions(
@@ -377,7 +383,9 @@ def _starts_text_block(message: StreamEvent) -> bool:
 
 
 def _text_delta_of(message: StreamEvent) -> str | None:
-    """Фрагмент текста ответа самого агента; события субагентов не показываются."""
+    """
+    Фрагмент текста ответа самого агента; события субагентов не показываются.
+    """
     if message.parent_tool_use_id is not None:
         return None
     event = message.event
@@ -447,7 +455,9 @@ class PublicationGuard(Protocol):
 
 
 class ClaudeCodeSession:
-    """Владелец единственного клиента активной сессии задачи (раздел 6.1, 6.2)."""
+    """
+    Владелец единственного клиента активной сессии задачи (раздел 6.1, 6.2).
+    """
 
     def __init__(
         self,
@@ -532,7 +542,9 @@ class ClaudeCodeSession:
 
     @property
     def _runs_cli(self) -> bool:
-        """Задача без LLM-аккаунта работает без процесса CLI — сессии в логах нет."""
+        """
+        Задача без LLM-аккаунта работает без процесса CLI — сессии в логах нет.
+        """
         return not isinstance(self._client, OfflineAgentClient)
 
     async def connect(self) -> None:

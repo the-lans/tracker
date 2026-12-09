@@ -57,6 +57,24 @@ class TestStopNotification:
         )
         assert events == [NotificationEvent.STOPPED]
 
+    async def test_pause_sends_notification(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[NotificationEvent] = []
+
+        async def record(_session: AsyncSession, *, event: NotificationEvent, task: Task) -> None:
+            events.append(event)
+
+        monkeypatch.setattr(task_status, "notify_task_event", record)
+        task = await _make_task(db_session, status=TaskStatus.IN_PROGRESS)
+        await transition_task_status(
+            db_session=db_session,
+            task_id=task.id,
+            from_status=task.status,
+            to_status=TaskStatus.PAUSED,
+        )
+        assert events == [NotificationEvent.PAUSED]
+
 
 async def _add_enabled_node(db_session: AsyncSession, task: Task, *, order_index: int) -> Node:
     pipeline = await db_session.get(Pipeline, task.pipeline_id) if task.pipeline_id else None
@@ -517,7 +535,9 @@ class TestRunAfterReset:
 
 
 class TestArchiveTransitions:
-    """Раздел 14.2: архив — из итога прогона, из архива — только в статус до запуска."""
+    """
+    Раздел 14.2: архив — из итога прогона, из архива — только в статус до запуска.
+    """
 
     @pytest.mark.parametrize(
         ("from_status", "to_status"),
@@ -585,7 +605,9 @@ class TestArchiveTransitions:
 
 
 class TestFinishedAt:
-    """Раздел 3.1 `tasks.finished_at`: от него считаются сроки архива и очистки."""
+    """
+    Раздел 3.1 `tasks.finished_at`: от него считаются сроки архива и очистки.
+    """
 
     @pytest.mark.parametrize(
         ("to_status", "failed_order_index"),

@@ -184,3 +184,40 @@ test("ошибка выбора версии снимает блокировку
   expect(store.snapshot().conflict).not.toBeNull();
   expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ draft: "Локальная копия" });
 });
+
+
+test.for(["", "  \n "])("заполняет очищенный черновик результатом модели: %j", async (empty) => {
+  const { store } = make();
+  store.setDraft("Правка до очистки"); store.setDraft(empty);
+  await store.acceptGeneratedDraft("Новый ответ модели");
+  expect(store.snapshot()).toMatchObject({ draft: "Новый ответ модели", dirtyDraft: false, conflict: null });
+});
+
+test("не заменяет непустую правку результатом генерации", async () => {
+  const { store } = make(); store.setDraft("Мой текст");
+  await store.acceptGeneratedDraft("Результат модели");
+  expect(store.snapshot()).toMatchObject({ draft: "Мой текст", dirtyDraft: true });
+});
+
+test("ожидает медленную запись очистки и сохраняет следующий ввод", async ({ api }) => {
+  let release!: () => void;
+  api.respond("PUT /chats/c1/draft", () => new Promise(resolve => { release = () => resolve({draft:"",reply_prompt:values.reply_prompt}); }));
+  const { store } = make(); store.setDraft("");
+  const save = store.flush();
+  const accept = store.acceptGeneratedDraft("Результат модели");
+  store.setDraft("Новая правка");
+  api.respond("PUT /chats/c1/draft", { draft:"Новая правка",reply_prompt:values.reply_prompt });
+  release(); await save; await accept;
+  expect(store.snapshot().draft).toBe("Новая правка");
+});
+
+
+test("сохраняет результат в очищенное поле, если на сервере оставалась предыдущая правка", async ({ api }) => {
+  const { store } = make(); store.setDraft("");
+  api.respond("PUT /chats/c1/draft", { draft:"Ответ модели", reply_prompt:values.reply_prompt });
+  await store.acceptGeneratedDraft("Ответ модели", "Предыдущая сохранённая правка");
+  expect(store.snapshot()).toMatchObject({ draft:"Ответ модели", dirtyDraft:true });
+  await store.flush();
+  expect(api.mutations()).toContainEqual({ method:"PUT", path:"/chats/c1/draft", body:{ draft:"Ответ модели", expected_draft:"Предыдущая сохранённая правка" } });
+  expect(store.snapshot()).toMatchObject({ draft:"Ответ модели", dirtyDraft:false });
+});

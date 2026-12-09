@@ -9,6 +9,7 @@ import json
 import subprocess
 import time
 import uuid
+from collections.abc import Sequence
 from threading import Event
 from typing import Any, TypedDict
 
@@ -294,6 +295,20 @@ def prepare_environment(
         except EnvironmentError as rollback_error:
             raise EnvironmentError(f"{error}; rollback incomplete: {rollback_error}") from error
         raise
+    environment = connection_environment(requested)
+    return {
+        "services": requested,
+        "network": network,
+        "environment": environment,
+        "note": (
+            "Export these test-only variables explicitly. Inspect repository-specific settings; "
+            "these are not production credentials. Data is ephemeral. "
+            "Call cleanup_environment when finished."
+        ),
+    }
+
+
+def connection_environment(requested: Sequence[str]) -> dict[str, str]:
     environment: dict[str, str] = {}
     if "mysql" in requested:
         environment.update(
@@ -320,16 +335,7 @@ def prepare_environment(
             REDIS_HOST="test-redis",
             REDIS_PORT="6379",
         )
-    return {
-        "services": requested,
-        "network": network,
-        "environment": environment,
-        "note": (
-            "Export these test-only variables explicitly. Inspect repository-specific settings; "
-            "these are not production credentials. Data is ephemeral. "
-            "Call cleanup_environment when finished."
-        ),
-    }
+    return environment
 
 
 def cleanup_environment(task_id: uuid.UUID) -> None:

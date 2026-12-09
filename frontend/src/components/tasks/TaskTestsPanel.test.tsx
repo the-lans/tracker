@@ -94,3 +94,56 @@ test("диагностика контейнера остаётся доступ�
   await user.click(screen.getByText(/Диагностика: master_db/));
   expect(screen.getByText("Unable to start server")).toBeVisible();
 });
+
+
+test("точечный запуск без профиля показывает команду и журнал в общей вкладке", async ({ api }) => {
+  api.respond("GET /tasks/task/test-runs", [{
+    id:"focused", task_id:"task", repository_id:"repo", check:"focused", source:"agent",
+    command:"tracker-prepare-python && .venv/bin/pytest tests/test_feature.py -q",
+    status:"passed", cleanup_status:"done", cleanup_error:null, exit_code:0, logs:"", error:null,
+    report_files:[], created_at:"2026-12-09T01:00:00Z", started_at:null, finished_at:null,
+  }]);
+  const { user } = renderWithProviders(<TaskTestsPanel taskId="task" />);
+  const summary = await screen.findByText("Команда проверки", { selector:"summary" });
+  expect(summary.parentElement).not.toHaveAttribute("open");
+  await user.click(summary);
+  expect(screen.getByText("tracker-prepare-python && .venv/bin/pytest tests/test_feature.py -q")).toBeVisible();
+  expect(screen.getByText("Логи")).toBeVisible();
+  expect(screen.getByText(/Агент может запускать точечные проверки/)).toBeVisible();
+});
+
+
+test("повтор после инфраструктурного сбоя показывает исходную причину и доступную остановку", async ({ api }) => {
+  api.respond("GET /tasks/task/test-runs", [{
+    id:"retry", task_id:"task", repository_id:"repo", check:"focused", source:"agent",
+    command:"pytest tests/test_feature.py -q", status:"retrying", cleanup_status:"done", cleanup_error:null,
+    exit_code:null, logs:"", error:"Повтор 1 из 1 через 5 с", report_files:[],
+    created_at:"2026-12-09T01:00:00Z", started_at:null, finished_at:null,
+    infrastructure_attempts:[{attempt:1,reason:"infrastructure_unavailable",error:"Соединение с Docker потеряно",exit_code:125,started_at:null,finished_at:null}],
+  }]);
+  const { user }=renderWithProviders(<TaskTestsPanel taskId="task" />);
+  expect(await screen.findByText("Ожидает повтора")).toBeVisible();
+  const summary=screen.getByText("Повторы после сбоев инфраструктуры (1)", {selector:"summary"});
+  expect(summary.parentElement).not.toHaveAttribute("open");
+  await user.click(summary);
+  expect(screen.getByText(/Соединение с Docker потеряно/)).toBeVisible();
+  await user.click(screen.getByRole("button", {name:"Остановить"}));
+  await waitFor(()=>expect(api.mutations()).toContainEqual({method:"POST",path:"/tasks/task/test-runs/retry/stop",body:undefined}));
+});
+
+
+test("большие ошибки не растягивают карточку и не убирают скачивание полного журнала", async ({ api }) => {
+  const long = "Сбой исполнителя проверки\n" + "ошибка\n".repeat(1000) + "СКРЫТЫЙ_ХВОСТ";
+  api.respond("GET /tasks/task/test-runs", [{
+    id:"big-error", task_id:"task", repository_id:"repo", check:"focused", source:"agent",
+    status:"ci_error", cleanup_status:"failed", cleanup_error:long, error:long, exit_code:125,
+    logs:"", report_files:[], log_artifact:"test-logs/big-error.log",
+    created_at:"2026-12-09T01:00:00Z", started_at:null, finished_at:null,
+  }]);
+  renderWithProviders(<TaskTestsPanel taskId="task" />);
+  const alerts = await screen.findAllByRole("alert");
+  expect(alerts).toHaveLength(2);
+  for (const alert of alerts) expect(alert).not.toHaveAttribute("open");
+  expect(screen.queryByText(/СКРЫТЫЙ_ХВОСТ/)).not.toBeInTheDocument();
+  expect(screen.getByRole("link", {name:"Скачать полный журнал"})).toHaveAttribute("href", "/api/tasks/task/artifacts/test-logs/big-error.log");
+});

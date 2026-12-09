@@ -79,7 +79,9 @@ from services.session_test_environment_worker import (
 from services.system_settings import get_llm_week_threshold
 from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import task_repos_path
+from services.test_command_checks import CommandCheckRequest, create_command_run
 from services.test_resources import MIB, TestResourceBudget
+from services.test_run_lock import execution_lock
 from services.test_run_output import (
     MCP_RESPONSE_BYTES,
     SUMMARY_BYTES,
@@ -87,6 +89,7 @@ from services.test_run_output import (
     compact_result,
     log_page,
 )
+from services.test_run_recovery import INFRA_RETRY_DELAY_SECONDS, MAX_INFRA_RETRIES
 from services.test_runs import (
     ACTIVE_STATUSES,
     CI_LIMIT_RECHECK_SECONDS,
@@ -171,11 +174,22 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                                 "repository_id": r.id,
                                 "name": r.name,
                                 "checks": list((r.test_profile or {}).get("commands", {})),
+                                "environment": "repository_profile"
+                                if r.test_profile is not None
+                                else "tracker_session",
+                                "working_directory": (r.test_profile or {}).get("working_directory")
+                                or (
+                                    None if r.test_profile is not None else "/workspace/repository"
+                                ),
                             }
                             for r in repositories
-                            if r.test_profile
                         ]
                     )
+                if name == "run_command":
+                    request = CommandCheckRequest.model_validate(args)
+                    run = await create_command_run(db, task=current, request=request)
+                    execute_test_run.delay(str(run.id))
+                    return response(compact_result(run))
                 if name in ("run_check", "run_ci"):
                     repository_id = uuid.UUID(args["repository_id"])
                     key = uuid.UUID(args["idempotency_key"])
@@ -189,7 +203,7 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                             )
                         )
                     run = await create_run(
-                        db,
+                        db=db,
                         task=current,
                         repository_id=repository_id,
                         check=args["check"],
@@ -222,7 +236,7 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
         except (AppError, ValueError, KeyError, TestEnvironmentError) as exc:
             return response(str(exc), error=True)
 
-    definitions: list[tuple[str, str, dict[str, type[str]]]] = [
+    definitions: list[tuple[str, str, dict[str, Any]]] = [
         ("profiles", "Список репозиториев задачи и доступных проверок.", {}),
         (
             "prepare_environment",
@@ -242,6 +256,22 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
             "run_check",
             "Запустить проверку. Передай новый UUID idempotency_key; повтори его при retry.",
             {"repository_id": str, "check": str, "idempotency_key": str},
+        ),
+        (
+            "run_command",
+            "Запустить точечную команду репозитория как прогон во вкладке тестов. "
+            "Например: tracker-prepare-python && .venv/bin/pytest tests/test_feature.py. "
+            "Сначала вызови profiles. С профилем используется его образ и окружение; "
+            "start_dependencies=true включает его зависимости. Без профиля команда выполняется "
+            "в /workspace/repository стандартного образа Tracker: services выбирает только "
+            "нужные mysql, postgres, redis, доступны те же тестовые переменные, что у "
+            "prepare_environment. В стандартном образе зависимости Python устанавливай "
+            "из lock-файла через "
+            "tracker-prepare-python в той же команде. Не передавай секреты в тексте команды. "
+            "Новый UUID idempotency_key для нового прогона; при retry сохрани все параметры. "
+            "Дождись get_check_result и cleanup_status=done. Сбой профиля не обходи "
+            "альтернативным окружением.",
+            CommandCheckRequest.model_json_schema(),
         ),
         (
             "run_ci",
@@ -491,7 +521,7 @@ async def create_ci_runs(
     results: list[dict[str, Any]] = []
     for check in CI_CHECKS:
         run = await create_run(
-            db,
+            db=db,
             task=task,
             repository_id=repository_id,
             check=check,
@@ -532,6 +562,13 @@ async def record_agent_failure(run_id: uuid.UUID, message: str, reason: str) -> 
 
 
 async def execute_ci_agent(run_id: uuid.UUID) -> bool:
+    with execution_lock(run_id) as owned:
+        if not owned:
+            return False
+        return await _execute_owned_ci_agent(run_id)
+
+
+async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
     async with async_session_factory() as db:
         run = (
             await db.execute(
@@ -667,6 +704,8 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
             options = build_claude_agent_options(
                 resume_session_id=None,
                 prompt_texts=prompt_texts,
+                # CI-исполнитель имеет только execute; profiles/run_command доступны оркестратору.
+                test_orchestrator=False,
                 cwd=task_repos_path(task),
                 # Единственный MCP-инструмент разрешён явно ниже; bypass не нужен
                 # и запрещает запуск CLI под root в стандартном образе воркера.
@@ -698,7 +737,9 @@ async def execute_ci_agent(run_id: uuid.UUID) -> bool:
                 on_rate_limit=rate_limit,
             )
             async with asyncio.timeout(
-                run.profile["timeout_seconds"] + CI_AGENT_SHUTDOWN_TIMEOUT_SECONDS
+                run.profile["timeout_seconds"] * (MAX_INFRA_RETRIES + 1)
+                + INFRA_RETRY_DELAY_SECONDS * MAX_INFRA_RETRIES
+                + CI_AGENT_SHUTDOWN_TIMEOUT_SECONDS
             ):
                 await client.connect()
                 turn = asyncio.create_task(

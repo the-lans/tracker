@@ -41,10 +41,10 @@ _ACTION_COUNT = "count"
 _ACTION_STOP = "stop"
 _ACTION_RECOVER = "recover"
 _CHAT_TABLE_EXISTS_SQL = "SELECT to_regclass('public.chats') IS NOT NULL"
-_CHAT_COUNT_SQL = "SELECT count(*) FROM chats WHERE generation_status = 'running'"
+_CHAT_COUNT_SQL = "SELECT count(*) FROM chats WHERE generation_status IN ('running', 'stopping')"
 _TEST_RUN_COUNT_SQL = (
     "SELECT count(*) FROM test_runs WHERE status IN "
-    "('queued','awaiting_limit','agent','preparing','running')"
+    "('queued','awaiting_limit','agent','preparing','running','retrying')"
 )
 
 

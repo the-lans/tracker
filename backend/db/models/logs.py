@@ -24,7 +24,9 @@ DECISION_CHECKPOINT_ID = "id"
 
 
 class NodeLog(UUIDPrimaryKeyMixin, Base):
-    """Единая история выполнения — каждая отправка в сессию/запуск скрипта (3.1)."""
+    """
+    Единая история выполнения — каждая отправка в сессию/запуск скрипта (3.1).
+    """
 
     __tablename__ = "node_logs"
 
@@ -92,7 +94,10 @@ class NodeLog(UUIDPrimaryKeyMixin, Base):
 
 class AppLog(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "app_logs"
-    __table_args__ = (sa.Index("ix_app_logs_created_at", sa.text("created_at DESC")),)
+    __table_args__ = (
+        sa.Index("ix_app_logs_created_at", sa.text("created_at DESC")),
+        sa.Index("ix_app_logs_source_created_at", "source", sa.text("created_at DESC")),
+    )
 
     level: Mapped[AppLogLevel] = mapped_column(pg_enum(AppLogLevel, name="app_log_level"))
     source: Mapped[str] = mapped_column(sa.String)

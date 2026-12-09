@@ -64,6 +64,7 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     read_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     generation_error: Mapped[str | None] = mapped_column(sa.Text)
     generation_input_encrypted: Mapped[str | None] = mapped_column(sa.Text)
+    generation_draft_snapshot: Mapped[str | None] = mapped_column(sa.Text)
     generation_prompt: Mapped[str | None] = mapped_column(sa.Text)
     generation_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     generation_next_attempt_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
@@ -85,6 +86,8 @@ class ChatMessage(UUIDPrimaryKeyMixin, Base):
     )
 
     chat_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("chats.id", ondelete="CASCADE"))
+    parent_generation_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid(), index=True)
+    local_input_encrypted: Mapped[str | None] = mapped_column(sa.Text)
     local_prompt: Mapped[str | None] = mapped_column(sa.Text)
     local_status: Mapped[str | None] = mapped_column(sa.Text)
     local_error: Mapped[str | None] = mapped_column(sa.Text)

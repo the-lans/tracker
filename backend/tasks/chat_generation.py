@@ -7,14 +7,18 @@ from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
 
+from app_logging.config import get_logger
 from db.models.chats import Chat, ChatMessage
 from db.session import async_session_factory
 from services.chat_generation import execute_generation
+from services.chat_generation_control import finish_stop
 from services.errors import ServiceUnavailableError
 from services.maintenance import maintenance_active
 from services.redis_connection import redis_connection
 from tasks.async_runner import run_with_fresh_pool
 from tasks.celery_app import celery_app
+
+logger = get_logger("chat_generation")
 
 
 @celery_app.task(name="generate_chat_reply")  # type: ignore[untyped-decorator]
@@ -56,13 +60,38 @@ async def recover_chat_generations() -> None:
         await db.execute(
             sa.update(ChatMessage)
             .where(
-                ChatMessage.id.in_(
-                    sa.select(Chat.generation_id).where(Chat.generation_status == "failed")
+                sa.or_(
+                    ChatMessage.id.in_(
+                        sa.select(Chat.generation_id).where(Chat.generation_status == "failed")
+                    ),
+                    ChatMessage.parent_generation_id.in_(
+                        sa.select(Chat.generation_id).where(Chat.generation_status == "failed")
+                    ),
                 ),
-                ChatMessage.local_status.in_(("queued", "running", "awaiting_limit")),
+                ChatMessage.local_status.in_(("queued", "running", "awaiting_limit", "injecting")),
             )
             .values(local_status="failed", local_error="Воркер генерации потерял связь")
         )
+        stopping = (
+            await db.execute(
+                sa.select(Chat.id, Chat.generation_id)
+                .where(
+                    Chat.generation_status == "stopping",
+                    sa.or_(
+                        Chat.generation_started_at.is_(None),
+                        Chat.generation_started_at < now - timedelta(minutes=3),
+                    ),
+                )
+                .limit(200)
+            )
+        ).all()
+        for chat_id, generation_id in stopping:
+            if generation_id is not None:
+                try:
+                    await finish_stop(db, chat_id=chat_id, generation_id=generation_id)
+                except Exception:
+                    await db.rollback()
+                    logger.warning("chat_stop_pending", chat_id=str(chat_id))
         ready = (
             await db.execute(
                 sa.select(Chat.id, Chat.generation_id)

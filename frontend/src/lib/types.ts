@@ -252,6 +252,7 @@ export interface User {
   ci_agent_provider: string;
   ci_agent_effort: ReasoningEffort;
   ci_agent_model: string;
+  chat_auto_hide_days: number;
   chat_start_llm_account_id: string | null;
   llm_compact_on_switch: boolean;
   /** Раздел 14.4: лимит параллельных задач, задаёт администратор (1–50). */
@@ -1185,6 +1186,8 @@ export interface TestRun {
   task_id: string;
   repository_id: string;
   check: string;
+  command?: string;
+  infrastructure_attempts?: { attempt: number; error: string | null; exit_code: number | null; reason: string; started_at: string | null; finished_at: string | null }[];
   source: string;
   status: string;
   cleanup_status: string;

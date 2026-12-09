@@ -6,6 +6,9 @@ export function ChatActivity({ chatId, generationId, active = false, history = f
   chatId: string; generationId: string; active?: boolean; history?: boolean;
 }) {
   const query = useAgentActivity(chatId, generationId, true, `/chats/${chatId}/activity/${generationId}`);
+  const status = active ? NodeLogStatus.RUNNING
+    : query.data?.node_status === NodeLogStatus.STOPPED ? NodeLogStatus.STOPPED
+    : query.data?.node_status === NodeLogStatus.FAILED ? NodeLogStatus.FAILED : NodeLogStatus.SUCCESS;
   return <AgentActivityView data={query.data} isError={query.isError} isLoading={query.isLoading}
-    status={active ? NodeLogStatus.RUNNING : NodeLogStatus.SUCCESS} history={history} />;
+    status={status} history={history} />;
 }

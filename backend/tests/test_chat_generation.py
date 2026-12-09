@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
@@ -29,10 +30,11 @@ from db.models.mcp import McpServer
 from db.models.repositories import Template, TemplateMcpServer
 from db.models.users import User
 from prompts.catalog import prompt_text
-from services import chat_generation, docker_mounts, knowledge_agent
+from services import chat_generation, chat_generation_control, docker_mounts, knowledge_agent
+from services.chat_followups import followup_query, queue_followup
 from services.chat_paths import session_directory
 from services.chat_workspace import RepositoryVersion
-from services.chats import create_chat, list_messages
+from services.chats import create_chat, list_messages, save_draft
 from services.chats import reset_context as reset_chat_context
 from services.ci_turn_gate import reservation_key
 from services.crypto import encrypt
@@ -107,12 +109,13 @@ async def test_generation_claim_stays_queued_if_deployment_starts(
         await redis_client.delete(MAINTENANCE_KEY)
 
 
+@pytest.mark.parametrize("state", ["running", "stopping"])
 async def test_deployment_counts_running_chat_generations(
-    db_session: AsyncSession, current_user: User
+    db_session: AsyncSession, current_user: User, state: str
 ) -> None:
 
     before = (await _deploy.deployment_state(db_session)).blockers
-    chat = Chat(id=uuid.uuid4(), user_id=current_user.id, title="Тест", generation_status="running")
+    chat = Chat(id=uuid.uuid4(), user_id=current_user.id, title="Тест", generation_status=state)
     db_session.add(chat)
     await db_session.flush()
     assert (await _deploy.deployment_state(db_session)).blockers == before + 1
@@ -204,6 +207,10 @@ async def _check_generation(
     with_mcp: bool = False,
     newer_unread: bool = False,
     with_knowledge: bool = False,
+    provider_error: str | None = None,
+    error_turns: int = 0,
+    stop_stage: str | None = None,
+    followup_case: str | None = None,
 ) -> None:
     account = await make_llm_account(db_session, owner_id=current_user.id)
     backup = await make_llm_account(db_session, owner_id=current_user.id) if account_error else None
@@ -242,21 +249,22 @@ async def _check_generation(
     chat.generation_id = generation_id
     chat.generation_status = "queued"
     chat.generation_prompt = prompt
+    chat.generation_draft_snapshot = chat.draft
     db_session.add(ChatMessage(id=uuid.uuid4(), chat_id=chat.id, author="U2", content="Где код?"))
     await db_session.commit()
     if discussion:
         chat.generation_mode = "discussion"
-        db_session.add(
-            ChatMessage(
-                id=generation_id,
-                chat_id=chat.id,
-                author=current_user.email,
-                content="",
-                local_prompt=prompt or "Объясни код",
-                local_status="queued",
-            )
+    db_session.add(
+        ChatMessage(
+            id=generation_id,
+            chat_id=chat.id,
+            author=current_user.email,
+            content="",
+            local_prompt=prompt or "Объясни код",
+            local_status="queued",
         )
-        await db_session.commit()
+    )
+    await db_session.commit()
     if overridden:
         db_session.add(
             AgentPromptOverride(
@@ -328,6 +336,7 @@ async def _check_generation(
 
         monkeypatch.setattr(docker_mounts, "resolve_root_mount", host_mount)
     observed: dict[str, Any] = {}
+    stop_signal = asyncio.Event()
     monkeypatch.setattr(
         chat_generation, "async_session_factory", _non_closing_session_factory(db_session)
     )
@@ -360,9 +369,16 @@ async def _check_generation(
             await db_session.commit()
         observed["workspace_open"] = True
         try:
+            if stop_stage == "prepare":
+                await chat_generation_control.request_stop(
+                    db_session, user=current_user, chat_id=chat.id, generation_id=generation_id
+                )
+                stop_signal.set()
+                await asyncio.Event().wait()
             yield [RepositoryVersion(repository_id, "service", "abc123")]
         finally:
-            assert observed.get("disconnected")
+            if stop_stage != "prepare":
+                assert observed.get("disconnected")
             observed["workspace_open"] = False
 
     async def route(*args: Any, **kwargs: Any) -> TurnRoute:
@@ -395,7 +411,9 @@ async def _check_generation(
 
     class FakeSession:
         def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
+            observed["sessions"] = observed.get("sessions", 0) + 1
+            self.observer = kwargs.get("injection_observer")
+            self.injected = asyncio.Event()
 
         async def connect(self) -> None:
             pass
@@ -408,6 +426,56 @@ async def _check_generation(
             assert current is not None and current.generation_status == "running"
             # Даже первый ответ и переключение аккаунта видны до результата модели.
             assert current.llm_account_id == route.account_id
+            if followup_case:
+                observed["followup_turns"] = observed.get("followup_turns", 0) + 1
+                if observed["followup_turns"] == 1:
+                    if followup_case in ("edited", "cleared", "whitespace"):
+                        edited = {"edited": "Моя правка", "cleared": "", "whitespace": "  \n "}[
+                            followup_case
+                        ]
+                        await save_draft(db=db_session, chat=current, draft=edited)
+                    else:
+                        await queue_followup(
+                            db_session,
+                            user=current_user,
+                            chat_id=chat.id,
+                            generation_id=generation_id,
+                            prompt="Дополнение",
+                        )
+                    if followup_case in ("injected", "returned", "unknown"):
+                        await asyncio.wait_for(self.injected.wait(), timeout=3)
+                else:
+                    assert prompt == "Дополнение"
+                return SimpleNamespace(
+                    is_error=False,
+                    text="Ответ " + str(observed["followup_turns"]),
+                    session_id="new-session",
+                )
+            if stop_stage == "turn":
+                observed["turns"] = observed.get("turns", 0) + 1
+                await chat_generation_control.request_stop(
+                    db_session, user=current_user, chat_id=chat.id, generation_id=generation_id
+                )
+                stop_signal.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    observed["turn_cancelled"] = True
+            if provider_error:
+                observed.setdefault("prompts", []).append(prompt)
+                observed["turns"] = observed.get("turns", 0) + 1
+                if observed["turns"] <= error_turns:
+                    return SimpleNamespace(
+                        is_error=True,
+                        text="",
+                        assistant_error=provider_error,
+                        result=SimpleNamespace(
+                            errors=None,
+                            api_error_status=503,
+                            result="Selected model is at capacity. token=hidden-token",
+                        ),
+                    )
+                return SimpleNamespace(is_error=False, text="Новый ответ", session_id="new-session")
             observed["prompt"] = prompt
             if section is not None:
                 tools = {
@@ -438,6 +506,28 @@ async def _check_generation(
                 raise RuntimeError("failure")
             return SimpleNamespace(is_error=False, text="Новый ответ", session_id="new-session")
 
+        def injection_refusal(self) -> str | None:
+            return None if followup_case in ("injected", "returned", "unknown") else "no_turn"
+
+        async def inject_prompt(self, text: str, message_id: str) -> None:
+            assert text == "Дополнение"
+            observed["injections"] = observed.get("injections", 0) + 1
+            self.identity = message_id
+            if followup_case == "injected":
+                assert self.observer is not None
+                await self.observer.taken(message_id)
+            self.injected.set()
+
+        async def reconcile_injections(self, identities: set[str]) -> bool:
+            assert identities == {self.identity}
+            if followup_case == "returned":
+                assert self.observer is not None
+                await self.observer.returned(self.identity)
+            return followup_case != "unknown"
+
+        async def abort_turn(self) -> None:
+            observed["aborted"] = True
+
         async def disconnect(self) -> None:
             assert observed["workspace_open"]
             observed["disconnected"] = True
@@ -463,8 +553,115 @@ async def _check_generation(
     monkeypatch.setattr(chat_generation, "build_claude_agent_options", options)
     monkeypatch.setattr(chat_generation, "chat_config_dir", lambda _: tmp_path)
     monkeypatch.setattr(chat_generation, "ensure_history_retention", lambda *args, **kwargs: None)
+    events: list[dict[str, Any]] = []
+    if provider_error:
+
+        class Publisher:
+            secrets = ("hidden-token",)
+
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+            async def __call__(self, event: dict[str, Any]) -> None:
+                events.append(event)
+                if stop_stage == "retry" and event["summary"].startswith("Повтор "):
+                    await chat_generation_control.request_stop(
+                        db_session, user=current_user, chat_id=chat.id, generation_id=generation_id
+                    )
+                    stop_signal.set()
+
+            async def drain(self) -> None:
+                pass
+
+        monkeypatch.setattr(chat_generation, "ChatActivityPublisher", Publisher)
+        monkeypatch.setattr(chat_generation, "RETRY_DELAYS", (60, 60) if stop_stage else (0, 0))
+    if stop_stage:
+
+        async def watch_stop(*args: Any) -> None:
+            await stop_signal.wait()
+            raise chat_generation_control.ChatGenerationStopped
+
+        monkeypatch.setattr(chat_generation, "_watch_stop", watch_stop)
+        monkeypatch.setattr(chat_generation_control, "run_docker", AsyncMock(return_value=""))
     retry_at = await chat_generation.execute_generation(chat.id, generation_id)
     await db_session.refresh(chat)
+    if followup_case:
+        items = list(await db_session.scalars(followup_query(chat.id, generation_id)))
+        if followup_case in ("edited", "cleared", "whitespace"):
+            assert not items
+            expected = (
+                "Моя правка"
+                if followup_case == "edited"
+                else (
+                    {"cleared": "", "whitespace": "  \n "}[followup_case]
+                    if discussion
+                    else "Ответ 1"
+                )
+            )
+            assert chat.draft == expected
+        else:
+            assert len(items) == 1
+            item = items[0]
+            if followup_case == "unknown":
+                assert chat.generation_status == "failed"
+                assert "подтвердить доставку" in (chat.generation_error or "")
+                assert observed["followup_turns"] == 1
+                assert item.local_status == "failed"
+            else:
+                assert chat.generation_status == "idle"
+                assert observed["sessions"] == 1
+                assert observed["followup_turns"] == (1 if followup_case == "injected" else 2)
+                assert item.local_status == ("injected" if followup_case == "injected" else "idle")
+                assert item.local_input_encrypted is None
+        assert observed["disconnected"] and not observed["workspace_open"]
+        await redis_client.delete(newer_reservation)
+        return
+    if stop_stage:
+        assert retry_at is None
+        assert chat.generation_status == "stopped"
+        assert chat.draft == "Старый ответ"
+        assert not observed["workspace_open"]
+        if stop_stage != "prepare":
+            assert observed["aborted"] and observed["disconnected"]
+            assert observed["turns"] == 1
+        if stop_stage == "turn":
+            assert observed["turn_cancelled"]
+        if discussion:
+            row = await db_session.get(ChatMessage, generation_id, populate_existing=True)
+            assert row is not None and row.local_status == "stopped" and row.local_error is None
+        assert await redis_client.get(reservation_key(current_user.id, generation_id)) is None
+        await redis_client.delete(newer_reservation)
+        return
+    if provider_error:
+        retryable = provider_error in {"server_error", "server_overloaded"}
+        calls = min(error_turns + 1, 3) if retryable else 1
+        failed = error_turns >= calls
+        assert observed["turns"] == calls
+        assert observed["route_calls"] == 1
+        assert observed["sessions"] == 1
+        assert chat.generation_status == ("failed" if failed else "idle")
+        assert chat.draft == ("Старый ответ" if failed or discussion else "Новый ответ")
+        assert len([e for e in events if e["summary"].startswith("Повтор ")]) == calls - 1
+        assert (
+            len([e for e in events if e["summary"].startswith("Выполняется повтор")]) == calls - 1
+        )
+        for retry_prompt in observed["prompts"][1:]:
+            assert "не повторяй выполненные изменения или отправки" in retry_prompt
+        if failed:
+            assert provider_error in (chat.generation_error or "")
+            assert "Selected model is at capacity" in (chat.generation_error or "")
+            assert "hidden-token" not in (chat.generation_error or "")
+            assert "HTTP: 503" in (chat.generation_error or "")
+            assert ("повторы исчерпаны" in (chat.generation_error or "")) is retryable
+        if discussion:
+            row = await db_session.get(ChatMessage, generation_id, populate_existing=True)
+            assert row is not None
+            assert row.local_status == ("failed" if failed else "idle")
+            assert row.local_error == (chat.generation_error if failed else None)
+        assert observed["disconnected"] and not observed["workspace_open"]
+        assert await redis_client.get(reservation_key(current_user.id, generation_id)) is None
+        await redis_client.delete(newer_reservation)
+        return
     if newer_unread:
         assert chat.unread_at == latest_unread
         assert chat.response_completed_at is not None and chat.response_completed_at < latest_unread
@@ -782,4 +979,93 @@ class TestChatGenerationContext:
             reset_context=False,
             fresh_session=False,
             with_knowledge=True,
+        )
+
+
+class TestChatGenerationUpdates:
+    @pytest.mark.parametrize("discussion", [False, True])
+    @pytest.mark.parametrize(
+        "provider_error,error_turns",
+        [
+            ("server_overloaded", 1),
+            ("server_overloaded", 3),
+            ("server_error", 2),
+            ("invalid_request", 1),
+            ("billing_error", 1),
+        ],
+    )
+    async def test_provider_failure_retries(
+        self,
+        *,
+        provider_error: str,
+        error_turns: int,
+        discussion: bool,
+        tmp_path: Path,
+        db_session: AsyncSession,
+        current_user: User,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await _check_generation(
+            prompt="Проверь код",
+            fails=False,
+            overridden=False,
+            discussion=discussion,
+            reset_context=False,
+            fresh_session=False,
+            tmp_path=tmp_path,
+            db_session=db_session,
+            current_user=current_user,
+            redis_client=redis_client,
+            monkeypatch=monkeypatch,
+            provider_error=provider_error,
+            error_turns=error_turns,
+        )
+
+    @pytest.mark.parametrize("discussion", [False, True])
+    @pytest.mark.parametrize("stage", ["prepare", "turn", "retry"])
+    async def test_stop_generation_lifecycle(
+        self,
+        *,
+        stage: str,
+        discussion: bool,
+        tmp_path: Path,
+        db_session: AsyncSession,
+        current_user: User,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await _check_generation(
+            prompt="Проверь код",
+            fails=False,
+            overridden=False,
+            discussion=discussion,
+            reset_context=False,
+            fresh_session=False,
+            tmp_path=tmp_path,
+            db_session=db_session,
+            current_user=current_user,
+            redis_client=redis_client,
+            monkeypatch=monkeypatch,
+            provider_error="server_overloaded" if stage == "retry" else None,
+            error_turns=3 if stage == "retry" else 0,
+            stop_stage=stage,
+        )
+
+    @pytest.mark.parametrize(
+        "followup_case",
+        ["queued", "injected", "returned", "unknown", "edited", "cleared", "whitespace"],
+    )
+    @pytest.mark.parametrize("discussion", [False, True])
+    async def test_followup_in_generation(
+        self, generation_check: GenerationCheck, followup_case: str, discussion: bool
+    ) -> None:
+        await generation_check(
+            prompt="Ответь",
+            fails=False,
+            overridden=False,
+            discussion=discussion,
+            reset_context=False,
+            fresh_session=False,
+            followup_case=followup_case,
         )

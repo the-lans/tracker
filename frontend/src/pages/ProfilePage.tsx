@@ -1,3 +1,4 @@
+import { ChatAutoHideCard } from "@/components/profile/ChatAutoHideCard";
 import { PageTabs, type PageTab } from "@/components/common/navigation/PageTabs";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { ActiveSessionsCard } from "@/components/profile/ActiveSessionsCard";
@@ -68,6 +69,7 @@ export function ProfilePage() {
       content: (
         <div className="flex max-w-lg flex-col gap-4">
           <ChatStartAccountCard />
+          <ChatAutoHideCard />
           <LlmThresholdsCard />
           <LlmCompactSwitchCard />
           <CiAgentModelCard />

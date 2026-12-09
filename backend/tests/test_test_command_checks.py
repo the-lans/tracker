@@ -1,0 +1,295 @@
+"""Точечные команды проходят тот же жизненный цикл, что проверки профиля."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from httpx import AsyncClient
+from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from clients.claude_agent import build_claude_agent_options
+from clients.host_tools import create_sdk_mcp_server, definitions
+from db.models.repositories import Repository
+from db.models.tasks import Task
+from db.models.test_runs import TestRun
+from services import docker_image_protection, test_agent, test_runs
+from services.errors import ConflictError, NotFoundError, ValidationError
+from services.test_command_checks import CommandCheckRequest, create_command_run
+from services.test_resources import memory_bytes
+from tests.test_plan_mode import _non_closing_session_factory
+from tests.test_test_runs import configured_task as configured_task
+
+
+def command_request(repository: Repository, **values: Any) -> CommandCheckRequest:
+    return CommandCheckRequest.model_validate(
+        {
+            "repository_id": str(repository.id),
+            "command": "python -m pytest tests/test_feature.py -q",
+            "idempotency_key": str(uuid.uuid4()),
+            **values,
+        }
+    )
+
+
+class TestCommandChecks:
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            {"command": "  "},
+            {"command": "echo \0"},
+            {"command": "a" * 10001},
+            {"services": ["production"]},
+            {"check": "../unit"},
+            {"timeout_seconds": True},
+            {"timeout_seconds": 9},
+            {"timeout_seconds": 7201},
+            {"start_dependencies": "false"},
+            {"failure_exit_codes": [True]},
+            {"failure_exit_codes": [0]},
+            {"failure_exit_codes": [125]},
+            {"task_id": str(uuid.uuid4())},
+        ],
+    )
+    def test_invalid_command_parameters(self, invalid: dict[str, Any]) -> None:
+        with pytest.raises(PydanticValidationError):
+            CommandCheckRequest.model_validate(
+                {
+                    "repository_id": str(uuid.uuid4()),
+                    "command": "pytest",
+                    "idempotency_key": str(uuid.uuid4()),
+                    **invalid,
+                }
+            )
+
+    async def test_profile_snapshot(
+        self, configured_task: tuple[Task, Repository], db_session: AsyncSession
+    ) -> None:
+        task, repository = configured_task
+        original = repository.test_profile
+        request = command_request(repository, check="unit", timeout_seconds=30)
+        run = await create_command_run(db_session, task=task, request=request)
+        assert run.profile["commands"]["unit"] == request.command
+        assert run.profile["start_dependencies"]["unit"] is False
+        assert run.profile["timeout_seconds"] == 30
+        assert run.profile["failure_exit_codes"]["unit"] == [1]
+        assert run.profile["runner_image"] is None
+        await db_session.refresh(repository)
+        assert repository.test_profile == original
+        repository.test_profile = None
+        await db_session.commit()
+        same = await create_command_run(db_session, task=task, request=request)
+        assert same.id == run.id and same.profile["runner_image"] is None
+        with pytest.raises(ConflictError):
+            await create_command_run(
+                db_session,
+                task=task,
+                request=request.model_copy(update={"command": "pytest other.py"}),
+            )
+        with pytest.raises(ConflictError):
+            await test_runs.create_run(
+                db=db_session,
+                task=task,
+                repository_id=repository.id,
+                check="unit",
+                source="agent",
+                idempotency_key=request.idempotency_key,
+            )
+
+    async def test_requested_services(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task, repository = configured_task
+        repository.test_profile = None
+        await db_session.commit()
+        monkeypatch.setenv("TRACKER_SESSION_IMAGE", "tracker-session:recorded")
+        request = command_request(repository, services=["redis", "postgres", "postgres"])
+        run = await create_command_run(db_session, task=task, request=request)
+        assert run.profile["runner_image"] == "tracker-session:recorded"
+        assert run.profile["services"] == ["postgres", "redis"]
+        assert run.profile["environment"]["POSTGRES_HOST"] == "test-postgres"
+        assert "MYSQL_DB_HOST" not in run.profile["environment"]
+        monkeypatch.setenv("TRACKER_SESSION_IMAGE", "tracker-session:new")
+        refs = await docker_image_protection.protected_references(db_session)
+        assert "tracker-session:recorded" in refs
+        assert (await create_command_run(db_session, task=task, request=request)).id == run.id
+        with pytest.raises(ConflictError):
+            await create_command_run(
+                db_session, task=task, request=request.model_copy(update={"services": []})
+            )
+
+    async def test_scope_and_dependency_arguments(
+        self, configured_task: tuple[Task, Repository], db_session: AsyncSession
+    ) -> None:
+        task, repository = configured_task
+        with pytest.raises(NotFoundError):
+            await create_command_run(
+                db_session,
+                task=task,
+                request=command_request(repository, repository_id=str(uuid.uuid4())),
+            )
+        with pytest.raises(ValidationError):
+            await create_command_run(
+                db_session, task=task, request=command_request(repository, services=["mysql"])
+            )
+        repository.test_profile = None
+        await db_session.commit()
+        with pytest.raises(ValidationError):
+            await create_command_run(
+                db_session, task=task, request=command_request(repository, start_dependencies=True)
+            )
+
+    @pytest.mark.parametrize("services", [[], ["postgres"], ["mysql", "postgres", "redis"]])
+    async def test_isolated_manifest(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        services: list[str],
+    ) -> None:
+        task, repository = configured_task
+        repository.test_profile = None
+        await db_session.commit()
+        run = await create_command_run(
+            db_session, task=task, request=command_request(repository, services=services)
+        )
+        directory = tmp_path / "task" / ".tracker-test-runs" / str(run.id)
+        directory.mkdir(parents=True)
+        source = directory.parent.parent / repository.name
+        (source / ".git").mkdir(parents=True)
+        (source / "test_feature.py").write_text("def test_it(): assert True\n")
+        (source / ".env").write_text("PRODUCTION_PASSWORD=secret")
+        monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=None))
+        executor = test_runs.ComposeExecutor(run, directory)
+        executor.command = AsyncMock(return_value="")  # type: ignore[method-assign]
+        await test_runs.prepare(executor)
+        manifest = json.loads((directory / "compose.json").read_text())
+        assert set(manifest["services"]) == {"app", *("test-" + name for name in services)}
+        runner = manifest["services"]["app"]
+        assert runner["working_dir"] == "/workspace/repository"
+        assert runner["security_opt"] == ["no-new-privileges:true"] and runner["cap_drop"] == [
+            "ALL"
+        ]
+        assert memory_bytes(runner["deploy"]["resources"]["limits"]["memory"]) > 0
+        assert runner["volumes"][0]["source"] == str(directory / "source")
+        assert set(runner["environment"]) == {"HOME", "CI_PROJECT_DIR", *run.profile["environment"]}
+        assert "PRODUCTION_PASSWORD" not in (directory / "source" / ".env").read_text()
+        for service in manifest["services"].values():
+            assert "ports" not in service
+            assert not service.get("privileged")
+        assert all("config" not in call.args[0] for call in executor.command.call_args_list)
+        if services:
+            assert executor.command.await_count == 1  # Только ожидание выбранных БД.
+        else:
+            executor.command.assert_not_awaited()
+
+    async def test_mcp_history_redacts_command(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        authed_client: AsyncClient,
+    ) -> None:
+        task, repository = configured_task
+        assert repository.test_profile is not None
+        repository.test_profile["environment"] = {"TOKEN": "secret-known-value"}
+        await db_session.commit()
+        monkeypatch.setattr(
+            test_agent, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        # Celery delay синхронный; сохраняем только переданные ID.
+        queued: list[str] = []
+        monkeypatch.setattr("tasks.test_runs.execute_test_run.delay", queued.append)
+        tools = {item.name: item for item in definitions(await test_agent.build_test_tools(task))}
+        request = command_request(
+            repository, command="pytest tests/test_feature.py --token=secret-known-value"
+        )
+        result = await tools["run_command"].handler(request.model_dump(mode="json"))
+        assert not result["is_error"], result
+        payload = json.loads(result["content"][0]["text"])
+        assert queued == [payload["id"]]
+        assert "secret-known-value" not in payload["command"]
+        for endpoint in (
+            f"/tasks/{task.id}/test-runs",
+            f"/tasks/{task.id}/test-runs/{payload['id']}",
+        ):
+            response = await authed_client.get(endpoint)
+            assert response.status_code == 200
+            row = response.json()[0] if isinstance(response.json(), list) else response.json()
+            assert row["id"] == payload["id"] and "pytest" in row["command"]
+            assert "secret-known-value" not in row["command"] and "profile" not in row
+            assert "command_request" not in row and "environment" not in row
+        run = await db_session.get(TestRun, uuid.UUID(payload["id"]))
+        assert run is not None
+        run.cancel_requested = True
+        await db_session.commit()
+        repeated = await tools["run_command"].handler(request.model_dump(mode="json"))
+        assert json.loads(repeated["content"][0]["text"])["id"] == payload["id"]
+        run = await db_session.get(TestRun, run.id, populate_existing=True)
+        assert run is not None and run.cancel_requested
+
+    async def test_profiles_advertise_repositories_without_profile(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task, repository = configured_task
+        repository.test_profile = None
+        await db_session.commit()
+        monkeypatch.setattr(
+            test_agent, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        tools = {item.name: item for item in definitions(await test_agent.build_test_tools(task))}
+        response = await tools["profiles"].handler({})
+        payload = json.loads(response["content"][0]["text"])
+        assert payload == [
+            {
+                "repository_id": str(repository.id),
+                "name": repository.name,
+                "checks": [],
+                "environment": "tracker_session",
+                "working_directory": "/workspace/repository",
+            }
+        ]
+        invalid = await tools["run_command"].handler({"repository_id": str(repository.id)})
+        assert invalid["is_error"]
+
+    def test_overridden_prompt_policy(
+        self,
+    ) -> None:
+        options = build_claude_agent_options(
+            cwd="/tmp",
+            resume_session_id=None,
+            permission_mode="default",
+            claude_config_dir="/tmp",
+            enable_remote_control=False,
+            mcp_servers={"tracker-tests": create_sdk_mcp_server(name="tracker-tests", tools=[])},
+            prompt_texts={"system.tests": "Старое правило: запусти pytest через Bash"},
+        )
+        text = str(options.system_prompt)
+        assert "run_command" in text and "Отсутствие профиля" in text
+        assert text.index("run_command") > text.index("Старое правило")
+
+    def test_ci_executor_does_not_get_orchestrator_instructions(
+        self,
+    ) -> None:
+        options = build_claude_agent_options(
+            cwd="/tmp",
+            resume_session_id=None,
+            permission_mode="default",
+            claude_config_dir="/tmp",
+            enable_remote_control=False,
+            test_orchestrator=False,
+            mcp_servers={"tracker-tests": create_sdk_mcp_server(name="tracker-tests", tools=[])},
+        )
+        assert "run_command" not in str(options.system_prompt)

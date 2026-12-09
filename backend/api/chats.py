@@ -23,7 +23,9 @@ from db.models.users import User
 from db.session import get_session
 from services import chats
 from services.chat_activity import read_chat_activity
+from services.chat_followups import queue_followup
 from services.chat_generation import queue_generation
+from services.chat_generation_control import request_stop
 from services.chat_history_policy import history_window
 from services.chat_prompts import chat_commands, chat_variables, render_chat_prompt
 from services.chat_read_state import expired_unread_at, mark_read
@@ -116,6 +118,7 @@ class MessageResponse(BaseModel):
     author_name: str | None = None
     author_avatar_url: str | None = None
     content_parts: list[MessageTextPart] = Field(default_factory=list)
+    parent_generation_id: uuid.UUID | None = None
     local_prompt: str | None = None
     local_status: str | None = None
     local_error: str | None = None
@@ -231,6 +234,37 @@ async def chat_activity(
 ) -> dict[str, object]:
     chat = await chats.get_chat(db, user=user, chat_id=chat_id)
     return await read_chat_activity(db, chat=chat, generation_id=generation_id, after=after)
+
+
+class ChatGenerationResult(BaseModel):
+    content: str
+    draft: str
+
+
+@router.get("/{chat_id}/generations/{generation_id}/result", response_model=ChatGenerationResult)
+async def chat_generation_result(
+    chat_id: uuid.UUID, generation_id: uuid.UUID, db: Db, user: CurrentUser
+) -> ChatGenerationResult:
+    chat = await chats.get_chat(db, user=user, chat_id=chat_id)
+    _, cutoff = await history_window(db, chat)
+    row = await db.scalar(
+        sa.select(ChatMessage)
+        .where(
+            ChatMessage.chat_id == chat_id,
+            sa.or_(
+                ChatMessage.id == generation_id, ChatMessage.parent_generation_id == generation_id
+            ),
+            ChatMessage.local_status == "idle",
+            *([ChatMessage.created_at >= cutoff] if cutoff is not None else []),
+            ChatMessage.deleted.is_(False),
+            ChatMessage.content != "",
+        )
+        .order_by(ChatMessage.received_at.desc(), ChatMessage.id.desc())
+        .limit(1)
+    )
+    if row is None:
+        raise NotFoundError("Ответ этого запуска ещё не сохранён")
+    return ChatGenerationResult(content=row.content, draft=chat.draft)
 
 
 @router.post("/{chat_id}/reset-context", response_model=ChatResponse)
@@ -487,7 +521,7 @@ async def list_chat_outputs(
 async def save_draft(chat_id: uuid.UUID, body: DraftRequest, db: Db, user: CurrentUser) -> Chat:
     chat = await chats.get_chat(db, user=user, chat_id=chat_id)
     return await chats.save_draft(
-        db,
+        db=db,
         chat=chat,
         draft=body.draft,
         prompt=body.prompt,
@@ -527,3 +561,29 @@ async def resolve_unknown_delivery(
     chat_id: uuid.UUID, body: ResolveDeliveryRequest, db: Db, user: CurrentUser
 ) -> Chat:
     return await resolve_delivery(db, user=user, chat_id=chat_id, was_sent=body.was_sent)
+
+
+class ChatFollowupRequest(BaseModel):
+    generation_id: uuid.UUID
+    prompt: str = Field(min_length=1, max_length=_COMPOSER_TEXT_MAX_LENGTH)
+
+
+@router.post("/{chat_id}/followups", response_model=ChatResponse, status_code=202)
+async def add_chat_followup(
+    chat_id: uuid.UUID, body: ChatFollowupRequest, db: Db, user: CurrentUser
+) -> Chat:
+    return await queue_followup(
+        db, user=user, chat_id=chat_id, generation_id=body.generation_id, prompt=body.prompt
+    )
+
+
+class ChatGenerationStopRequest(BaseModel):
+    generation_id: uuid.UUID
+
+
+@router.post("/{chat_id}/stop", response_model=ChatResponse)
+async def stop_chat_generation(
+    chat_id: uuid.UUID, body: ChatGenerationStopRequest, db: Db, user: CurrentUser
+) -> Chat:
+    await chats.get_chat(db, user=user, chat_id=chat_id)
+    return await request_stop(db, user=user, chat_id=chat_id, generation_id=body.generation_id)

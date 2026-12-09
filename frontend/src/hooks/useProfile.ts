@@ -119,3 +119,12 @@ export function useCiAgentOptions() {
     queryFn: () => api.get<CiAgentProviderOption[]>("/profile/ci-agent-options"),
   });
 }
+
+
+export function useUpdateChatAutoHide() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (days: number) => api.put<User>("/profile/chat-auto-hide", { days }),
+    onSuccess: (profile) => queryClient.setQueryData(PROFILE_KEY, profile),
+  });
+}

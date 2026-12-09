@@ -218,7 +218,7 @@ async def refresh_enabled_repositories(db: AsyncSession, redis: Redis) -> None:
             sa.select(Chat)
             .where(
                 Chat.id == chat_id,
-                Chat.generation_status.not_in(("queued", "running", "awaiting_limit")),
+                Chat.generation_status.not_in(("queued", "running", "awaiting_limit", "stopping")),
             )
             .with_for_update(skip_locked=True)
         )

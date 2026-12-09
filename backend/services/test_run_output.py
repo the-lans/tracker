@@ -56,6 +56,7 @@ def compact_result(run: TestRun) -> dict[str, Any]:
         "repository_name": clip(run.repository_name, NAME_BYTES),
         "check": clip(run.check, CHECK_BYTES),
         "source": run.source,
+        "infrastructure_attempts": run.profile.get("infrastructure_attempts", []),
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
         "status": run.status,

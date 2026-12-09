@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from services.ci_log_files import redact
 from services.test_profile_types import TestProfile as TestProfile
 from services.test_run_metrics import RunResources
 
@@ -30,6 +32,21 @@ class TestRunResponse(BaseModel):
     task_id: uuid.UUID
     repository_id: uuid.UUID
     check: str
+    profile: dict[str, Any] = Field(default_factory=dict, exclude=True)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def command(self) -> str:
+        return redact(
+            self.profile.get("commands", {}).get(self.check, ""),
+            self.profile.get("environment", {}),
+        )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def infrastructure_attempts(self) -> list[dict[str, Any]]:
+        return list(self.profile.get("infrastructure_attempts", []))
+
     source: str
     status: str
     cleanup_status: str

@@ -118,9 +118,11 @@ class CodexClient(AgentClient):
         started = time.monotonic()
         final: str | None = None
         failure: AgentFailure | None = None
+        provider_message: str | None = None
         status = "failed"
         usage: dict[str, Any] | None = None
         responses = 0
+        stream_retries = 0
         try:
             async for event in self.runtime.events(
                 prompt, model=route.model, effort=route.provider_effort.value, mode=self._mode
@@ -217,9 +219,16 @@ class CodexClient(AgentClient):
                         await self._activity("thinking", "Рассуждения", details=text)
                 if event.kind == "error":
                     failure = codex_failure(data.get("error"))
+                    provider_message = (data.get("error") or {}).get("message")
                     if data.get("willRetry"):
-                        await self._activity("status", "Повтор запроса к модели")
+                        stream_retries += 1
+                        await self._activity(
+                            "status",
+                            f"Повтор запроса Codex: {stream_retries}",
+                            details=provider_message or failure.code,
+                        )
                         failure = None
+                        provider_message = None
                 if event.kind == "thread/tokenUsage/updated":
                     responses += 1
                     usage = data.get("tokenUsage")
@@ -228,6 +237,7 @@ class CodexClient(AgentClient):
                     status = turn["status"]
                     if turn.get("error"):
                         failure = codex_failure(turn["error"])
+                        provider_message = turn["error"].get("message")
         finally:
             self._running = False
         await self.reconcile_injections(set(self._injections))
@@ -243,7 +253,7 @@ class CodexClient(AgentClient):
             if not is_error
             else "Выполнение Codex прервано"
             if status == "interrupted"
-            else "Ошибка запроса к модели",
+            else provider_message or "Ошибка запроса к модели",
             subtype="success" if not is_error else "error",
             duration_ms=round((time.monotonic() - started) * MILLISECONDS_PER_SECOND),
             usage=usage,
@@ -285,7 +295,7 @@ class CodexClient(AgentClient):
 
     async def inject_prompt(self, text: str, message_id: str) -> None:
         if not self._running:
-            raise AgentError("Нет активного хода Codex")
+            raise InjectionRefusedError("no_turn")
         self._injections.add(message_id)
         try:
             async with asyncio.timeout(INJECTION_ACK_TIMEOUT_SECONDS):

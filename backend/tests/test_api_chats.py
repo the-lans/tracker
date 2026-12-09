@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.chats import Chat
 from db.models.users import User
+from tasks.chat_generation import generate_chat_reply
 
 
 async def test_chat_draft_send_and_search(authed_client: AsyncClient) -> None:
@@ -64,42 +65,6 @@ async def test_output_files_are_listed_and_downloadable(
     ).status_code == 422
 
 
-async def test_generation_claim_preserves_draft_and_prevents_edits(
-    authed_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from tasks.chat_generation import generate_chat_reply
-
-    queued: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        generate_chat_reply,
-        "delay",
-        lambda chat_id, generation_id: queued.append((chat_id, generation_id)),
-    )
-    created = await authed_client.post("/chats", json={"title": "Вопрос"})
-    chat_id = created.json()["id"]
-    await authed_client.put(f"/chats/{chat_id}/draft", json={"draft": "Старый черновик"})
-    response = await authed_client.post(
-        f"/chats/{chat_id}/generate", json={"prompt": "Подготовь ответ"}
-    )
-    assert response.status_code == 202
-    assert response.json()["generation_status"] == "queued"
-    assert response.json()["draft"] == "Старый черновик"
-    assert queued and queued[0][0] == chat_id
-    assert (
-        await authed_client.post(f"/chats/{chat_id}/generate", json={"prompt": "Ещё раз"})
-    ).status_code == 409
-    assert (
-        await authed_client.put(f"/chats/{chat_id}/draft", json={"draft": "Новый"})
-    ).status_code == 409
-    assert (await authed_client.post(f"/chats/{chat_id}/send")).status_code == 409
-    prompt_saved = await authed_client.put(
-        f"/chats/{chat_id}/draft", json={"prompt": "Следующий промпт"}
-    )
-    assert prompt_saved.status_code == 200
-    assert prompt_saved.json()["reply_prompt"] == "Следующий промпт"
-    assert prompt_saved.json()["draft"] == "Старый черновик"
-
-
 async def test_chat_generation_is_rejected_during_deployment(
     authed_client: AsyncClient, redis_client: Redis
 ) -> None:
@@ -124,8 +89,6 @@ async def test_generation_without_prompt_uses_chat_context(
     redis_client: Redis,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tasks.chat_generation import generate_chat_reply
-
     queued: list[str] = []
     monkeypatch.setattr(
         generate_chat_reply, "delay", lambda chat_id, generation_id: queued.append(chat_id)
@@ -230,8 +193,6 @@ async def test_discussion_is_private_and_never_sent_to_slack(
     admin_user: User,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from tasks.chat_generation import generate_chat_reply
-
     monkeypatch.setattr(generate_chat_reply, "delay", lambda *args: None)
     chat_id = (await authed_client.post("/chats", json={"title": "Личный разбор"})).json()["id"]
     await authed_client.put(f"/chats/{chat_id}/draft", json={"draft": "Публичный черновик"})
@@ -320,3 +281,38 @@ class TestChatComposer:
         cleared = await authed_client.put(path, json={"draft": "", "expected_draft": "Первый"})
         assert cleared.status_code == 200
         assert cleared.json()["reply_prompt"] == "Исходный"
+
+
+class TestApiChats:
+    async def test_generation_claim_allows_edits_but_prevents_parallel_generation_and_sending(
+        self, authed_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queued: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            generate_chat_reply,
+            "delay",
+            lambda chat_id, generation_id: queued.append((chat_id, generation_id)),
+        )
+        created = await authed_client.post("/chats", json={"title": "Вопрос"})
+        chat_id = created.json()["id"]
+        await authed_client.put(f"/chats/{chat_id}/draft", json={"draft": "Старый черновик"})
+        response = await authed_client.post(
+            f"/chats/{chat_id}/generate", json={"prompt": "Подготовь ответ"}
+        )
+        assert response.status_code == 202
+        assert response.json()["generation_status"] == "queued"
+        assert response.json()["draft"] == "Старый черновик"
+        assert queued and queued[0][0] == chat_id
+        assert (
+            await authed_client.post(f"/chats/{chat_id}/generate", json={"prompt": "Ещё раз"})
+        ).status_code == 409
+        assert (
+            await authed_client.put(f"/chats/{chat_id}/draft", json={"draft": "Новый"})
+        ).status_code == 200
+        assert (await authed_client.post(f"/chats/{chat_id}/send")).status_code == 409
+        prompt_saved = await authed_client.put(
+            f"/chats/{chat_id}/draft", json={"prompt": "Следующий промпт"}
+        )
+        assert prompt_saved.status_code == 200
+        assert prompt_saved.json()["reply_prompt"] == "Следующий промпт"
+        assert prompt_saved.json()["draft"] == "Новый"

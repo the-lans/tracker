@@ -32,3 +32,11 @@ test("история активности черновика открывает�
   expect(await within(dialog).findByText(/Чтение файла/, { selector: "summary" })).toBeVisible();
   expect(within(dialog).queryByText("Вывода нет")).toBeNull();
 });
+
+
+test("история остановленного чата показывает остановку", async ({ api }) => {
+  api.respond("GET /chats/c1/activity/g1", { ...page, node_status: "stopped" });
+  renderWithProviders(<ChatActivity chatId="c1" generationId="g1" history />);
+  expect(await screen.findByText(/Выполнение остановлено/)).toBeVisible();
+  expect(screen.queryByText("Выполняется…")).not.toBeInTheDocument();
+});

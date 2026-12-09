@@ -175,3 +175,13 @@ class TestPolicyBridge:
             finally:
                 await server.close()
             assert not server.path.exists()
+
+
+class TestAgentClients:
+    @pytest.mark.parametrize("code", ["serverOverloaded", "server_overloaded"])
+    def test_codex_overloaded(self, code: str) -> None:
+        failure = codex_failure(
+            {"codexErrorInfo": code, "message": "Selected model is at capacity"}
+        )
+        assert failure.code == "server_overloaded"
+        assert failure.retryable and failure.scope == "network"

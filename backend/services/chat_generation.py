@@ -28,7 +28,17 @@ from db.session import async_session_factory
 from prompts.catalog import PromptTexts, prompt_text
 from services.account_router import RATE_LIMIT
 from services.agent_prompts import load_prompt_texts
-from services.chat_activity import ChatActivityPublisher
+from services.chat_activity import ChatActivityPublisher, activity_secrets
+from services.chat_followups import ChatFollowups, followup_query, settle_followups
+from services.chat_generation_control import (
+    ACTIVE_GENERATION as ACTIVE_GENERATION,
+)
+from services.chat_generation_control import (
+    STOP_POLL_SECONDS,
+    ChatGenerationStopped,
+    finish_stop,
+)
+from services.chat_generation_errors import RETRY_DELAYS, RETRYABLE_ERRORS, generation_failure
 from services.chat_history_policy import (
     direct_cutoff,
     prepare_direct_session,
@@ -59,7 +69,6 @@ from services.repository_mcp import repository_mcp_servers
 from services.session_container import SESSION_CLI_PATH
 
 logger = get_logger("chat_generation")
-ACTIVE_GENERATION = ("queued", "running", "awaiting_limit")
 HEARTBEAT_SECONDS = 20
 GENERATION_TIMEOUT_SECONDS = 1800
 LIMIT_RECHECK_SECONDS = 60
@@ -97,17 +106,17 @@ async def queue_generation(
     rendered = await render_chat_prompt(db, chat=chat, text=prompt)
     chat.generation_id = uuid.uuid4()
     chat.generation_mode = mode
-    if mode == "discussion":
-        db.add(
-            ChatMessage(
-                id=chat.generation_id,
-                chat_id=chat.id,
-                author=user.email,
-                content="",
-                local_prompt=prompt,
-                local_status="queued",
-            )
+    chat.generation_draft_snapshot = chat.draft
+    db.add(
+        ChatMessage(
+            id=chat.generation_id,
+            chat_id=chat.id,
+            author=user.email,
+            content="",
+            local_prompt=prompt or "Сформировать ответ",
+            local_status="queued",
         )
+    )
     chat.generation_status = "queued"
     chat.generation_prompt = rendered.display
     chat.generation_input_encrypted = encrypt(rendered.text)
@@ -234,7 +243,49 @@ async def _switch_account(
     return route
 
 
+async def _watch_stop(chat_id: uuid.UUID, generation_id: uuid.UUID) -> None:
+    while True:
+        await asyncio.sleep(STOP_POLL_SECONDS)
+        async with async_session_factory() as db:
+            row = (
+                await db.execute(
+                    sa.select(Chat.generation_id, Chat.generation_status).where(Chat.id == chat_id)
+                )
+            ).first()
+            if (
+                row is None
+                or row.generation_id != generation_id
+                or row.generation_status == "stopping"
+            ):
+                raise ChatGenerationStopped
+
+
 async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> datetime | None:
+    work = asyncio.create_task(_execute_generation(chat_id, generation_id))
+    watcher = asyncio.create_task(_watch_stop(chat_id, generation_id))
+    try:
+        finished, _ = await asyncio.wait((work, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if watcher in finished:
+            await watcher
+        return await work
+    except ChatGenerationStopped:
+        return None
+    finally:
+        if not work.done():
+            work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        try:
+            async with async_session_factory() as db:
+                await finish_stop(db, chat_id=chat_id, generation_id=generation_id)
+        except Exception:
+            logger.warning(
+                "chat_stop_pending", chat_id=str(chat_id), generation_id=str(generation_id)
+            )
+
+
+async def _execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> datetime | None:
     """
     Возвращает время повтора только если этот исполнитель перевёл чат в ожидание.
     """
@@ -267,10 +318,16 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
             await db.commit()
         if claimed is None:
             return None
+        continuing = await db.scalar(
+            followup_query(chat_id, generation_id)
+            .where(ChatMessage.local_status == "running")
+            .limit(1)
+        )
+        response_id = continuing.id if continuing else generation_id
         discussion = await db.get(ChatMessage, generation_id)
-        is_discussion = discussion is not None and discussion.local_prompt is not None
-        cutoff = discussion.received_at if is_discussion and discussion else None
-        if is_discussion and discussion:
+        is_discussion = claimed.generation_mode == "discussion"
+        cutoff = discussion.received_at if discussion else None
+        if discussion:
             discussion.local_status = "running"
             discussion.local_error = None
             await db.commit()
@@ -292,6 +349,9 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
     route = None
     session = None
     turn: asyncio.Task[Any] | None = None
+    interrupted = False
+    followups = ChatFollowups(chat_id, generation_id, async_session_factory)
+    injection_task: asyncio.Task[None] | None = None
     try:
         async with asyncio.timeout(GENERATION_TIMEOUT_SECONDS), redis_connection() as redis:
             async with async_session_factory() as db:
@@ -418,7 +478,7 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
 
                 request += directories
                 display_request += directories
-                if is_discussion:
+                if discussion:
                     async with async_session_factory() as db:
                         await db.execute(
                             sa.update(ChatMessage)
@@ -442,6 +502,12 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     generation_id=generation_id,
                     secrets=(*header_secrets, token),
                 )
+                async with async_session_factory() as db:
+                    configured_secrets = await activity_secrets(db, user_id)
+                failure_secrets = (*activity.secrets, *configured_secrets)
+                retries = 0
+                turn_request = request
+                current_request = request
                 rejected_accounts: set[uuid.UUID] = set()
                 while True:
                     # Маршрут виден UI до первого ответа и сразу после смены аккаунта.
@@ -459,34 +525,169 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                         await db.commit()
                         if routed is None:
                             raise RuntimeError("Сессия чата больше не принадлежит этому воркеру")
-                    session = ClaudeCodeSession(
-                        client=TrackerSdkClient(options=options),
-                        on_rate_limit=rate_limit,
-                        on_activity=activity,
-                        handoff_context=request,
-                        required_mcp_servers=("tracker-knowledge",),
-                    )
+                    if session is None:
+                        session = ClaudeCodeSession(
+                            client=TrackerSdkClient(options=options),
+                            on_rate_limit=rate_limit,
+                            on_activity=activity,
+                            injection_observer=followups,
+                            handoff_context=request,
+                            required_mcp_servers=("tracker-knowledge",),
+                        )
+                        await session.connect()
                     if heartbeat.done():
                         heartbeat.result()
-                    await session.connect()
-                    turn = asyncio.create_task(session.send_and_collect_text(request, route=route))
-                    finished, _ = await asyncio.wait(
-                        (turn, heartbeat), return_when=asyncio.FIRST_COMPLETED
+                    turn = asyncio.create_task(
+                        session.send_and_collect_text(turn_request, route=route)
                     )
-                    if heartbeat in finished:
-                        turn.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await turn
-                        heartbeat.result()
-                        raise RuntimeError("Потерян контроль сессии чата")
+                    injection_task = asyncio.create_task(followups.watch(session))
                     try:
+                        done, _ = await asyncio.wait(
+                            (turn, injection_task), return_when=asyncio.FIRST_COMPLETED
+                        )
+                        if injection_task in done:
+                            injection_task.result()
                         result = await turn
                     finally:
+                        injection_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await injection_task
                         await activity.drain()
+                    await followups.reconcile(session)
                     if not result.is_error and result.text.strip():
+                        async with async_session_factory() as db:
+                            current = await db.scalar(
+                                sa.select(Chat)
+                                .where(
+                                    Chat.id == chat_id,
+                                    Chat.generation_id == generation_id,
+                                    Chat.generation_status == "running",
+                                )
+                                .with_for_update()
+                                .execution_options(populate_existing=True)
+                            )
+                            if current is None:
+                                raise ChatGenerationStopped()
+                            await db.execute(
+                                sa.update(ChatMessage)
+                                .where(
+                                    ChatMessage.id == response_id,
+                                    ChatMessage.chat_id == chat_id,
+                                )
+                                .values(
+                                    content=result.text,
+                                    local_status="running"
+                                    if response_id == generation_id
+                                    else "idle",
+                                    local_error=None,
+                                    local_input_encrypted=None,
+                                )
+                            )
+                            pending = await followups.next_turn(db)
+                            if pending is not None:
+                                response_id = pending.id
+                                turn_request = decrypt(pending.local_input_encrypted or "")
+                                current_request = turn_request
+                                current.generation_input_encrypted = pending.local_input_encrypted
+                                current.generation_prompt = pending.rendered_prompt
+                                current.session_id = result.session_id
+                                await db.commit()
+                                retries = 0
+                                continue
+                            # Chat locked: a late followup either precedes this commit or gets 409.
+                            if not is_discussion and (
+                                not current.draft.strip()
+                                or current.generation_draft_snapshot is None
+                                or current.draft == current.generation_draft_snapshot
+                            ):
+                                current.draft = result.text
+                            current.session_id = result.session_id
+                            current.session_system_prompt = system_prompt
+                            current.llm_account_id = route.account_id
+                            current.response_completed_at = datetime.now(UTC)
+                            current.unread_at = max(
+                                current.unread_at or current.response_completed_at,
+                                current.response_completed_at,
+                            )
+                            current.generation_status = "idle"
+                            current.generation_error = None
+                            current.generation_started_at = None
+                            current.generation_prompt = None
+                            current.generation_input_encrypted = None
+                            current.generation_draft_snapshot = None
+                            current.repository_versions = records
+                            await db.execute(
+                                sa.update(ChatMessage)
+                                .where(
+                                    ChatMessage.id == generation_id,
+                                    ChatMessage.chat_id == chat_id,
+                                )
+                                .values(local_status="idle", local_error=None)
+                            )
+                            await db.execute(
+                                sa.update(ChatMessage)
+                                .where(
+                                    ChatMessage.chat_id == chat_id,
+                                    ChatMessage.parent_generation_id == generation_id,
+                                )
+                                .values(local_input_encrypted=None)
+                            )
+                            await db.commit()
                         break
                     if result.assistant_error not in ACCOUNT_ROUTE_ERRORS:
-                        raise RuntimeError("Агент не сформировал ответ")
+                        message = generation_failure(result, secrets=failure_secrets)
+                        retryable = result.assistant_error in RETRYABLE_ERRORS
+                        if retryable and retries < len(RETRY_DELAYS):
+                            delay = RETRY_DELAYS[retries]
+                            retries += 1
+                            reason = (
+                                "модель перегружена"
+                                if result.assistant_error == "server_overloaded"
+                                else "сбой сервиса модели"
+                            )
+                            await activity(
+                                {
+                                    "kind": "status",
+                                    "event_id": str(uuid.uuid4()),
+                                    "summary": (
+                                        f"Повтор {retries} из {len(RETRY_DELAYS)} "
+                                        f"через {delay} с — {reason}"
+                                    ),
+                                    "details": message,
+                                }
+                            )
+                            await activity.drain()
+                            await asyncio.sleep(delay)
+                            # Продолжаем тот же контекст, не запускаем исходный запрос заново.
+                            turn_request = (
+                                "Продолжи выполнение предыдущего запроса после временного сбоя "
+                                "провайдера. Сначала учти уже полученные результаты инструментов; "
+                                "не повторяй выполненные изменения или отправки. "
+                                "Сформируй итоговый ответ на исходный запрос."
+                            )
+                            await activity(
+                                {
+                                    "kind": "status",
+                                    "event_id": str(uuid.uuid4()),
+                                    "summary": (
+                                        f"Выполняется повтор {retries} из {len(RETRY_DELAYS)}"
+                                    ),
+                                }
+                            )
+                            continue
+                        if retryable:
+                            message = f"Автоматические повторы исчерпаны ({retries}).\n{message}"
+                        await activity(
+                            {
+                                "kind": "status",
+                                "event_id": str(uuid.uuid4()),
+                                "summary": "Не удалось сформировать ответ",
+                                "details": message,
+                                "status": "failed",
+                            }
+                        )
+                        await activity.drain()
+                        raise ExternalServiceError(message, is_transient=retryable)
                     rejected_accounts.add(route.account_id)
                     async with async_session_factory() as db:
                         if result.assistant_error == AUTHENTICATION_FAILED:
@@ -496,6 +697,19 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                     # Сначала закрываем старый CLI, затем меняем маршрут его токена.
                     await session.disconnect()
                     session = None
+                    turn_request = current_request
+                    async with async_session_factory() as db:
+                        accepted = list(
+                            await db.scalars(
+                                followup_query(chat_id, generation_id)
+                                .where(ChatMessage.local_status == "injected")
+                                .order_by(ChatMessage.received_at, ChatMessage.id)
+                            )
+                        )
+                    if accepted:
+                        turn_request += "\nУже принятые уточнения пользователя:\n" + "\n".join(
+                            decrypt(item.local_input_encrypted or "") for item in accepted
+                        )
                     route = await _switch_account(
                         redis=redis,
                         user_id=user_id,
@@ -508,42 +722,6 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                         generation_id=str(generation_id),
                         account_id=str(route.account_id),
                     )
-                async with async_session_factory() as db:
-                    completed = await db.scalar(
-                        sa.update(Chat)
-                        .where(
-                            Chat.id == chat_id,
-                            Chat.generation_id == generation_id,
-                            Chat.generation_status == "running",
-                        )
-                        .values(
-                            **({} if is_discussion else {"draft": result.text}),
-                            session_id=result.session_id,
-                            session_system_prompt=system_prompt,
-                            llm_account_id=route.account_id,
-                            response_completed_at=sa.func.statement_timestamp(),
-                            unread_at=sa.func.greatest(
-                                Chat.unread_at, sa.func.statement_timestamp()
-                            ),
-                            generation_status="idle",
-                            generation_error=None,
-                            generation_started_at=None,
-                            generation_prompt=None,
-                            generation_input_encrypted=None,
-                            repository_versions=records,
-                        )
-                        .returning(Chat.id)
-                    )
-                    if completed is not None and is_discussion:
-                        await db.execute(
-                            sa.update(ChatMessage)
-                            .where(
-                                ChatMessage.id == generation_id,
-                                ChatMessage.chat_id == chat_id,
-                            )
-                            .values(content=result.text, local_status="idle", local_error=None)
-                        )
-                    await db.commit()
     except LlmLimitWaitError as exc:
         retry_at = min(exc.until, datetime.now(UTC) + timedelta(seconds=LIMIT_RECHECK_SECONDS))
         async with async_session_factory() as db:
@@ -562,7 +740,7 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                 )
                 .returning(Chat.id)
             )
-            if changed is not None and is_discussion:
+            if changed is not None:
                 await db.execute(
                     sa.update(ChatMessage)
                     .where(ChatMessage.id == generation_id)
@@ -594,21 +772,33 @@ async def execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> da
                 )
                 .returning(Chat.id)
             )
-            if failed is not None and is_discussion:
+            if failed is not None:
                 await db.execute(
                     sa.update(ChatMessage)
                     .where(ChatMessage.id == generation_id)
                     .values(local_status="failed", local_error=message)
                 )
+            if failed is not None:
+                await settle_followups(
+                    db, chat_id=chat_id, generation_id=generation_id, status="failed", error=message
+                )
             await db.commit()
+    except asyncio.CancelledError:
+        interrupted = True
+        raise
     finally:
         if turn is not None and not turn.done():
             turn.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await turn
         if session is not None:
+            if interrupted:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(10):
+                        await session.abort_turn()
             with contextlib.suppress(Exception):
-                await session.disconnect()
+                async with asyncio.timeout(10):
+                    await session.disconnect()
         await workspace_resources.aclose()
         heartbeat.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):

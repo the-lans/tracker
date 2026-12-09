@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import PurePosixPath
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -66,3 +67,14 @@ class TestProfile(BaseModel):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or "\0" in value:
                 raise ValueError("Укажите допустимое имя и значение переменной окружения")
         return environment
+
+
+class TestExecutionProfile(TestProfile):
+    """Внутренний снимок запуска; настройки репозитория не изменяются."""
+
+    runner_image: str | None = None
+    services: list[Literal["mysql", "postgres", "redis"]] = Field(default_factory=list)
+    command_request: dict[str, Any] | None = None
+    infrastructure_attempts: list[dict[str, Any]] = Field(default_factory=list)
+    test_environment_cleaned: bool = False
+    infrastructure_retry_pending: bool = False

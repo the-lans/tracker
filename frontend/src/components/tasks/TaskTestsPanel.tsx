@@ -1,3 +1,4 @@
+import { CompactDiagnostic } from "@/components/common/feedback/CompactDiagnostic";
 import { TestRunResources } from "@/components/tasks/TestRunResources";
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
@@ -40,7 +41,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
           repository_id: selected.id, check: selectedCheck, idempotency_key: crypto.randomUUID(),
         }, { onError: toastError("Не удалось запустить проверку") })}>Запустить тесты</Button>
       </div>
-      {!available.length && <p>Настройте тестирование у репозитория, привязанного к задаче.</p>}
+      {!available.length && <p>Профиль тестирования не настроен. Агент может запускать точечные проверки встроенным инструментом.</p>}
       {isLoading && <p>Загрузка прогонов…</p>}
       {error && <p role="alert">Не удалось загрузить прогоны</p>}
       {runs?.map((run) => <article key={run.id} className="rounded border border-border p-3">
@@ -50,7 +51,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
             <StatusBadge status={run.status} labels={TEST_RUN_STATUS_LABEL} tones={TEST_RUN_STATUS_TONE} />
             <StatusBadge status={run.cleanup_status} labels={TEST_CLEANUP_STATUS_LABEL} tones={TEST_CLEANUP_STATUS_TONE} />
           </div>
-          {["queued", "awaiting_limit", "agent", "preparing", "running"].includes(run.status) && <Button variant="secondary" disabled={action.isPending}
+          {["queued", "awaiting_limit", "agent", "preparing", "running", "retrying"].includes(run.status) && <Button variant="secondary" disabled={action.isPending}
             onClick={() => action.mutate({ runId: run.id, action: "stop" }, { onError: toastError("Не удалось остановить прогон") })}>Остановить</Button>}
           {run.cleanup_status === "failed" && <Button variant="secondary" disabled={action.isPending}
             onClick={() => action.mutate({ runId: run.id, action: "cleanup" }, { onError: toastError("Не удалось повторить очистку") })}>Повторить очистку</Button>}
@@ -69,12 +70,21 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
         {run.termination_reason && <p className="break-words text-small text-text-3">
           {TEST_TERMINATION_REASON_LABEL[run.termination_reason] ?? run.termination_reason}
         </p>}
+        {run.command && <details className="min-w-0">
+          <summary className="cursor-pointer text-small text-text-3">Команда проверки</summary>
+          <pre className="mt-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-small">{run.command}</pre>
+        </details>}
+        {!!run.infrastructure_attempts?.length && <details>
+          <summary className="cursor-pointer text-small text-text-3">Повторы после сбоев инфраструктуры ({run.infrastructure_attempts.length})</summary>
+          {run.infrastructure_attempts.map(attempt => <CompactDiagnostic key={attempt.attempt} className="mt-2"
+            text={`Попытка ${attempt.attempt}: ${attempt.error || TEST_TERMINATION_REASON_LABEL[attempt.reason] || "Сбой инфраструктуры"}${attempt.exit_code !== null ? ` · Код завершения ${attempt.exit_code}` : ""}`} />)}
+        </details>}
         {run.summary && <p className="whitespace-pre-wrap break-words">{run.summary}</p>}
         {run.summary_error && <p className="text-small text-text-3">
           Сводка модели недоступна. Результат проверки и исходный журнал сохранены.
         </p>}
-        {run.error && <p className="break-words" role="alert">{run.error}</p>}
-        {run.cleanup_error && <p role="alert">{run.cleanup_error}</p>}
+        {run.error && <CompactDiagnostic role="alert" text={run.error} />}
+        {run.cleanup_error && <CompactDiagnostic role="alert" text={run.cleanup_error} />}
         {run.log_artifact && <a className="text-accent underline" download
           href={`/api/tasks/${taskId}/artifacts/${run.log_artifact.split("/").map(encodeURIComponent).join("/")}`}>
           Скачать полный журнал
