@@ -1492,7 +1492,7 @@ async def _build_client_factory(
         mcp_servers={
             "tracker-tests": await build_test_tools(task),
             **await _resolve_mcp_servers_for_task(db_session, task),
-            "tracker-git": await build_git_tools(task),
+            "tracker-git": await build_git_tools(task, publication_guard=publication_guard),
             "tracker-knowledge": await build_knowledge_tools(
                 db_session, task=task, sections=knowledge_sections
             ),

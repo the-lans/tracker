@@ -93,16 +93,21 @@ GIT_TOOL_DESCRIPTIONS = {
     "Does not prove permission to push or create an MR.",
     # Обновить origin refs, сохранив HEAD и рабочие файлы; вернуть remote_sha для lease.
     "fetch": "Authenticated fetch of origin/<base> and existing origin/<task> without changing "
-    "HEAD or working files. Returns remote_sha for an explicit lease after rebase. "
+    "HEAD or working files. Optional target_branch fetches another branch. "
+    "Returns remote_sha for an explicit lease after rebase. "
     "Use instead of git fetch origin.",
     # Публиковать проверенный SHA; lease допустим только на явно заданный старый SHA.
     "push": "Push the full verified expected_sha to the task branch. Complete required checks "
-    "first. Default is fast-forward only. After rebase, pass the previously fetched full "
+    "first. Optional target_branch publishes a commit from this repository (including linked "
+    "worktrees) to another branch, fast-forward only; expected_remote_sha is forbidden there. "
+    "Omit target_branch for the existing task-branch checks. Default is fast-forward only. "
+    "After rebase, pass the previously fetched full "
     "expected_remote_sha for an explicit force-with-lease. Never use an unconditional force. "
     "Checks base freshness and confirms the actual remote SHA.",
     # Создать либо обновить GitLab MR после подтверждённого push, без merge/deploy.
     "ensure_merge_request": "Create or update a GitLab MR after push; safe to retry. "
-    "Uses task source/target branches and verifies expected_sha. Does not merge or deploy.",
+    "Optional source_branch/target_branch select the MR pair; defaults are task branches. "
+    "Verifies the source remote expected_sha. Does not merge or deploy.",
 }
 
 # Настроенные возможности не доказывают права сервера; отсутствие профиля не блокирует работу.
