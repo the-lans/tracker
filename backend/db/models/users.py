@@ -26,6 +26,7 @@ MAX_MAX_PARALLEL_TASKS = 50
 # Раздел 14.2, 14.3: через сколько дней после завершения задача уходит в архив,
 # очищаются её репозитории и удаляются артефакты архивной задачи;
 # `RETENTION_FOREVER` — срок выключен, данные хранятся бессрочно.
+DEFAULT_CHAT_AUTO_HIDE_DAYS = 14
 DEFAULT_ARCHIVE_AFTER_DAYS = 14
 DEFAULT_CLEANUP_REPOS_AFTER_DAYS = 30
 DEFAULT_ARTIFACTS_RETENTION_DAYS = 90
@@ -38,6 +39,10 @@ _RETENTION_RANGE = f"BETWEEN {MIN_RETENTION_DAYS} AND {MAX_RETENTION_DAYS}"
 class User(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __tablename__ = "users"
     __table_args__ = (
+        sa.CheckConstraint(
+            f"chat_auto_hide_days {_RETENTION_RANGE}",
+            name="ck_users_chat_auto_hide_days",
+        ),
         sa.CheckConstraint(
             f"llm_switch_threshold_5h_pct {_THRESHOLD_RANGE}",
             name="ck_users_llm_switch_threshold_5h_pct",
@@ -101,6 +106,11 @@ class User(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
         sa.String(MAX_CI_AGENT_MODEL_CHARS),
         default=DEFAULT_CI_AGENT_MODEL,
         server_default=DEFAULT_CI_AGENT_MODEL,
+    )
+    chat_auto_hide_days: Mapped[int] = mapped_column(
+        sa.Integer,
+        default=DEFAULT_CHAT_AUTO_HIDE_DAYS,
+        server_default=str(DEFAULT_CHAT_AUTO_HIDE_DAYS),
     )
     chat_start_llm_account_id: Mapped[uuid.UUID | None] = mapped_column(
         sa.ForeignKey(

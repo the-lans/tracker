@@ -308,7 +308,7 @@ export const GOOGLE_CALENDAR_STATUS_TONE: Record<GoogleCalendarStatus, BadgeTone
 };
 
 export const TEST_RUN_STATUS_LABEL: Record<string, string> = {
-  awaiting_limit: "Ждёт лимита", queued: "В очереди", agent: "CI-агент", preparing: "Подготовка", running: "Выполняется",
+  retrying: "Ожидает повтора", awaiting_limit: "Ждёт лимита", queued: "В очереди", agent: "CI-агент", preparing: "Подготовка", running: "Выполняется",
   passed: "Успешно", failed: "Тесты не прошли", ci_error: "Ошибка CI", check_error: "Результат не определён", cancelled: "Остановлено", timed_out: "Таймаут",
 };
 export const TEST_CLEANUP_STATUS_LABEL: Record<string, string> = {
@@ -317,7 +317,7 @@ export const TEST_CLEANUP_STATUS_LABEL: Record<string, string> = {
 export const TEST_RUN_STATUS_TONE: Record<string, BadgeTone> = {
   passed: "success", failed: "danger", ci_error: "danger", check_error: "warning", timed_out: "warning",
   cancelled: "neutral", queued: "neutral", awaiting_limit: "warning",
-  agent: "info", preparing: "info", running: "info",
+  retrying: "warning", agent: "info", preparing: "info", running: "info",
 };
 export const TEST_CLEANUP_STATUS_TONE: Record<string, BadgeTone> = {
   pending: "neutral", running: "info", done: "success", failed: "danger",
@@ -332,6 +332,7 @@ export const TEST_TERMINATION_REASON_LABEL: Record<string, string> = {
   executor_cancelled: "Исполнитель проверки прерван",
   executor_error: "Сбой исполнителя проверки",
   worker_lost: "Потеряна связь с воркером",
+  infrastructure_unavailable: "Временный сбой связи с исполнителем",
   agent_signal: "CI-агент получил сигнал; источник неизвестен",
   agent_cancelled: "Сессия CI-агента прервана",
   agent_timeout: "Превышен таймаут CI-агента",

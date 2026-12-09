@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -15,7 +16,6 @@ import sqlalchemy as sa
 from redis.exceptions import ConnectionError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app_logging import app_logs
 from db.models.enums import AppLogLevel
 from db.models.logs import AppLog
 from services import runtime_health
@@ -59,7 +59,7 @@ class TestRuntimeHealth:
         monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
         monkeypatch.setattr(runtime_health, "host_pressure", lambda: {"load_1m": 1})
         persisted = AsyncMock()
-        monkeypatch.setattr(runtime_health, "write_app_log", persisted)
+        monkeypatch.setattr(runtime_health, "_record_health_event", persisted)
         redis = AsyncMock()
         if redis_failure:
             redis.ping.side_effect = ConnectionError("redis://:private-password@redis:6379/0")
@@ -71,9 +71,7 @@ class TestRuntimeHealth:
         lookup.assert_awaited_once_with("redis", None, type=socket.SOCK_STREAM)
         assert "private-password" not in json.dumps(sample)
         assert "private-password" not in str(persisted.call_args)
-        assert persisted.call_args.kwargs["level"] is (
-            AppLogLevel.WARNING if dns_failure or redis_failure else AppLogLevel.INFO
-        )
+        persisted.assert_awaited_once_with(sample)
 
     async def test_dns_timeout_still_records_ping(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def stalled(*_args: object, **_kwargs: object) -> None:
@@ -82,7 +80,7 @@ class TestRuntimeHealth:
         monkeypatch.setenv("REDIS_URL", "redis://redis:6379/0")
         monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", stalled)
         monkeypatch.setattr(runtime_health, "PROBE_TIMEOUT_SECONDS", 0.001)
-        monkeypatch.setattr(runtime_health, "write_app_log", AsyncMock())
+        monkeypatch.setattr(runtime_health, "_record_health_event", AsyncMock())
         sample = await runtime_health.observe_runtime_health(AsyncMock())
         assert sample["dns_ok"] is False and sample["redis_ok"] is True
         assert sample["dns_error_type"] == "TimeoutError"
@@ -97,7 +95,7 @@ class TestRuntimeHealth:
             asyncio.get_running_loop(), "getaddrinfo", AsyncMock(side_effect=socket.gaierror("DNS"))
         )
         monkeypatch.setattr(
-            app_logs, "async_session_factory", _non_closing_session_factory(db_session)
+            runtime_health, "async_session_factory", _non_closing_session_factory(db_session)
         )
         redis = AsyncMock()
         redis.ping.side_effect = ConnectionError("private-password")
@@ -109,3 +107,63 @@ class TestRuntimeHealth:
         assert row.context == sample
         assert row.level is AppLogLevel.WARNING
         assert "private-password" not in json.dumps(row.context)
+
+
+class TestRuntimeHealthEvents:
+    async def test_health_changes_and_reminders(
+        self,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(
+            runtime_health, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        healthy = {"dns_ok": True, "redis_ok": True, "load_1m": 1}
+        broken = {
+            "dns_ok": True,
+            "redis_ok": False,
+            "redis_error_type": "ConnectionError",
+            "load_1m": 2,
+        }
+
+        async def logs() -> list[AppLog]:
+            return list(
+                await db_session.scalars(
+                    sa.select(AppLog)
+                    .where(AppLog.source == "runtime_health")
+                    .order_by(AppLog.created_at)
+                )
+            )
+
+        await runtime_health._record_health_event(healthy)
+        assert await logs() == []
+        await runtime_health._record_health_event(broken)
+        assert len(await logs()) == 1
+        await runtime_health._record_health_event({**broken, "load_1m": 99, "redis_ms": 12})
+        assert len(await logs()) == 1
+        first = (await logs())[0]
+        first.created_at = datetime.now(UTC) - timedelta(minutes=31)
+        await db_session.commit()
+        await runtime_health._record_health_event(broken)
+        assert len(await logs()) == 2
+        changed = {**broken, "redis_error_type": "TimeoutError"}
+        await runtime_health._record_health_event(changed)
+        assert len(await logs()) == 3
+        await runtime_health._record_health_event(healthy)
+        rows = await logs()
+        assert len(rows) == 4
+        assert rows[-1].level is AppLogLevel.INFO
+        assert "восстановлена" in rows[-1].message
+        await runtime_health._record_health_event(healthy)
+        assert len(await logs()) == 4
+        await runtime_health._record_health_event(broken)
+        assert len(await logs()) == 5
+
+    async def test_health_storage_failure_does_not_break_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def unavailable() -> None:
+            raise OSError("private-password")
+
+        monkeypatch.setattr(runtime_health, "async_session_factory", unavailable)
+        await runtime_health._record_health_event({"dns_ok": True, "redis_ok": False})

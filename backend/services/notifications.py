@@ -50,6 +50,7 @@ class NotificationEvent(StrEnum):
     AUTOSTART_FAILED = "autostart_failed"
     # Раздел 14.4: задача очереди не прошла проверки запуска.
     QUEUE_LAUNCH_FAILED = "queue_launch_failed"
+    PAUSED = "paused"
     DONE = "done"
     STOPPED = "stopped"
     LIBRARY_PROMPT_FAILED = "library_prompt_failed"
@@ -85,6 +86,7 @@ _TITLES: dict[NotificationEvent, str] = {
     NotificationEvent.REMOTE_CONTROL_DISCONNECTED: "Мост remote-control недоступен",
     NotificationEvent.AUTOSTART_FAILED: "Не удалось запустить задачу по расписанию",
     NotificationEvent.QUEUE_LAUNCH_FAILED: "Не удалось запустить задачу из очереди",
+    NotificationEvent.PAUSED: "Задача приостановлена",
     NotificationEvent.DONE: "Задача выполнена",
     NotificationEvent.STOPPED: "Задача остановлена",
     NotificationEvent.LIBRARY_PROMPT_FAILED: "Промт библиотеки завершился с ошибкой",
@@ -110,6 +112,7 @@ EVENT_CATEGORIES: dict[NotificationEvent, EventCategory] = {
     NotificationEvent.REMOTE_CONTROL_DISCONNECTED: EventCategory.TASK,
     NotificationEvent.AUTOSTART_FAILED: EventCategory.TASK,
     NotificationEvent.QUEUE_LAUNCH_FAILED: EventCategory.TASK,
+    NotificationEvent.PAUSED: EventCategory.TASK,
     NotificationEvent.DONE: EventCategory.TASK,
     NotificationEvent.STOPPED: EventCategory.TASK,
     NotificationEvent.LIBRARY_PROMPT_FAILED: EventCategory.TASK,

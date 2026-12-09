@@ -235,7 +235,9 @@ class TestPlanAfterAccept:
         auto_accept_plan: bool,
         manually: bool,
     ) -> None:
-        """После принятого плана агент вызывает ExitPlanMode сам — окно плана не открывается."""
+        """
+        После принятого плана агент вызывает ExitPlanMode сам — окно плана не открывается.
+        """
         task, node_log = await _make_task_with_running_node_log(db_session)
         plan = await _accepted_plan_log(db_session, task)
         if manually:
@@ -267,7 +269,9 @@ class TestPlanAfterAccept:
         assert task.status is TaskStatus.IN_PROGRESS
 
     async def test_chat_plan_review(self, db_session: AsyncSession) -> None:
-        """Чат «Уточняется»: плана в прогоне ещё не принимали — план идёт на ревью (14.4)."""
+        """
+        Чат «Уточняется»: плана в прогоне ещё не принимали — план идёт на ревью (14.4).
+        """
         task, node_log = await _make_task_with_running_node_log(db_session)
         task.auto_accept_plan = True
         await db_session.flush()
@@ -290,7 +294,9 @@ class TestPlanAfterAccept:
         self,
         db_session: AsyncSession,
     ) -> None:
-        """Следующая нода `plan_prompt` снова планирует: окно плана у неё остаётся."""
+        """
+        Следующая нода `plan_prompt` снова планирует: окно плана у неё остаётся.
+        """
         task, node_log = await _make_task_with_running_node_log(db_session)
         await _accepted_plan_log(db_session, task)
         callback = _callback(db_session, task, node_log, auto_accept_plan=True, plan_mode=True)
@@ -390,7 +396,9 @@ async def test_callback_marks_awaiting_decision_and_resolves_plan_review(
 
 
 class TestPlanRevise:
-    """Раздел 9.3: «Доработать план» — отказ с непустым фидбеком, планирование продолжается."""
+    """
+    Раздел 9.3: «Доработать план» — отказ с непустым фидбеком, планирование продолжается.
+    """
 
     @pytest.mark.parametrize(
         ("feedback_text", "message"),
@@ -742,6 +750,35 @@ class TestAskUserQuestion:
 
 
 class TestOtherTools:
+    @pytest.mark.parametrize(
+        ("tool_name", "behavior"),
+        [
+            ("mcp__tracker-git__readiness", "allow"),
+            ("mcp__tracker-tests__profiles", "allow"),
+            ("mcp__tracker-git__fetch", "deny"),
+            ("mcp__tracker-git__push", "deny"),
+            ("mcp__tracker-git__ensure_merge_request", "deny"),
+            ("mcp__tracker-tests__run_check", "deny"),
+            ("mcp__tracker-tests__run_command", "deny"),
+            ("mcp__tracker-tests__prepare_environment", "deny"),
+            ("mcp__tracker-tests__cleanup_environment", "deny"),
+            ("mcp__unknown__readiness", "deny"),
+            ("mcp__tracker-tests__profiles_extra", "deny"),
+        ],
+    )
+    async def test_plan_mcp_permissions(
+        self, db_session: AsyncSession, tool_name: str, behavior: str
+    ) -> None:
+        task, node_log = await _make_task_with_running_node_log(db_session)
+        task.current_permission_mode = PermissionMode.DEFAULT
+        result = await _callback(db_session, task, node_log, plan_mode=True)(
+            tool_name, {}, _TEST_TOOL_CONTEXT
+        )
+        assert result.behavior == behavior
+        if behavior == "deny":
+            assert isinstance(result, PermissionResultDeny)
+            assert result.message == PLAN_MODE_WRITE_DENIED
+
     async def test_writes_denied_in_plan_mode(self, db_session: AsyncSession) -> None:
         """Раздел 9.1: в режиме планирования агент не меняет файлы."""
         task, node_log = await _make_task_with_running_node_log(db_session)
@@ -778,10 +815,14 @@ class TestOtherTools:
         [(TOOL_APPROVAL_ALLOW, "allow"), (TOOL_APPROVAL_DENY, "deny")],
         ids=["allowed", "denied"],
     )
+    @pytest.mark.parametrize(
+        "tool_name", ["Bash", "mcp__tracker-git__readiness", "mcp__tracker-tests__profiles"]
+    )
     async def test_default_mode_asks_user(
         self,
         db_session: AsyncSession,
         monkeypatch: pytest.MonkeyPatch,
+        tool_name: str,
         resolution: str,
         behavior: str,
     ) -> None:
@@ -796,17 +837,19 @@ class TestOtherTools:
         )
 
         result = await _callback(db_session, task, node_log)(
-            "Bash",
+            tool_name,
             {"command": "rm -rf build"},
             _TEST_TOOL_CONTEXT,
         )
 
         assert result.behavior == behavior
-        assert seen == [("Агент хочет выполнить Bash: rm -rf build", TOOL_APPROVAL_OPTIONS)]
+        assert seen == [(f"Агент хочет выполнить {tool_name}: rm -rf build", TOOL_APPROVAL_OPTIONS)]
 
 
 class TestPlanAcceptanceMode:
-    """Раздел 9.3: принятый план завершает ход ноды `plan_prompt` без изменений."""
+    """
+    Раздел 9.3: принятый план завершает ход ноды `plan_prompt` без изменений.
+    """
 
     @pytest.mark.parametrize(
         ("option", "mode"),
@@ -855,13 +898,25 @@ class TestPlanAcceptanceMode:
         await db_session.refresh(task)
         assert task.current_permission_mode is PermissionMode.ACCEPT_EDITS
 
-    @pytest.mark.parametrize("tool_name", ["Write", "Bash", "ExitPlanMode", "AskUserQuestion"])
+    @pytest.mark.parametrize(
+        "tool_name",
+        [
+            "Write",
+            "Bash",
+            "ExitPlanMode",
+            "AskUserQuestion",
+            "mcp__tracker-git__readiness",
+            "mcp__tracker-tests__profiles",
+        ],
+    )
     async def test_tools_denied_after_accept(
         self,
         db_session: AsyncSession,
         tool_name: str,
     ) -> None:
-        """Ход дописывается без изменений и без ожидания решения: запись плана — `success`."""
+        """
+        Ход дописывается без изменений и без ожидания решения: запись плана — `success`.
+        """
         task, node_log = await _make_task_with_running_node_log(db_session)
         task.current_permission_mode = PermissionMode.DEFAULT
         callback = _callback(db_session, task, node_log, auto_accept_plan=True, plan_mode=True)
@@ -890,7 +945,17 @@ class TestPlanAcceptanceMode:
 class TestContextOnlyTurn:
     """Раздел 6.7: ход с саммари родителя только передаёт контекст."""
 
-    @pytest.mark.parametrize("tool_name", ["Write", "Bash", "ExitPlanMode", "AskUserQuestion"])
+    @pytest.mark.parametrize(
+        "tool_name",
+        [
+            "Write",
+            "Bash",
+            "ExitPlanMode",
+            "AskUserQuestion",
+            "mcp__tracker-git__readiness",
+            "mcp__tracker-tests__profiles",
+        ],
+    )
     async def test_tools_denied(self, db_session: AsyncSession, tool_name: str) -> None:
         task, node_log = await _make_task_with_running_node_log(db_session)
         context = ActiveNodeContext()
@@ -926,7 +991,9 @@ async def _status_of(db_session: AsyncSession, task: Task) -> TaskStatus:
 
 
 class TestDecisionStatus:
-    """Раздел 14.3: на время ожидания решения — статус ожидания, затем возврат."""
+    """
+    Раздел 14.3: на время ожидания решения — статус ожидания, затем возврат.
+    """
 
     @pytest.mark.parametrize(
         ("tool_name", "tool_input", "start_status", "awaiting_status", "answer"),
@@ -950,6 +1017,7 @@ class TestDecisionStatus:
     )
     async def test_round_trip(
         self,
+        *,
         db_session: AsyncSession,
         redis_client: Redis,
         monkeypatch: pytest.MonkeyPatch,
@@ -997,7 +1065,10 @@ class TestDecisionStatus:
             assert result.behavior == "allow"
         assert statuses_while_waiting == [awaiting_status]
         assert await _status_of(db_session, task) is start_status
-        assert events == [NotificationEvent.AWAITING_DECISION]
+        expected_events = [NotificationEvent.AWAITING_DECISION]
+        if start_status is TaskStatus.PAUSED:
+            expected_events.append(NotificationEvent.PAUSED)
+        assert events == expected_events
 
     async def test_cancelled_wait_restores_status(
         self,

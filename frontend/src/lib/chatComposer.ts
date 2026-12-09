@@ -120,6 +120,18 @@ class ChatComposer {
     this.persist();
     if (this.state.dirtyDraft) this.schedule();
   };
+  acceptGeneratedDraft = async (draft: string, serverDraft = draft) => {
+    // Дожидаемся записи очистки: её запоздалый ответ не должен убрать новый результат.
+    await this.flight?.catch(() => {});
+    if (this.state.draft.trim() || !draft.trim()) return;
+    const conflict = this.state.conflict && this.state.dirtyPrompt
+      && this.state.prompt !== this.state.conflict.prompt ? this.state.conflict : null;
+    this.baseDraft = serverDraft;
+    this.revision.draft++;
+    this.publish({ draft, dirtyDraft: draft !== serverDraft, conflict, error: Boolean(conflict) });
+    this.persist();
+    if (this.state.dirtyDraft) this.schedule();
+  };
   runAction = async <T>(perform: (revision: Revisions) => Promise<T>): Promise<T> => {
     if (this.state.actionPending) throw new Error("Дождитесь завершения операции чата");
     this.publish({ actionPending: true });

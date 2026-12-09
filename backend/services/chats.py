@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import ScalarSelect
 
 from db.models.chats import Chat, ChatMessage
 from db.models.users import User
@@ -43,7 +44,29 @@ async def list_chats(
             )
         )
         query = query.where(sa.or_(Chat.title.icontains(search, autoescape=True), message_match))
-    return list((await db.scalars(query.order_by(Chat.updated_at.desc(), Chat.id))).all())
+    latest = _latest_message_time(await direct_cutoff(db))
+    return list(
+        (
+            await db.scalars(
+                query.order_by(latest.desc().nulls_last(), Chat.created_at.desc(), Chat.id)
+            )
+        ).all()
+    )
+
+
+def _latest_message_time(cutoff: datetime) -> ScalarSelect[datetime]:
+    return (
+        sa.select(ChatMessage.created_at)
+        .where(
+            ChatMessage.chat_id == Chat.id,
+            ChatMessage.deleted.is_(False),
+            visible_message(cutoff),
+        )
+        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        .limit(1)
+        .correlate(Chat)
+        .scalar_subquery()
+    )
 
 
 async def last_message_times(
@@ -52,18 +75,7 @@ async def last_message_times(
     """Время последнего доступного сообщения: один запрос для всего списка."""
     if not items:
         return {}
-    latest = (
-        sa.select(ChatMessage.created_at)
-        .where(
-            ChatMessage.chat_id == Chat.id,
-            ChatMessage.deleted.is_(False),
-            visible_message(await direct_cutoff(db)),
-        )
-        .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
-        .limit(1)
-        .correlate(Chat)
-        .scalar_subquery()
-    )
+    latest = _latest_message_time(await direct_cutoff(db))
     rows = await db.execute(
         sa.select(Chat.id, latest).where(Chat.id.in_([chat.id for chat in items]))
     )
@@ -194,8 +206,8 @@ async def add_local_message(
 
 
 async def save_draft(
-    db: AsyncSession,
     *,
+    db: AsyncSession,
     chat: Chat,
     draft: str | None = None,
     prompt: str | None = None,
@@ -220,8 +232,6 @@ async def save_draft(
                 "Текст на сервере изменён. Сравните варианты перед записью"
             )
     if draft is not None:
-        if locked.generation_status in ("queued", "running", "awaiting_limit"):
-            raise ConflictError("Дождитесь завершения генерации ответа")
         if locked.delivery_status in ("sending", "unknown"):
             raise ConflictError("Сначала проверьте результат отправки")
         locked.draft = draft
@@ -242,7 +252,7 @@ async def send_draft(db: AsyncSession, *, user: User, chat: Chat) -> ChatMessage
     )
     if locked is None or not locked.draft.strip():
         return None
-    if locked.generation_status in ("queued", "running", "awaiting_limit"):
+    if locked.generation_status in ("queued", "running", "awaiting_limit", "stopping"):
         raise ConflictError("Дождитесь завершения генерации ответа")
     message = ChatMessage(id=uuid.uuid4(), chat_id=chat.id, author=user.email, content=locked.draft)
     db.add(message)
@@ -253,7 +263,9 @@ async def send_draft(db: AsyncSession, *, user: User, chat: Chat) -> ChatMessage
 
 
 async def reset_context(db: AsyncSession, *, user: User, chat_id: uuid.UUID) -> Chat:
-    """Начинает новый контекст с начала текущего дня «Дейли», сохраняя историю."""
+    """
+    Начинает новый контекст с начала текущего дня «Дейли», сохраняя историю.
+    """
     settings = await get_system_settings(db)
     chat = await db.scalar(
         sa.select(Chat)
@@ -265,7 +277,7 @@ async def reset_context(db: AsyncSession, *, user: User, chat_id: uuid.UUID) -> 
         raise NotFoundError("Чат не найден")
     if chat.slack_team_id and chat.slack_thread_ts:
         raise ConflictError("Сброс контекста доступен только в личной переписке")
-    if chat.generation_status in ("queued", "running", "awaiting_limit"):
+    if chat.generation_status in ("queued", "running", "awaiting_limit", "stopping"):
         raise ConflictError("Дождитесь завершения формирования ответа")
     if chat.delivery_status in ("sending", "unknown"):
         raise ConflictError("Сначала проверьте результат отправки")

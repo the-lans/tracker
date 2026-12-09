@@ -63,6 +63,7 @@ logger = get_logger("task_status")
 # `tasks.status` (раздел 14.3/план реализации, этап 9) — поэтому уведомление
 # для них естественно живёт здесь, а не размазано по местам вызова.
 _NOTIFICATION_EVENTS_BY_STATUS: dict[TaskStatus, NotificationEvent] = {
+    TaskStatus.PAUSED: NotificationEvent.PAUSED,
     TaskStatus.AWAITING_INPUT: NotificationEvent.AWAITING_DECISION,
     TaskStatus.PLAN_REVIEW: NotificationEvent.AWAITING_DECISION,
     TaskStatus.FAILED: NotificationEvent.FAILED,
@@ -396,7 +397,7 @@ async def transition_task_status(
                 sa.update(TestRun)
                 .where(
                     TestRun.task_id == task_id,
-                    TestRun.status.in_(("queued", "agent", "preparing", "running")),
+                    TestRun.status.in_(("queued", "agent", "preparing", "running", "retrying")),
                 )
                 .values(cancel_requested=True)
             )
@@ -508,7 +509,9 @@ async def can_restore_session(db_session: AsyncSession, task: Task) -> bool:
 
 
 async def can_restore_paused_session(db_session: AsyncSession, task: Task) -> bool:
-    """Восстановима пауза между ходами, без запроса с неизвестным результатом."""
+    """
+    Восстановима пауза между ходами, без запроса с неизвестным результатом.
+    """
     if task.status is not TaskStatus.PAUSED:
         return False
     return await _has_no_active_turn(db_session, task)

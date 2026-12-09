@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
-import { Square } from "lucide-react";
 import { toast } from "sonner";
-import { ButtonLabel } from "@/components/common/actions/ButtonLabel";
+import { StopActionButton } from "@/components/common/actions/StopActionButton";
 import { ConfirmDialog } from "@/components/common/dialogs/ConfirmDialog";
 import {
   useManualQueue,
@@ -10,17 +9,12 @@ import {
 } from "@/hooks/useTasks";
 import { errorMessage, toastError } from "@/lib/errors";
 import { nextStoppableRequest, stopRequestLabel } from "@/lib/manualRequests";
-import { cn } from "@/lib/utils";
-import { HEADER_BUTTON } from "@/styles/classes";
 
 const STOP_DESCRIPTION =
   "Текущее выполнение будет прервано, оставшиеся ноды и автоматический пуш не выполнятся. Задача перейдёт в статус «Готово».";
 
 /** Пауза после остановки запроса: двойной щелчок не должен сразу завершить задачу. */
 export const STOP_TASK_ARMING_MS = 1500;
-
-const DANGER_CLASS =
-  "border-danger/50 bg-danger-tint text-danger-text hover:border-danger hover:bg-danger-tint hover:text-danger-text";
 
 /**
  * «Остановить» в шапке задачи (раздел 14.2). Пока в чате есть запрос — свободный промт
@@ -84,19 +78,9 @@ export function TaskStopButton({
 
   return (
     <>
-      <button
-        type="button"
-        className={cn(HEADER_BUTTON, !request && DANGER_CLASS)}
-        aria-label={label}
-        title={title}
+      <StopActionButton label={label} title={title} danger={!request}
         disabled={stopRequest.isPending || (!request && arming)}
-        onClick={() =>
-          request ? handleStopRequest(request.id) : setConfirmOpen(true)
-        }
-      >
-        <Square className="size-3.5" />
-        <ButtonLabel>{label}</ButtonLabel>
-      </button>
+        onClick={() => request ? handleStopRequest(request.id) : setConfirmOpen(true)} />
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}

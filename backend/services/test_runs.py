@@ -45,14 +45,23 @@ from services.redis_connection import redis_connection
 from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import prepare_task_workspace, resolve_repos_root, task_repos_path
 from services.test_build_context import prepare_local_base_images
-from services.test_profile_types import TestProfile
+from services.test_command_checks import session_check_config
+from services.test_profile_types import TestExecutionProfile
 from services.test_resources import (
     CPU_PERIOD,
     TestResourceBudget,
     limit_test_services,
     memory_bytes,
 )
+from services.test_run_lock import execution_lock
 from services.test_run_metrics import SAMPLE_INTERVAL_SECONDS, TestRunMonitor
+from services.test_run_recovery import (
+    INFRA_RETRY_DELAY_SECONDS,
+    MAX_INFRA_RETRIES,
+    TRANSIENT_REASONS,
+    can_retry,
+    transient_infrastructure_error,
+)
 
 SERVICE_FIELDS = frozenset(
     {
@@ -158,7 +167,7 @@ BUILD_FIELDS = frozenset(
 
 logger = get_logger("test_runs")
 
-ACTIVE_STATUSES = ("queued", "awaiting_limit", "agent", "preparing", "running")
+ACTIVE_STATUSES = ("queued", "awaiting_limit", "agent", "preparing", "running", "retrying")
 MAX_LOG_BYTES = 1_000_000
 RUN_DIRECTORY = ".tracker-test-runs"
 STALE_SECONDS = 120
@@ -200,8 +209,8 @@ def project_name(run_id: uuid.UUID) -> str:
 
 
 async def create_run(
-    db: AsyncSession,
     *,
+    db: AsyncSession,
     task: Task,
     repository_id: uuid.UUID,
     check: str,
@@ -217,7 +226,12 @@ async def create_run(
         )
     )
     if existing is not None:
-        if existing.repository_id != repository_id or existing.check != check:
+        if (
+            existing.repository_id != repository_id
+            or existing.check != check
+            or existing.profile.get("command_request")
+            != (profile_snapshot or {}).get("command_request")
+        ):
             raise ConflictError("Ключ повторного запуска уже используется другой проверкой")
         return existing
     locked = await db.scalar(
@@ -242,7 +256,7 @@ async def create_run(
         raise NotFoundError("Репозиторий не привязан к задаче")
     if profile_snapshot is None and repository.test_profile is None:
         raise ValidationError("В настройках репозитория не задан профиль тестирования")
-    profile = TestProfile.model_validate(profile_snapshot or repository.test_profile)
+    profile = TestExecutionProfile.model_validate(profile_snapshot or repository.test_profile)
     if check not in profile.commands:
         raise ValidationError("Проверка отсутствует в профиле репозитория")
     if source == "ci-agent" and check == "unit":
@@ -289,7 +303,11 @@ async def create_run(
         )
     )
     assert result is not None
-    if result.repository_id != repository_id or result.check != check:
+    if (
+        result.repository_id != repository_id
+        or result.check != check
+        or result.profile.get("command_request") != (profile_snapshot or {}).get("command_request")
+    ):
         raise ConflictError("Ключ повторного запуска уже используется другой проверкой")
     return result
 
@@ -538,6 +556,20 @@ def snapshot_repository(source: Path, target: Path) -> None:
             ".env.local",
         ),
     )
+
+
+def prepare_check_snapshot(source: Path, directory: Path) -> None:
+    checkpoint = directory / "checkpoint"
+    ready = directory / "checkpoint.ready"
+    if not ready.is_file():
+        if checkpoint.exists():
+            shutil.rmtree(checkpoint)
+        snapshot_repository(source, checkpoint)
+        ready.touch()
+    snapshot = directory / "source"
+    if snapshot.exists():
+        shutil.rmtree(snapshot)
+    shutil.copytree(checkpoint, snapshot, symlinks=True)
 
 
 def make_snapshot_mount_writable(source: Path, snapshot: Path) -> None:
@@ -789,10 +821,10 @@ def prune_unused_resources(config: dict[str, Any]) -> dict[str, Any]:
 async def prepare(executor: ComposeExecutor) -> None:
     budget = TestResourceBudget.from_environment()
     run = executor.run
-    profile = TestProfile.model_validate(run.profile)
+    profile = TestExecutionProfile.model_validate(run.profile)
     snapshot = executor.directory / "source"
     source = executor.directory.parent.parent / run.repository_name
-    if not (source / ".git").exists():
+    if not (executor.directory / "checkpoint.ready").is_file() and not (source / ".git").exists():
         async with redis_connection() as redis:
             async with wait_for_lock(
                 redis,
@@ -806,7 +838,9 @@ async def prepare(executor: ComposeExecutor) -> None:
                     task = await db.get(Task, run.task_id)
                     assert task is not None
                     await prepare_task_workspace(db, task=task, repos_root=resolve_repos_root())
-    copying = asyncio.create_task(asyncio.to_thread(snapshot_repository, source, snapshot))
+    copying = asyncio.create_task(
+        asyncio.to_thread(prepare_check_snapshot, source, executor.directory)
+    )
     try:
         await asyncio.shield(copying)
     except asyncio.CancelledError:
@@ -821,40 +855,43 @@ async def prepare(executor: ComposeExecutor) -> None:
     env_file.touch(mode=0o600)
     env_file.write_text((example.read_text() if example.is_file() else "") + "\n" + variables)
 
-    args = [
-        "docker",
-        "compose",
-        "--env-file",
-        str(env_file),
-        "--project-name",
-        project_name(run.id),
-    ]
-    for filename in profile.compose_files:
-        file = inside(snapshot, filename)
-        if not file.is_file():
-            raise ValidationError(f"Compose-файл {filename} отсутствует")
-        args.extend(["--file", str(file)])
-    args.extend(["config", "--format", "json"])
-    # Разбор Compose читает env_file/include до нашей проверки. Выполняем
-    # его в контейнере, которому доступен только снимок репозитория.
-    args = [
-        "docker",
-        "run",
-        "--rm",
-        "--network",
-        "none",
-        f"--memory={min(COMPOSE_RENDER_MEMORY_BYTES, budget.memory)}",
-        f"--memory-swap={min(COMPOSE_RENDER_MEMORY_BYTES, budget.memory)}",
-        f"--cpus={min(float(COMPOSE_RENDER_CPUS), budget.cpus)}",
-        "--label",
-        f"tracker.test_run={run.id}",
-        *await mount_args(snapshot, resolve_repos_root()),
-        "-w",
-        str(snapshot),
-        COMPOSE_RENDER_IMAGE,
-        *args,
-    ]
-    config = json.loads(await executor.command(args, capture=True))
+    if profile.runner_image:
+        config = session_check_config(profile, snapshot)
+    else:
+        args = [
+            "docker",
+            "compose",
+            "--env-file",
+            str(env_file),
+            "--project-name",
+            project_name(run.id),
+        ]
+        for filename in profile.compose_files:
+            file = inside(snapshot, filename)
+            if not file.is_file():
+                raise ValidationError(f"Compose-файл {filename} отсутствует")
+            args.extend(["--file", str(file)])
+        args.extend(["config", "--format", "json"])
+        # Разбор Compose читает env_file/include до нашей проверки. Выполняем
+        # его в контейнере, которому доступен только снимок репозитория.
+        args = [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            f"--memory={min(COMPOSE_RENDER_MEMORY_BYTES, budget.memory)}",
+            f"--memory-swap={min(COMPOSE_RENDER_MEMORY_BYTES, budget.memory)}",
+            f"--cpus={min(float(COMPOSE_RENDER_CPUS), budget.cpus)}",
+            "--label",
+            f"tracker.test_run={run.id}",
+            *await mount_args(snapshot, resolve_repos_root()),
+            "-w",
+            str(snapshot),
+            COMPOSE_RENDER_IMAGE,
+            *args,
+        ]
+        config = json.loads(await executor.command(args, capture=True))
     if profile.service not in config.get("services", {}):
         raise ValidationError("Сервис выполнения отсутствует в Compose")
     config = select_test_services(
@@ -868,6 +905,8 @@ async def prepare(executor: ComposeExecutor) -> None:
         run_id=run.id,
         main_service=profile.service,
     )
+    if profile.runner_image:
+        config["services"][profile.service]["security_opt"] = ["no-new-privileges:true"]
     if profile.working_directory:
         config["services"][profile.service]["working_dir"] = profile.working_directory
     for service in config["services"].values():
@@ -987,7 +1026,20 @@ async def docker_command(*args: str) -> str:
     return output.decode(errors="replace").strip()
 
 
-async def cleanup_run(run_id: uuid.UUID, *, include_agent: bool = True) -> None:
+async def cleanup_run(
+    run_id: uuid.UUID, *, include_agent: bool = True, reschedule_retries: bool = True
+) -> None:
+    with execution_lock(run_id) as owned:
+        if not owned:
+            return
+        await _locked_cleanup_run(
+            run_id, include_agent=include_agent, reschedule_retries=reschedule_retries
+        )
+
+
+async def _locked_cleanup_run(
+    run_id: uuid.UUID, *, include_agent: bool, reschedule_retries: bool
+) -> None:
     async with redis_connection() as redis:
         try:
             async with acquire_task_operation_lock(
@@ -996,13 +1048,17 @@ async def cleanup_run(run_id: uuid.UUID, *, include_agent: bool = True) -> None:
                 operation="test-cleanup",
                 ttl_seconds=CLEANUP_LOCK_SECONDS,
             ):
-                await _cleanup_run(run_id, include_agent=include_agent)
+                await _cleanup_run(
+                    run_id, include_agent=include_agent, reschedule_retries=reschedule_retries
+                )
         except LockNotAcquiredError:
             # Другой исполнитель уже очищает тот же прогон.
             return
 
 
-async def _cleanup_run(run_id: uuid.UUID, *, include_agent: bool) -> None:
+async def _cleanup_run(
+    run_id: uuid.UUID, *, include_agent: bool, reschedule_retries: bool = True
+) -> None:
     async with async_session_factory() as db:
         run = await db.get(TestRun, run_id)
         if run is None:
@@ -1096,12 +1152,30 @@ async def _cleanup_run(run_id: uuid.UUID, *, include_agent: bool) -> None:
             agent_directory = resolve_sessions_root() / task.code / "test-agents" / str(run_id)
             if agent_directory.exists():
                 await asyncio.to_thread(shutil.rmtree, agent_directory)
+        if (
+            await docker_command("ps", "-aq", "--filter", f"label=tracker.test_run={run_id}")
+        ).strip():
+            raise RuntimeError("Контейнеры предыдущей попытки ещё не удалены; повтор заблокирован")
         if directory.exists():
-            await asyncio.to_thread(shutil.rmtree, directory)
+            if can_retry(run) and (directory / "checkpoint.ready").is_file():
+                for child in directory.iterdir():
+                    if child.name in {"checkpoint", "checkpoint.ready"}:
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        await asyncio.to_thread(shutil.rmtree, child)
+                    else:
+                        child.unlink()
+            else:
+                await asyncio.to_thread(shutil.rmtree, directory)
         await update_run(
             run_id,
             cleanup_status="done" if include_agent or run.source != "ci-agent" else "pending",
+            profile={**run.profile, "test_environment_cleaned": True},
         )
+        if reschedule_retries and await schedule_infrastructure_retry(run_id):
+            from tasks.test_runs import execute_test_run
+
+            execute_test_run.apply_async(args=[str(run_id)], countdown=INFRA_RETRY_DELAY_SECONDS)
     except (RuntimeError, OSError, TimeoutError, ValidationError) as exc:
         await update_run(
             run_id,
@@ -1154,16 +1228,109 @@ async def save_reports(
     return reports
 
 
+async def schedule_infrastructure_retry(run_id: uuid.UUID) -> bool:
+    async with async_session_factory() as db:
+        run = await db.scalar(sa.select(TestRun).where(TestRun.id == run_id).with_for_update())
+        if run is None or not can_retry(run):
+            return False
+        cleaned = run.cleanup_status == "done" or (
+            run.source == "ci-agent"
+            and run.cleanup_status == "pending"
+            and run.profile.get("test_environment_cleaned")
+            and not run.cleanup_error
+        )
+        if not cleaned:
+            return False
+        attempts = [
+            *run.profile.get("infrastructure_attempts", []),
+            {
+                "attempt": len(run.profile.get("infrastructure_attempts", [])) + 1,
+                "error": run.error,
+                "exit_code": run.exit_code,
+                "reason": run.termination_reason,
+                "started_at": run.started_at.isoformat() if run.started_at else None,
+                "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+            },
+        ]
+        run.profile = {
+            **run.profile,
+            "infrastructure_attempts": attempts,
+            "infrastructure_retry_pending": False,
+        }
+        run.status = "retrying"
+        run.next_attempt_at = datetime.now(UTC) + timedelta(seconds=INFRA_RETRY_DELAY_SECONDS)
+        run.heartbeat_at = datetime.now(UTC)
+        run.finished_at = None
+        run.error = (
+            f"Повтор {len(attempts)} из {MAX_INFRA_RETRIES} через {INFRA_RETRY_DELAY_SECONDS} с "
+            "после временного сбоя инфраструктуры"
+        )
+        await db.commit()
+        return True
+
+
 async def execute_run(run_id: uuid.UUID) -> None:
+    owned = False
+    while True:
+        claimed = await _execute_attempt(run_id)
+        if claimed:
+            owned = True
+        elif not owned:
+            return
+        if not await schedule_infrastructure_retry(run_id):
+            async with async_session_factory() as db:
+                current = await db.get(TestRun, run_id)
+                if current is None or current.status not in ACTIVE_STATUSES:
+                    return
+                if current.status != "retrying":
+                    # Другая доставка очереди могла забрать повтор. Ждём её итог,
+                    # чтобы вызывающая нода не приняла running за провал проверки.
+                    await asyncio.sleep(1)
+                    continue
+        while True:
+            async with async_session_factory() as db:
+                run = await db.get(TestRun, run_id)
+                if run is None or run.status not in ACTIVE_STATUSES:
+                    return
+                if run.status != "retrying":
+                    break
+                remaining = (
+                    (run.next_attempt_at - datetime.now(UTC)).total_seconds()
+                    if run.next_attempt_at
+                    else 0
+                )
+                if run.cancel_requested or remaining <= 0:
+                    break
+            await asyncio.sleep(min(remaining, 1))
+
+
+async def _execute_attempt(run_id: uuid.UUID) -> bool:
+    with execution_lock(run_id) as owned:
+        if not owned:
+            return False
+        return await _execute_owned_attempt(run_id)
+
+
+async def _execute_owned_attempt(run_id: uuid.UUID) -> bool:
     async with async_session_factory() as db:
         claimed = await db.execute(
             sa.update(TestRun)
             .where(
                 TestRun.id == run_id,
-                TestRun.status.in_(("queued", "agent")),
+                TestRun.status.in_(("queued", "agent", "retrying")),
+                sa.or_(
+                    TestRun.cancel_requested,
+                    TestRun.next_attempt_at.is_(None),
+                    TestRun.next_attempt_at <= datetime.now(UTC),
+                ),
             )
             .values(
                 status="preparing",
+                cleanup_status="pending",
+                next_attempt_at=None,
+                error=None,
+                termination_reason=None,
+                exit_code=None,
                 started_at=datetime.now(UTC),
                 heartbeat_at=datetime.now(UTC),
             )
@@ -1172,11 +1339,28 @@ async def execute_run(run_id: uuid.UUID) -> None:
         run = claimed.scalar_one_or_none()
         await db.commit()
         if run is None:
-            return
+            return False
         task = await db.get(Task, run.task_id)
         assert task is not None
         directory = run_directory(task, run.id)
     directory.mkdir(parents=True, exist_ok=True)
+    run.profile = {
+        **run.profile,
+        "test_environment_cleaned": False,
+        "infrastructure_retry_pending": False,
+    }
+    await update_run(run_id, profile=run.profile)
+    if run.profile.get("infrastructure_attempts"):
+        header = (
+            f"\n--- Повтор {len(run.profile['infrastructure_attempts'])} "
+            "после временного сбоя инфраструктуры ---\n"
+        )
+        run.logs = (run.logs + header)[-MAX_LOG_BYTES:]
+        with contextlib.closing(
+            LogWriter(task.code, run.id, run.profile.get("environment", {}))
+        ) as writer:
+            writer.write(header, final=True)
+        await update_run(run_id, logs=run.logs)
     executor = ComposeExecutor(run, directory, task_code=task.code)
 
     monitor = TestRunMonitor(
@@ -1236,6 +1420,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
             failure_exit_codes=run.profile.get("failure_exit_codes", {}).get(run.check),
         )
         exit_code = exc.exit_code
+        transient = transient_infrastructure_error(exc, exit_code=exc.exit_code)
         if exc.exit_code < 0 or exc.exit_code >= 128:
             termination_reason = (
                 "signal"
@@ -1245,7 +1430,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
                 else "unknown_exit"
             )
         elif status == "ci_error":
-            termination_reason = "executor_error"
+            termination_reason = "infrastructure_unavailable" if transient else "executor_error"
         if termination_reason == "oom_killed":
             error = "Docker подтвердил остановку проверки из-за нехватки памяти (OOM)"
         elif not executing:
@@ -1268,7 +1453,11 @@ async def execute_run(run_id: uuid.UUID) -> None:
         raise
     except Exception as exc:
         error = str(exc)
-        termination_reason = "executor_error"
+        termination_reason = (
+            "infrastructure_unavailable"
+            if transient_infrastructure_error(exc)
+            else "executor_error"
+        )
     finally:
         logger.info(
             "test_execution_finished",
@@ -1315,7 +1504,7 @@ async def execute_run(run_id: uuid.UUID) -> None:
                 cleanup_status="failed",
                 cleanup_error="Не удалось сохранить отчёты. Повторите очистку.",
             )
-            return
+            return True
         await update_run(
             run_id,
             status=status,
@@ -1326,9 +1515,21 @@ async def execute_run(run_id: uuid.UUID) -> None:
             termination_reason=termination_reason,
             resource_usage=resources.model_dump(mode="json"),
             log_artifact=executor.log_artifact,
+            profile={
+                **run.profile,
+                "infrastructure_retry_pending": (
+                    status == "ci_error"
+                    and termination_reason in TRANSIENT_REASONS
+                    and len(run.profile.get("infrastructure_attempts", [])) < MAX_INFRA_RETRIES
+                ),
+            },
         )
         with contextlib.suppress(RuntimeError, OSError, TimeoutError):
-            await cleanup_run(run_id, include_agent=run.source != "ci-agent")
+            await cleanup_run(
+                run_id, include_agent=run.source != "ci-agent", reschedule_retries=False
+            )
+
+    return True
 
 
 async def recover_runs() -> None:
@@ -1346,6 +1547,7 @@ async def recover_runs() -> None:
                         sa.or_(
                             TestRun.status.in_(ACTIVE_STATUSES),
                             TestRun.cleanup_status.in_(("pending", "failed", "running")),
+                            TestRun.profile["infrastructure_retry_pending"].as_boolean().is_(True),
                         )
                     )
                 )
@@ -1417,6 +1619,12 @@ async def recover_runs() -> None:
     for run in runs:
         if run.status == "queued":
             execute_test_run.delay(str(run.id))
+        elif run.status == "retrying":
+            if run.cancel_requested or (
+                (run.next_attempt_at is None or run.next_attempt_at <= datetime.now(UTC))
+                and (run.heartbeat_at is None or run.heartbeat_at < threshold)
+            ):
+                execute_test_run.delay(str(run.id))
         elif run.status == "awaiting_limit":
             if (
                 run.cancel_requested
@@ -1427,26 +1635,40 @@ async def recover_runs() -> None:
         elif run.status in ACTIVE_STATUSES:
             if run.heartbeat_at is not None and run.heartbeat_at >= threshold:
                 continue
-            async with async_session_factory() as db:
-                changed = await db.execute(
-                    sa.update(TestRun)
-                    .where(
-                        TestRun.id == run.id,
-                        TestRun.status.in_(ACTIVE_STATUSES),
-                        sa.or_(TestRun.heartbeat_at < threshold, TestRun.heartbeat_at.is_(None)),
+            with execution_lock(run.id) as owned:
+                if not owned:
+                    continue
+                async with async_session_factory() as db:
+                    changed = await db.execute(
+                        sa.update(TestRun)
+                        .where(
+                            TestRun.id == run.id,
+                            TestRun.status.in_(ACTIVE_STATUSES),
+                            sa.or_(
+                                TestRun.heartbeat_at < threshold, TestRun.heartbeat_at.is_(None)
+                            ),
+                        )
+                        .values(
+                            status="ci_error",
+                            error="Воркер прогона потерял связь",
+                            termination_reason="worker_lost",
+                            finished_at=datetime.now(UTC),
+                        )
+                        .returning(TestRun.id)
                     )
-                    .values(
-                        status="ci_error",
-                        error="Воркер прогона потерял связь",
-                        termination_reason="worker_lost",
-                        finished_at=datetime.now(UTC),
-                    )
-                    .returning(TestRun.id)
+                    stale = changed.scalar_one_or_none()
+                    await db.commit()
+                if stale is not None:
+                    cleanup_test_run.delay(str(run.id))
+        elif run.profile.get("infrastructure_retry_pending") and run.cleanup_status == "done":
+            if await schedule_infrastructure_retry(run.id):
+                execute_test_run.apply_async(
+                    args=[str(run.id)], countdown=INFRA_RETRY_DELAY_SECONDS
                 )
-                stale = changed.scalar_one_or_none()
-                await db.commit()
-            if stale is not None:
-                cleanup_test_run.delay(str(run.id))
+            else:
+                await update_run(
+                    run.id, profile={**run.profile, "infrastructure_retry_pending": False}
+                )
         elif run.cleanup_status != "done" or run.id in resources:
             if (
                 run.source == "ci-agent"
@@ -1491,7 +1713,7 @@ async def execute_node_check(
     task = await db.get(Task, log.task_id)
     assert task is not None
     run = await create_run(
-        db,
+        db=db,
         task=task,
         repository_id=node.test_repository_id,
         check=node.test_check,

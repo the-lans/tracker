@@ -12,7 +12,7 @@ Celery-задачи — синхронные функции (`@celery_app.task`)
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import httpx
@@ -127,6 +127,9 @@ async def _run_periodic_async(name: str, body: Callable[[AsyncSession], Awaitabl
                 source=f"periodic.{name}",
                 message=str(exc),
                 context={},
+                repeat_after=(
+                    timedelta(minutes=30) if previous_status is PeriodicRunStatus.FAILED else None
+                ),
             )
         await record_periodic_task_run(
             db_session,
@@ -285,7 +288,9 @@ def archive_finished_tasks() -> None:
 
 @celery_app.task(name="cleanup_finished_task_repositories")
 def cleanup_finished_task_repositories() -> None:
-    """Раздел 14.2: репозитории завершённых задач очищаются через срок автора."""
+    """
+    Раздел 14.2: репозитории завершённых задач очищаются через срок автора.
+    """
     _run_task_pass(
         "cleanup_finished_task_repositories",
         "finished_task_repositories_cleaned",
@@ -446,12 +451,16 @@ def purge_orphaned_docker_containers() -> None:
 
 @celery_app.task(name="recover_chats")
 def recover_chats() -> None:
-    async def body(_db_session: AsyncSession) -> None:
+    async def body(db_session: AsyncSession) -> None:
+        from services.chat_auto_hide import hide_inactive_chats
         from tasks.chat_generation import recover_chat_generations
         from tasks.slack import recover_slack_events
 
         await recover_slack_events()
         await recover_chat_generations()
+        hidden = await hide_inactive_chats(db_session, now=datetime.now(UTC))
+        if hidden:
+            logger.info("inactive_chats_hidden", count=hidden)
 
     _run_periodic("recover_chats", body)
 
@@ -597,7 +606,9 @@ def expire_stale_manual_queue_requests_task() -> None:
 
 @celery_app.task(name=BACKUP_TO_S3)
 def backup_to_s3() -> None:
-    """Раздел 20.4: ежедневный бэкап в S3 — сервис `backup-worker`, очередь `backups`."""
+    """
+    Раздел 20.4: ежедневный бэкап в S3 — сервис `backup-worker`, очередь `backups`.
+    """
 
     async def body(db_session: AsyncSession) -> None:
         await backup_job(db_session, now=datetime.now(UTC))

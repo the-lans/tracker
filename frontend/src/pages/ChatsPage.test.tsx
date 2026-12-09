@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, expect, vi } from "vitest";
 import { ChatsPage } from "@/pages/ChatsPage";
@@ -1060,4 +1061,120 @@ test.for(["draft", "prompt"] as const)("выбор версии защищает
   await waitFor(() => expect(input).not.toBeDisabled());
   expect(input).toHaveValue("Новый текст");
   expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({ [field]: "Новый текст" });
+});
+
+
+test.for(["queued", "running", "awaiting_limit"])("останавливает конкретный запуск чата: %s", async (state, { api }) => {
+  let current = { ...chat, generation_id: "g1", generation_status: state };
+  api.respond("GET /chats", [current]);
+  api.respond("GET /chats/c1", () => current);
+  api.respond("POST /chats/c1/stop", () => {
+    current = { ...current, generation_status: "stopping" };
+    return current;
+  });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  const header = screen.getByRole("group", { name: "Заголовок переписки" });
+  const stop = within(header).getByRole("button", { name: "Остановить генерацию" });
+  await user.click(stop);
+  expect(api.mutations().filter(item => item.path.endsWith("/stop"))).toEqual([]);
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Остановить" }));
+  const stopping = await within(header).findByRole("button", { name: "Останавливаем генерацию" });
+  expect(stopping).toBeDisabled();
+  await user.click(stopping);
+  expect(api.mutations().filter(item => item.path.endsWith("/stop"))).toEqual([
+    { method: "POST", path: "/chats/c1/stop", body: { generation_id: "g1" } },
+  ]);
+  expect(api.mutations().some(item => item.path.endsWith("/send"))).toBe(false);
+});
+
+test("остановка доступна в полноэкранном чате и скрыта после завершения", async ({ api }) => {
+  api.respond("GET /chats", [{ ...chat, generation_status: "running", generation_id: "g1" }]);
+  api.respond("GET /chats/c1", { ...chat, generation_status: "running", generation_id: "g1" });
+  api.respond("POST /chats/c1/stop", () => {
+    const stopped = { ...chat, generation_status: "stopped", generation_id: "g1" };
+    api.respond("GET /chats/c1", stopped);
+    return stopped;
+  });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await user.click(screen.getByRole("button", { name: "Развернуть ленту на весь экран" }));
+  await user.click(screen.getByRole("button", { name: "Остановить генерацию" }));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Остановить" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Остановить генерацию" })).not.toBeInTheDocument());
+  expect(await screen.findByText("Генерация остановлена пользователем")).toBeVisible();
+});
+
+
+test("отмена подтверждения сохраняет работающую генерацию", async ({ api }) => {
+  const running = { ...chat, generation_id: "g1", generation_status: "running" };
+  api.respond("GET /chats", [running]); api.respond("GET /chats/c1", running);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await user.click(screen.getByRole("button", { name: "Остановить генерацию" }));
+  expect(screen.getByRole("dialog")).toHaveTextContent("Остановить генерацию ответа?");
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Отмена" }));
+  expect(screen.getByRole("button", { name: "Остановить генерацию" })).toBeEnabled();
+  expect(api.mutations().filter(item => item.path.endsWith("/stop"))).toEqual([]);
+});
+
+
+test.for(["queued", "running", "awaiting_limit"])("редактирует поля и отправляет дополнение в текущий поток: %s", async (status, { api }) => {
+  let current = { ...chat, reply_prompt: "Дополнение", generation_id: "g1", generation_status: status };
+  api.respond("GET /chats", [current]);
+  api.respond("GET /chats/c1", () => current);
+  api.respond("PUT /chats/c1/draft", (body: unknown) => {
+    current = { ...current, ...(body as object) }; return current;
+  });
+  let release!: () => void;
+  api.respond("POST /chats/c1/followups", () => new Promise(resolve => { release = () => resolve(current); }));
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  const prompt = screen.getByLabelText("Промт для ответа");
+  const draft = screen.getByLabelText("Черновик ответа");
+  expect(prompt).toBeEnabled(); expect(draft).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Сформировать ответ" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Отправить в Slack" })).toBeDisabled();
+  await user.clear(draft); await user.type(draft, "Моя правка");
+  await user.click(prompt); await user.keyboard("{Enter}");
+  await waitFor(() => expect(release).toBeDefined());
+  expect(api.mutations()).toContainEqual({ method: "POST", path: "/chats/c1/followups", body: { prompt: "Дополнение", generation_id: "g1" } });
+  expect(prompt).toBeEnabled(); expect(draft).toBeEnabled();
+  await user.type(prompt, " Следующее сообщение");
+  release();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Обсудить в чате" })).toBeEnabled());
+  expect(prompt).toHaveValue("Дополнение Следующее сообщение");
+  expect(draft).toHaveValue("Моя правка");
+  expect(api.mutations().some(item => /\/(generate|send)$/.test(item.path))).toBe(false);
+});
+
+test("остановка блокирует отправку в модель, но позволяет редактировать поля", async ({ api }) => {
+  const current = { ...chat, reply_prompt: "Ещё", generation_id: "g1", generation_status: "stopping" };
+  api.respond("GET /chats", [current]); api.respond("GET /chats/c1", current);
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  expect(screen.getByLabelText("Промт для ответа")).toBeEnabled();
+  expect(screen.getByLabelText("Черновик ответа")).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Обсудить в чате" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Сформировать ответ" })).toBeDisabled();
+});
+
+
+test("заполняет очищенный во время генерации черновик именно ответом модели", async ({ api }) => {
+  const running = { ...chat, generation_id: "g1", generation_status: "running" };
+  api.respond("GET /chats", [running]); api.respond("GET /chats/c1", running);
+  api.respond("GET /chats/c1/generations/g1/result", { content: "Результат модели", draft: "Старая сохранённая правка" });
+  function CompleteGeneration() {
+    const client = useQueryClient();
+    return <button onClick={() => client.setQueryData(["chat", "c1"], { ...running, generation_status:"idle", draft:"Старая сохранённая правка" })}>Завершить тестовую генерацию</button>;
+  }
+  const { user } = renderWithProviders(<><ChatsPage /><CompleteGeneration /></>);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  const draft = screen.getByLabelText("Черновик ответа"); await user.clear(draft);
+  api.respond("GET /chats/c1", { ...running, generation_status: "idle", draft: "Старая сохранённая правка" });
+  await user.click(screen.getByRole("button", { name: "Завершить тестовую генерацию" }));
+  await waitFor(() => expect(draft).toHaveValue("Результат модели"));
 });

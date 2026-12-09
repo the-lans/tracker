@@ -15,7 +15,7 @@ interface MessagePage<T> {
 }
 interface Timeline<T> extends MessagePage<T> { catchingUp: boolean; refreshOffset: number; resetHistory: boolean }
 const PAGE_SIZE = 50;
-const ACTIVE_DISCUSSION = new Set(["queued", "running", "awaiting_limit"]);
+const ACTIVE_DISCUSSION = new Set(["queued", "running", "awaiting_limit", "stopping", "injecting"]);
 
 function cursor(message: TimelineMessage): string | undefined {
   return message.received_at ? `${message.received_at}|${message.id}` : undefined;

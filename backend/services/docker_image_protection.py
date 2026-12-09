@@ -29,7 +29,7 @@ from services.repository_validation import validate_branch_name, validate_git_ur
 from services.session_container import DEFAULT_SESSION_IMAGE, SESSION_IMAGE_ENV
 from services.session_test_environment import SERVICES
 from services.task_workspace import resolve_repos_root, task_root
-from services.test_profile_types import TestProfile
+from services.test_profile_types import TestExecutionProfile, TestProfile
 from services.test_runs import (
     ACTIVE_STATUSES,
     COMPOSE_RENDER_CPUS,
@@ -221,6 +221,8 @@ async def protected_references(db: AsyncSession) -> set[str]:
         await db.scalars(sa.select(Repository).where(Repository.test_profile.is_not(None)))
     ).all()
     for repository in repositories:
+        if repository.test_profile is None:
+            continue
         try:
             references.update(await profile_images(repository))
         except Exception as exc:
@@ -246,10 +248,28 @@ async def protected_references(db: AsyncSession) -> set[str]:
             )
         )
         try:
-            profile = TestProfile.model_validate(run.profile)
+            execution = TestExecutionProfile.model_validate(run.profile)
+            if execution.runner_image:
+                references.add(execution.runner_image)
+                references.update(SERVICES[name]["image"] for name in execution.services)
+                continue
+            profile = TestProfile.model_validate(
+                execution.model_dump(
+                    exclude={
+                        "runner_image",
+                        "services",
+                        "command_request",
+                        "infrastructure_attempts",
+                        "test_environment_cleaned",
+                        "infrastructure_retry_pending",
+                    }
+                )
+            )
             directory = run_directory(task, run.id)
             manifest = inside(directory, "compose.json")
             snapshot = inside(directory, "source")
+            if not snapshot.is_dir() and (directory / "checkpoint.ready").is_file():
+                snapshot = inside(directory, "checkpoint")
             if manifest.is_file():
                 references.update(
                     _image_references(await asyncio.to_thread(_read_manifest, manifest), profile)

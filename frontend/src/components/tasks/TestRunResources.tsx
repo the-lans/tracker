@@ -1,3 +1,4 @@
+import { CompactDiagnostic } from "@/components/common/feedback/CompactDiagnostic";
 import { useState } from "react";
 import { useTestRun } from "@/hooks/useTestRuns";
 import type { RunResources } from "@/lib/types";
@@ -22,7 +23,7 @@ export function TestRunResources({ resources: snapshot, taskId, runId }: {
         Между замерами короткие пики могут быть пропущены.
       </p>
       {error && <p role="status">Не удалось загрузить подробную диагностику</p>}
-      {resources.collection_error && <p role="status">{resources.collection_error}</p>}
+      {resources.collection_error && <CompactDiagnostic role="status" text={resources.collection_error} />}
       {!resources.containers.length && <p>Замеров контейнеров пока нет.</p>}
       <div className="max-w-full overflow-x-auto" tabIndex={0} role="region" aria-label="Ресурсы контейнеров">
         <table className="w-full text-left">
@@ -43,7 +44,7 @@ export function TestRunResources({ resources: snapshot, taskId, runId }: {
       </div>
       {resources.containers.filter((row) => row.error || row.logs).map((row) => <details key={row.id}>
         <summary className="cursor-pointer break-all">Диагностика: {row.service} · {row.name}</summary>
-        {row.error && <p className="break-all">{row.error}</p>}
+        {row.error && <CompactDiagnostic text={row.error} />}
         {row.logs && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all p-2">{row.logs}</pre>}
       </details>)}
     </div>

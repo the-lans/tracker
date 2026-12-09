@@ -42,7 +42,7 @@ async def start_test_run(
     task = await get_task_or_404(db_session, task_id, current_user)
     async with work_admission():
         run = await create_run(
-            db_session,
+            db=db_session,
             task=task,
             repository_id=body.repository_id,
             check=body.check,

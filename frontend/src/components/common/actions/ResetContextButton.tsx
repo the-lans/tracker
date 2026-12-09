@@ -13,8 +13,7 @@ export function ResetContextButton({ pending, disabled, onReset, compact = false
     description="Модель начнёт новую сессию с начала текущего дня «Дейли». Начало дня берётся из настроек Tracker по московскому времени. Более ранняя переписка не войдёт в контекст. История переписки и черновик сохранятся. Отменить сброс нельзя."
     confirmLabel="Начать заново" pending={pending} disabled={disabled} onConfirm={onReset}
     aria-label="Сбросить контекст" variant={compact ? "outline" : "secondary"}
-    size={compact ? "responsive" : undefined}
-    className={compact ? "mx-1" : undefined}>
+    size={compact ? "containerResponsive" : undefined}>
     <RotateCcw aria-hidden="true" />
     <ButtonLabel className="inline short:inline">Сбросить контекст</ButtonLabel>
   </ConfirmActionButton>;

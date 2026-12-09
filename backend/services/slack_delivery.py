@@ -1,4 +1,6 @@
-"""Подтверждённая отправка ответа без автоматического повтора при неизвестном результате."""
+"""
+Подтверждённая отправка ответа без автоматического повтора при неизвестном результате.
+"""
 
 from __future__ import annotations
 
@@ -32,7 +34,7 @@ async def send_slack_draft(db: AsyncSession, *, user: User, chat_id: uuid.UUID) 
         raise ValidationError("Чат не подключён к Slack")
     if chat.delivery_status in ("sending", "unknown"):
         raise ConflictError("Результат предыдущей отправки неизвестен. Проверьте сообщение в Slack")
-    if chat.generation_status in ("queued", "running", "awaiting_limit"):
+    if chat.generation_status in ("queued", "running", "awaiting_limit", "stopping"):
         raise ConflictError("Дождитесь завершения генерации ответа")
     if not chat.draft.strip():
         raise ValidationError("Черновик пуст")

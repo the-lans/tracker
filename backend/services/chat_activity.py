@@ -67,7 +67,7 @@ async def prune_chat_activity(db: AsyncSession, usage: AgentActivityUsage, targe
             ChatActivityJournal.payload_bytes > 0,
             sa.or_(
                 Chat.generation_id.is_distinct_from(ChatActivityJournal.generation_id),
-                Chat.generation_status.not_in(("running", "queued", "awaiting_limit")),
+                Chat.generation_status.not_in(("running", "queued", "awaiting_limit", "stopping")),
             ),
         )
         .order_by(ChatActivityJournal.created_at, ChatActivityJournal.generation_id)
@@ -94,7 +94,11 @@ async def append_chat_activity(
 ) -> None:
     usage = await usage_lock(db)
     chat = await db.get(Chat, chat_id)
-    if chat is None or chat.generation_id != generation_id or chat.generation_status != "running":
+    if (
+        chat is None
+        or chat.generation_id != generation_id
+        or chat.generation_status not in ("running", "stopping")
+    ):
         return
     journal = await db.get(ChatActivityJournal, generation_id)
     if journal is None:
@@ -214,6 +218,7 @@ async def read_chat_activity(
         "running",
         "queued",
         "awaiting_limit",
+        "stopping",
     )
     status = chat.generation_status if chat.generation_id == generation_id else None
     if status is None:
@@ -221,7 +226,15 @@ async def read_chat_activity(
         status = message.local_status if message and message.chat_id == chat.id else "idle"
     return {
         "node_log_id": str(generation_id),
-        "node_status": "running" if active else "failed" if status == "failed" else "success",
+        "node_status": (
+            "running"
+            if active
+            else "stopped"
+            if status == "stopped"
+            else "failed"
+            if status == "failed"
+            else "success"
+        ),
         "state": "absent" if journal is None else "deleted" if journal.deleted else "available",
         "truncated": bool(journal and journal.truncated),
         "last_sequence": journal.last_sequence if journal else 0,

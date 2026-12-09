@@ -1,4 +1,6 @@
-"""Профиль пользователя (раздел 15.1 ТЗ): данные, SSH-ключ, SFTP, Jira, пороги LLM."""
+"""
+Профиль пользователя (раздел 15.1 ТЗ): данные, SSH-ключ, SFTP, Jira, пороги LLM.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +8,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
@@ -20,13 +22,14 @@ from api.schemas import (
 )
 from api.schemas.admin import CiAgentModelUpdateRequest
 from db.models.enums import ReasoningEffort
-from db.models.users import User
+from db.models.users import MAX_RETENTION_DAYS, User
 from db.session import get_session
 from services.ci_settings import CiProviderOption, ci_options, validate_ci_settings
 from services.jira_import import clear_jira_connection, update_jira_connection
 from services.sftp_connection import SftpConnection, sftp_connection_for
 from services.users import (
     clear_ssh_public_key,
+    set_chat_auto_hide_days,
     set_chat_start_llm_account,
     set_ci_agent_model,
     set_llm_compact_on_switch,
@@ -46,7 +49,9 @@ async def get_profile(current_user: Annotated[User, Depends(get_current_user)]) 
 async def get_sftp_connection(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> SftpConnection:
-    """Раздел 15.1: хост, порт, логин и отпечаток ключа сервера для инструкции подключения."""
+    """
+    Раздел 15.1: хост, порт, логин и отпечаток ключа сервера для инструкции подключения.
+    """
     return sftp_connection_for(current_user)
 
 
@@ -56,7 +61,9 @@ async def update_ssh_key(
     db_session: Annotated[AsyncSession, Depends(get_session)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> User:
-    """Один ключ на пользователя: новый ключ заменяет прежний (решение №16 плана)."""
+    """
+    Один ключ на пользователя: новый ключ заменяет прежний (решение №16 плана).
+    """
     return await set_ssh_public_key(db_session, user=current_user, public_key=body.public_key)
 
 
@@ -163,3 +170,16 @@ async def get_ci_agent_options(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> list[CiProviderOption]:
     return await ci_options(db_session, user=current_user)
+
+
+class ChatAutoHideUpdateRequest(BaseModel):
+    days: int = Field(ge=0, le=MAX_RETENTION_DAYS, strict=True)
+
+
+@router.put("/chat-auto-hide", response_model=UserResponse)
+async def update_chat_auto_hide(
+    body: ChatAutoHideUpdateRequest,
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    return await set_chat_auto_hide_days(db_session, user=current_user, days=body.days)

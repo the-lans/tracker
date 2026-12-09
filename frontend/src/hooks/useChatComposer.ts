@@ -29,6 +29,6 @@ export function useChatComposer(chatId: string, server?: { draft: string; reply_
     return () => { window.removeEventListener("online", flush); flush(); };
   }, [store]);
   return { ...state, setDraft: store.setDraft, setPrompt: store.setPrompt,
-    acceptDraft: store.acceptDraft, clearPrompt: store.clearPrompt, runAction: store.runAction,
+    acceptGeneratedDraft: store.acceptGeneratedDraft, acceptDraft: store.acceptDraft, clearPrompt: store.clearPrompt, runAction: store.runAction,
     resolveConflict: store.resolveConflict, flush: store.flush };
 }

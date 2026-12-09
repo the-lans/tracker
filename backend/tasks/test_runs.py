@@ -21,7 +21,11 @@ def execute_test_run(run_id: str) -> None:
 async def _execute(run_id: uuid.UUID) -> None:
     async with async_session_factory() as db:
         run = await db.get(TestRun, run_id)
-    if run is not None and run.source == "ci-agent":
+    if (
+        run is not None
+        and run.source == "ci-agent"
+        and not run.profile.get("infrastructure_attempts")
+    ):
         deferred = await execute_ci_agent(run_id)
         if not deferred:
             return

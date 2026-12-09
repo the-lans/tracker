@@ -8,6 +8,7 @@ import { TaskLogsPanel } from "@/components/tasks/TaskLogsPanel";
 import { type MobileTaskTab, TaskMobileTabs } from "@/components/tasks/TaskMobileTabs";
 import { TaskWorkspaceTabs, type WorkspaceView } from "@/components/tasks/TaskWorkspaceTabs";
 import { useTask, useTaskNodeLogs } from "@/hooks/useTasks";
+import { useTaskStateNotification } from "@/hooks/useTaskStateNotification";
 import { useTaskStatusSocket } from "@/hooks/useTaskStatusSocket";
 import { cn } from "@/lib/utils";
 
@@ -17,6 +18,7 @@ export function TaskPage() {
   const { data: nodeLogs } = useTaskNodeLogs(taskId);
   const [mobileTab, setMobileTab] = useState<MobileTaskTab>("dialogue");
   useTaskStatusSocket(taskId);
+  useTaskStateNotification(task);
   if (isLoading || !task) {
     return (
       <div className="flex h-full items-center justify-center text-text-3">

@@ -457,6 +457,8 @@ def codex_failure(error: dict[str, Any] | None) -> AgentFailure:
         for details in info.values():
             if isinstance(details, dict) and isinstance(details.get("httpStatusCode"), int):
                 return failure_from_status(details["httpStatusCode"])
+    if isinstance(info, str) and info in ("serverOverloaded", "server_overloaded"):
+        return AgentFailure("server_overloaded", True, "network")
     if info == "contextWindowExceeded":
         return AgentFailure("invalid_request", False, "runtime")
     return failure_from_status(None)

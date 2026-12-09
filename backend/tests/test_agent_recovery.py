@@ -33,7 +33,7 @@ from clients.agent_types import (
     TurnPayload,
     TurnResult,
 )
-from clients.claude_agent import TrackerSdkClient
+from clients.claude_agent import InjectionRefusedError, TrackerSdkClient
 from clients.codex_agent import CodexRuntime, CodexRuntimeConfig
 from clients.codex_client import CodexClient
 from clients.codex_prompts import expand_command, workspace_instructions
@@ -325,6 +325,83 @@ class TestChatKnowledgeUpgrade:
 
 
 class TestCodexResults:
+    async def test_overload_preserves_provider_message(
+        self, config: CodexRuntimeConfig, route: TurnRoute, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = CodexClient(config, ClientCallbacks())
+        monkeypatch.setattr(client, "connect", AsyncMock())
+        client.runtime.native_id = "native"
+
+        async def events(*args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
+            yield AgentEvent(
+                kind="turn/completed",
+                turn_id="turn",
+                event_id="end",
+                payload={
+                    "turn": {
+                        "status": "failed",
+                        "error": {
+                            "message": (
+                                "Selected model is at capacity. Please try a different model."
+                            ),
+                            "codexErrorInfo": "serverOverloaded",
+                        },
+                    }
+                },
+            )
+
+        monkeypatch.setattr(client.runtime, "events", events)
+        result = await client.run("Запрос", route=route)
+        assert result.is_error
+        assert result.assistant_error == "server_overloaded"
+        assert result.result.result == (
+            "Selected model is at capacity. Please try a different model."
+        )
+
+    async def test_internal_retry_progress(
+        self, config: CodexRuntimeConfig, route: TurnRoute, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        activity = AsyncMock()
+        client = CodexClient(config, ClientCallbacks(activity=activity))
+        monkeypatch.setattr(client, "connect", AsyncMock())
+        client.runtime.native_id = "native"
+
+        async def events(*args: Any, **kwargs: Any) -> AsyncIterator[AgentEvent]:
+            for i in range(2):
+                yield AgentEvent(
+                    kind="error",
+                    turn_id="turn",
+                    event_id=f"error-{i}",
+                    payload={
+                        "willRetry": True,
+                        "error": {
+                            "message": "Selected model is at capacity.",
+                            "codexErrorInfo": "serverOverloaded",
+                        },
+                    },
+                )
+            yield AgentEvent(
+                kind="turn/completed",
+                turn_id="turn",
+                event_id="end",
+                payload={"turn": {"status": "completed"}},
+            )
+
+        monkeypatch.setattr(client.runtime, "events", events)
+        result = await client.run("Запрос", route=route)
+        assert not result.is_error
+        assert result.assistant_error is None
+        retries = [
+            call.args[0]
+            for call in activity.await_args_list
+            if call.args[0]["summary"].startswith("Повтор запроса Codex")
+        ]
+        assert [event["summary"] for event in retries] == [
+            "Повтор запроса Codex: 1",
+            "Повтор запроса Codex: 2",
+        ]
+        assert all(event["details"] == "Selected model is at capacity." for event in retries)
+
     async def test_empty_compact(
         self, config: CodexRuntimeConfig, route: TurnRoute, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -412,6 +489,13 @@ class TestCodexResults:
         assert await client.reconcile_injections({"message"})
         (observer.taken if received else observer.returned).assert_awaited_once_with("message")
         (observer.returned if received else observer.taken).assert_not_awaited()
+        assert not client._injections
+
+    async def test_injection_after_turn_is_safe_to_queue(self, config: CodexRuntimeConfig) -> None:
+        client = CodexClient(config, ClientCallbacks())
+        with pytest.raises(InjectionRefusedError) as error:
+            await client.inject_prompt("Уточнение", "message")
+        assert error.value.reason == "no_turn"
         assert not client._injections
 
     async def test_lost_injection_ack(

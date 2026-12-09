@@ -7,15 +7,19 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+import sqlalchemy as sa
 from redis.exceptions import RedisError
 
-from app_logging.app_logs import write_app_log
+from app_logging.app_logs import WRITE_TIMEOUT_SECONDS, lock_log_source
 from app_logging.config import get_logger
 from db.models.enums import AppLogLevel
+from db.models.logs import AppLog
+from db.session import async_session_factory
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -27,6 +31,8 @@ REDIS_URL_ENV = "REDIS_URL"
 KIB_PER_MIB = 1024
 MILLISECONDS_PER_SECOND = 1000
 LATENCY_DECIMALS = 2
+HEALTH_REMINDER_INTERVAL = timedelta(minutes=30)
+HEALTH_STATE_KEYS = ("dns_ok", "redis_ok", "dns_error_type", "redis_error_type")
 
 
 def host_pressure(proc: Path = PROC_ROOT) -> dict[str, Any]:
@@ -81,11 +87,58 @@ async def observe_runtime_health(redis_client: Redis) -> dict[str, Any]:
         # Только тип: сообщение Redis может содержать URL с паролем.
         sample.update(redis_ok=False, redis_error_type=type(exc).__name__)
     sample["redis_ms"] = round((loop.time() - started) * MILLISECONDS_PER_SECOND, LATENCY_DECIMALS)
-    logger.info("runtime_health_sample", **sample)
-    await write_app_log(
-        level=AppLogLevel.INFO if sample["dns_ok"] and sample["redis_ok"] else AppLogLevel.WARNING,
-        source="runtime_health",
-        message="Замер нагрузки сервера и доступности Redis",
-        context=sample,
-    )
+    logger.debug("runtime_health_sample", **sample)
+    await _record_health_event(sample)
     return sample
+
+
+async def _record_health_event(sample: dict[str, Any]) -> None:
+    healthy = sample["dns_ok"] and sample["redis_ok"]
+    now = datetime.now(UTC)
+    try:
+        async with asyncio.timeout(WRITE_TIMEOUT_SECONDS), async_session_factory() as session:
+            await lock_log_source(session, "runtime_health")
+            previous = await session.scalar(
+                sa.select(AppLog)
+                .where(AppLog.source == "runtime_health")
+                .order_by(AppLog.created_at.desc(), AppLog.id.desc())
+                .limit(1)
+            )
+            previous_context = (
+                previous.context if previous and isinstance(previous.context, dict) else {}
+            )
+            previous_healthy = previous_context.get("dns_ok") and previous_context.get("redis_ok")
+            same_state = all(
+                previous_context.get(key) == sample.get(key) for key in HEALTH_STATE_KEYS
+            )
+            if healthy and (previous is None or previous_healthy):
+                return
+            if (
+                not healthy
+                and previous is not None
+                and same_state
+                and now - previous.created_at < HEALTH_REMINDER_INTERVAL
+            ):
+                return
+            message = (
+                "Доступность DNS и Redis восстановлена"
+                if healthy
+                else "Сбой проверки доступности DNS или Redis"
+            )
+            session.add(
+                AppLog(
+                    level=AppLogLevel.INFO if healthy else AppLogLevel.WARNING,
+                    source="runtime_health",
+                    message=message,
+                    context=sample,
+                    created_at=now,
+                )
+            )
+            await session.commit()
+            if healthy:
+                logger.info("runtime_health_recovered", **sample)
+            else:
+                logger.warning("runtime_health_failed", **sample)
+    except Exception as exc:
+        # Диагностика не должна останавливать обновление снимков контейнеров.
+        logger.warning("runtime_health_log_failed", error_type=type(exc).__name__, **sample)

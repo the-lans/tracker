@@ -142,7 +142,9 @@ def apply_plan_decision(option: str, *, feedback_text: str | None = None) -> Pla
 
 
 def plan_revise_message(feedback_text: str | None) -> str:
-    """Раздел 9.3: фидбек «Доработать план» — с пожеланиями пользователя, если они есть."""
+    """
+    Раздел 9.3: фидбек «Доработать план» — с пожеланиями пользователя, если они есть.
+    """
     if not feedback_text or not feedback_text.strip():
         return PLAN_REVISE_DENIED
     return f"{PLAN_REVISE_DENIED}: {feedback_text.strip()}"
@@ -441,7 +443,9 @@ async def enter_decision_status(
     resume_status: TaskStatus,
     awaiting_status: TaskStatus,
 ) -> None:
-    """Раздел 14.3: переход в `plan_review`/`awaiting_input` на время ожидания."""
+    """
+    Раздел 14.3: переход в `plan_review`/`awaiting_input` на время ожидания.
+    """
     try:
         await transition_task_status(
             db_session=db_session,
@@ -514,7 +518,9 @@ def _option_label(options: list[dict[str, str]], option_id: str) -> str | None:
 
 
 def answer_from_resolution(resolution: str, options: list[dict[str, str]]) -> str:
-    """Ответ на вопрос агента: выбранный вариант (с комментарием) или свой текст."""
+    """
+    Ответ на вопрос агента: выбранный вариант (с комментарием) или свой текст.
+    """
     option_id, feedback_text = parse_decision(resolution)
     label = _option_label(options, option_id)
     if label is None:
@@ -592,7 +598,9 @@ async def _finish_question(
     node_log_id: uuid.UUID,
     user_input_text: str,
 ) -> None:
-    """Ответ получен: запись снова выполняется, ответ остаётся для `{{node.user_input}}`."""
+    """
+    Ответ получен: запись снова выполняется, ответ остаётся для `{{node.user_input}}`.
+    """
     node_log = await db_session.get(NodeLog, node_log_id)
     if node_log is None:
         return
@@ -651,6 +659,9 @@ def build_can_use_tool_callback(
     return callback.can_use_tool
 
 
+_PLAN_INFORMATION_TOOLS = frozenset({"mcp__tracker-git__readiness", "mcp__tracker-tests__profiles"})
+
+
 PermissionResult = PermissionResultAllow | PermissionResultDeny
 
 
@@ -700,6 +711,8 @@ class _PermissionCallback:
         if tool_name in {"Read", "Glob", "Grep"}:
             return PermissionResultAllow()
         if context.plan_mode:
+            if tool_name in _PLAN_INFORMATION_TOOLS:
+                return PermissionResultAllow()
             return PermissionResultDeny(message=PLAN_MODE_WRITE_DENIED, interrupt=False)
         if not active:
             return PermissionResultAllow()

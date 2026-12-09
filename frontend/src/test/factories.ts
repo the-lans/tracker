@@ -208,6 +208,7 @@ export function makeUser(overrides: Partial<User> = {}): User {
     ci_agent_model: "gpt-6-luna",
     llm_switch_threshold_5h_pct: 93,
     llm_compact_on_switch: true,
+    chat_auto_hide_days: 14,
     chat_start_llm_account_id: null,
     max_parallel_tasks: 3,
     archive_after_days: 14,
