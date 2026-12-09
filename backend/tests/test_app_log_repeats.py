@@ -129,6 +129,18 @@ class TestAppLogRepeats:
         finally:
             async with async_session_factory() as session:
                 await session.execute(sa.delete(AppLog).where(AppLog.source == source))
-                await session.execute(sa.delete(Event).where(Event.body.startswith(f"{name}:")))
+                await session.execute(
+                    sa.delete(Event).where(
+                        sa.or_(Event.body == name, Event.body.startswith(f"{name}:"))
+                    )
+                )
                 await session.execute(sa.delete(PeriodicTask).where(PeriodicTask.name == name))
                 await session.commit()
+                assert (
+                    await session.scalar(
+                        sa.select(sa.func.count())
+                        .select_from(Event)
+                        .where(Event.body.contains(name, autoescape=True))
+                    )
+                    == 0
+                )
