@@ -23,6 +23,7 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _CONFIG_MAX_BYTES = 1024 * 1024
 _COPY_CHUNK_BYTES = 256 * 1024
 _TEMP_FILE_MODE = 0o600
+_PACKED_REFS_LOCK_FILE = "packed-refs.lock"
 _NO_DIRECTORY_FD = -1
 _METADATA = ("index", "HEAD", "packed-refs", "refs", "objects")
 _SHARED_INDEX_PATTERN = r"sharedindex\.(?:[0-9a-f]{40}|[0-9a-f]{64})"
@@ -111,10 +112,48 @@ def _copy_file(
                 pass
 
 
+def _remove_packed_refs(folder: int, refs: set[str]) -> None:
+    """
+    Удаляем только подтверждённо отсутствующие refs, не следуя ссылкам.
+    """
+    try:
+        lock = os.open(
+            _PACKED_REFS_LOCK_FILE,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            _TEMP_FILE_MODE,
+            dir_fd=folder,
+        )
+    except FileExistsError as exc:
+        raise ConflictError("Git-ссылки изменяются; повторите fetch") from exc
+    try:
+        with os.fdopen(lock, "wb") as destination:
+            try:
+                packed = _read_file(folder, "packed-refs")
+            except FileNotFoundError:
+                return
+            skip_peeled = False
+            encoded = {ref.encode() for ref in refs}
+            for line in packed.splitlines(keepends=True):
+                if line.startswith(b"^"):
+                    if not skip_peeled:
+                        destination.write(line)
+                    continue
+                skip_peeled = line.rstrip().split(b" ", 1)[-1] in encoded
+                if not skip_peeled:
+                    destination.write(line)
+        os.replace(_PACKED_REFS_LOCK_FILE, "packed-refs", src_dir_fd=folder, dst_dir_fd=folder)
+    finally:
+        try:
+            os.unlink(_PACKED_REFS_LOCK_FILE, dir_fd=folder)
+        except FileNotFoundError:
+            pass
+
+
 class GitSnapshot:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.cancelled = threading.Event()
+        self.deleted_branches: set[str] = set()
         self._temporary = tempfile.TemporaryDirectory(prefix="tracker-git-operation-")
         self.directory = Path(self._temporary.name)
         self.fd = _NO_DIRECTORY_FD
@@ -192,10 +231,13 @@ class GitSnapshot:
         finally:
             os.close(source)
             os.close(target)
+        deleted = self.deleted_branches.intersection(branches)
+        if deleted:
+            _remove_packed_refs(self.fd, {f"refs/remotes/origin/{branch}" for branch in deleted})
         for branch in branches:
             relative = Path("refs/remotes/origin") / branch
             source_path = self.directory / relative
-            if not source_path.is_file():
+            if not source_path.is_file() and branch not in deleted:
                 continue
             folder = os.dup(self.fd)
             try:
@@ -207,6 +249,12 @@ class GitSnapshot:
                     child = os.open(part, _DIRECTORY_FLAGS, dir_fd=folder)
                     os.close(folder)
                     folder = child
+                if branch in deleted:
+                    try:
+                        os.unlink(relative.name, dir_fd=folder)
+                    except FileNotFoundError:
+                        pass
+                    continue
                 source_folder = os.open(source_path.parent, _DIRECTORY_FLAGS)
                 try:
                     _copy_file(source_folder, folder, relative.name, cancelled=self.cancelled)

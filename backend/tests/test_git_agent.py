@@ -115,6 +115,94 @@ class TestRepositoryOperations:
             run("git", "rev-parse", f"refs/heads/{binding.branch_name}", cwd=origin).strip() == sha
         )
 
+    @pytest.mark.parametrize("branch", ["dev", "release/2026-12", "feature/RR-99999"])
+    async def test_push_other_branch_from_worktree(
+        self,
+        git_workspace: WorkspaceValues,
+        tmp_path: Path,
+        branch: str,
+    ) -> None:
+        origin, _, binding, path, _ = git_workspace
+        head = run("git", "rev-parse", "HEAD", cwd=path).strip()
+        worktree = tmp_path / "integration"
+        run("git", "worktree", "add", "-b", branch, str(worktree), "HEAD", cwd=path)
+        (worktree / "integration.txt").write_text("integration")
+        run("git", "add", "integration.txt", cwd=worktree)
+        run("git", *GIT_AUTHOR_ARGS, "commit", "-m", "integration", cwd=worktree)
+        sha = run("git", "rev-parse", "HEAD", cwd=worktree).strip()
+        result = await operation("push", git_workspace, expected_sha=sha, target_branch=branch)
+        assert result == {"sha": sha, "remote_sha": sha, "branch": branch}
+        assert run("git", "rev-parse", f"refs/heads/{branch}", cwd=origin).strip() == sha
+        fetched = await operation("fetch", git_workspace, target_branch=branch)
+        assert fetched["remote_sha"] == sha
+        assert fetched["branch"] == branch
+        assert run("git", "rev-parse", "HEAD", cwd=path).strip() == head
+        assert run("git", "branch", "--show-current", cwd=path).strip() == binding.branch_name
+        assert not (path / "integration.txt").exists()
+        with pytest.raises(ValidationError, match="Принудительная"):
+            await operation(
+                "push",
+                git_workspace,
+                expected_sha=head,
+                target_branch=branch,
+                expected_remote_sha=sha,
+            )
+        with pytest.raises(git_ops.GitOperationError):
+            await operation("push", git_workspace, expected_sha=head, target_branch=branch)
+        assert run("git", "rev-parse", f"refs/heads/{branch}", cwd=origin).strip() == sha
+
+    @pytest.mark.parametrize("packed", [False, True])
+    async def test_fetch_removes_deleted_target(
+        self,
+        git_workspace: WorkspaceValues,
+        packed: bool,
+    ) -> None:
+        origin, _, binding, path, _ = git_workspace
+        sha = run("git", "rev-parse", "HEAD", cwd=path).strip()
+        for branch in ("dev", "release/keep"):
+            await operation("push", git_workspace, target_branch=branch, expected_sha=sha)
+        if packed:
+            run("git", "pack-refs", "--all", "--prune", cwd=path)
+        run("git", "update-ref", "-d", "refs/heads/dev", cwd=origin)
+        fetched = await operation("fetch", git_workspace, target_branch="dev")
+        assert fetched["remote_sha"] is None
+        assert not run(
+            "git", "for-each-ref", "--format=%(refname)", "refs/remotes/origin/dev", cwd=path
+        ).strip()
+        assert run("git", "rev-parse", "refs/remotes/origin/release/keep", cwd=path).strip() == sha
+        assert run("git", "branch", "--show-current", cwd=path).strip() == binding.branch_name
+        assert run("git", "rev-parse", "HEAD", cwd=path).strip() == sha
+
+    async def test_fetch_failure_keeps_target(
+        self, git_workspace: WorkspaceValues, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _, _, _, path, _ = git_workspace
+        sha = run("git", "rev-parse", "HEAD", cwd=path).strip()
+        await operation("push", git_workspace, target_branch="dev", expected_sha=sha)
+        monkeypatch.setattr(
+            git_agent,
+            "_remote_sha",
+            AsyncMock(
+                side_effect=git_ops.GitOperationError("git_timeout", "timeout", is_transient=True)
+            ),
+        )
+        with pytest.raises(git_ops.GitOperationError):
+            await operation("fetch", git_workspace, target_branch="dev")
+        assert run("git", "rev-parse", "refs/remotes/origin/dev", cwd=path).strip() == sha
+
+    @pytest.mark.parametrize("branch", ["-bad", "dev:main", "../dev", "dev\nmain"])
+    @pytest.mark.parametrize("name", ["fetch", "push", "ensure_merge_request"])
+    async def test_invalid_target_branch(
+        self, git_workspace: WorkspaceValues, branch: str, name: str
+    ) -> None:
+        with pytest.raises(ValidationError, match="имя ветки"):
+            await operation(name, git_workspace, target_branch=branch, expected_sha="a" * 40)
+
+    async def test_other_branch_read_only(self, git_workspace: WorkspaceValues) -> None:
+        git_workspace[2].role = RepositoryRole.READ_ONLY
+        with pytest.raises(ForbiddenError, match="чтения"):
+            await operation("push", git_workspace, target_branch="dev", expected_sha="a" * 40)
+
     async def test_read_only(
         self,
         git_workspace: WorkspaceValues,
@@ -357,15 +445,24 @@ class TestGitTools:
             git_agent, "load_task_repositories", AsyncMock(return_value=[(binding, repository)])
         )
         guard = git_agent.GitPublicationGuard()
-        await git_agent.build_git_tools(task)
+        await git_agent.build_git_tools(task, publication_guard=guard)
         sha = run("git", "rev-parse", "HEAD", cwd=path).strip()
         args = {"repository_id": str(repository.id), "expected_sha": sha}
         task.current_permission_mode = PermissionMode.PLAN
         denied = await invoke_tool(tools, "push", args, guard)
         assert denied["is_error"]
         assert binding.pushed_at is None
+        assert guard.default_branches[str(repository.id)] == (
+            binding.branch_name,
+            binding.base_branch,
+        )
         assert guard.error()
         task.current_permission_mode = PermissionMode.BYPASS_PERMISSIONS
+        other = await tools["push"].handler({**args, "target_branch": "dev"})
+        assert not other["is_error"], other
+        assert binding.pushed_at is None
+        assert binding.merge_status.value == MergeStatus.NOT_PUSHED.value
+        db.commit.assert_not_awaited()
         result = await invoke_tool(tools, "push", args, guard)
         assert not result["is_error"], result
         assert guard.error() is None
@@ -386,6 +483,38 @@ class TestGitTools:
 
 
 class TestPublicationGuard:
+    @pytest.mark.parametrize("name", ["push", "ensure_merge_request"])
+    @pytest.mark.parametrize("explicit_first", [False, True])
+    def test_retry_normalizes_default_branches(self, name: str, explicit_first: bool) -> None:
+        repository_id = str(uuid.uuid4())
+        guard = git_agent.GitPublicationGuard(
+            default_branches={repository_id: ("feature/RR-00001", "main")}
+        )
+        default = {"repository_id": repository_id}
+        explicit = {**default, "target_branch": "feature/RR-00001"}
+        if name == "ensure_merge_request":
+            explicit.update(source_branch="feature/RR-00001", target_branch="main")
+        first, retry = (explicit, default) if explicit_first else (default, explicit)
+        guard.record(name, first, git_agent._error_response(code="git_timeout", message="timeout"))
+        assert guard.error()
+        guard.record(name, retry, git_agent._response({"status": "passed"}))
+        assert guard.error() is None
+
+    def test_separate_branch_results(self) -> None:
+        guard = git_agent.GitPublicationGuard()
+        args = {"repository_id": str(uuid.uuid4()), "target_branch": "dev"}
+        guard.record(
+            "push", args, git_agent._error_response(code="git_conflict", message="conflict")
+        )
+        guard.record(
+            "push",
+            {**args, "target_branch": "release/1"},
+            git_agent._response({"status": "passed"}),
+        )
+        assert guard.error()
+        guard.record("push", args, git_agent._response({"status": "passed"}))
+        assert guard.error() is None
+
     async def test_failed_publication(self) -> None:
 
         guard = git_agent.GitPublicationGuard()
@@ -435,6 +564,61 @@ class TestPublicationGuard:
 
 
 class TestMergeRequest:
+    async def test_explicit_mr_branches(
+        self,
+        git_workspace: WorkspaceValues,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _, _, binding, path, _ = git_workspace
+        sha = run("git", "rev-parse", "HEAD", cwd=path).strip()
+        await operation("push", git_workspace, target_branch="dev", expected_sha=sha)
+        monkeypatch.setattr(
+            git_agent,
+            "gitlab_api_access",
+            lambda _: SimpleNamespace(base_url="https://gitlab.example", token="secret"),
+        )
+        create = AsyncMock(
+            return_value={
+                "sha": sha,
+                "iid": 439,
+                "web_url": "https://gitlab.example/p/-/merge_requests/439",
+                "target_branch": "main",
+            }
+        )
+        monkeypatch.setattr(GitlabClient, "ensure_merge_request", create)
+        result = await operation(
+            "ensure_merge_request",
+            git_workspace,
+            source_branch="dev",
+            target_branch="main",
+            expected_sha=sha,
+            title="Dev",
+            description="Changelog",
+        )
+        assert result["iid"] == 439
+        assert create.call_args.kwargs["source_branch"] == "dev"
+        assert create.call_args.kwargs["target_branch"] == "main"
+        assert binding.branch_name != "dev"
+        with pytest.raises(ConflictError, match="Удалённая ветка"):
+            await operation(
+                "ensure_merge_request",
+                git_workspace,
+                source_branch="dev",
+                target_branch="main",
+                expected_sha="a" * 40,
+                title="Dev",
+                description="",
+            )
+        create.assert_awaited_once()
+        with pytest.raises(ValidationError, match="должны различаться"):
+            await operation(
+                "ensure_merge_request",
+                git_workspace,
+                source_branch="dev",
+                target_branch="dev",
+                expected_sha=sha,
+            )
+
     async def test_verified_revision(
         self,
         git_workspace: WorkspaceValues,

@@ -83,7 +83,8 @@ _TaskRepositories = list[tuple[TaskRepository, Repository]]
 class GitPublicationGuard:
     """Не превращаем незавершённый push/MR в зелёную ноду по тексту ответа."""
 
-    failures: dict[tuple[str, str], str] = field(default_factory=dict)
+    default_branches: dict[str, tuple[str, str]] = field(default_factory=dict)
+    failures: dict[tuple[str, str, str], str] = field(default_factory=dict)
     calls: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
 
     def reset(self) -> None:
@@ -130,13 +131,18 @@ class GitPublicationGuard:
             repository_id = ""
         if payload.get("code") in _ARGUMENT_ERROR_CODES:
             repository_id = ""
-        key = (name, repository_id)
+        source, target = self.default_branches.get(repository_id, ("", ""))
+        if name == "push":
+            source, target = "", source
+        source = str(args.get("source_branch", source))
+        target = str(args.get("target_branch", target))
+        key = (name, repository_id, f"{source}:{target}" if repository_id else ":")
         if result.get("is_error"):
             message = payload.get("error") or "Инструмент публикации вернул ошибку"
             self.failures[key] = f"Публикация не завершена ({name}): {message}"
         else:
             self.failures.pop(key, None)
-            self.failures.pop((name, ""), None)
+            self.failures.pop((name, "", ":"), None)
 
 
 def repository_path(task: Task, repository: Repository) -> Path:
@@ -186,6 +192,8 @@ def capabilities(repository: Repository, binding: TaskRepository) -> dict[str, A
         "branch": binding.branch_name,
         "base_branch": binding.base_branch,
         "push_allowed": binding.role is RepositoryRole.READ_WRITE,
+        "explicit_push_target_supported": True,
+        "explicit_merge_request_branches_supported": True,
         "merge_request_api_configured": api_configured,
         "checks": list((repository.test_profile or {}).get("commands", {})),
         "pushed_at": str(binding.pushed_at) if binding.pushed_at else None,
@@ -257,9 +265,10 @@ async def _fetch_snapshot(
     binding: TaskRepository,
     snapshot: GitSnapshot,
     env: dict[str, str],
+    target_branch: str,
 ) -> dict[str, Any]:
     remote_sha: str | None = None
-    for branch in dict.fromkeys((binding.base_branch, binding.branch_name)):
+    for branch in dict.fromkeys((binding.base_branch, target_branch)):
         if branch == binding.base_branch or await _remote_sha(
             branch, path=snapshot.directory, env=env
         ):
@@ -269,11 +278,15 @@ async def _fetch_snapshot(
                 "origin",
                 f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
             )
-            if branch == binding.branch_name:
+            if branch == target_branch:
                 remote_sha = await git("rev-parse", f"refs/remotes/origin/{branch}")
-    await snapshot.copy((binding.base_branch, binding.branch_name))
+        else:
+            await git("update-ref", "-d", f"refs/remotes/origin/{branch}")
+            snapshot.deleted_branches.add(branch)
+    await snapshot.copy((binding.base_branch, target_branch))
     return {
         "remote_sha": remote_sha,
+        "branch": target_branch,
         "base_sha": await git("rev-parse", f"refs/remotes/origin/{binding.base_branch}"),
         "head_sha": await git("rev-parse", "HEAD"),
     }
@@ -342,13 +355,36 @@ async def _push_snapshot(
     await git("push", *lease, "origin", f"{expected}:refs/heads/{binding.branch_name}")
 
 
+async def _push_other_branch(
+    *,
+    git: _GitCommand,
+    snapshot: GitSnapshot,
+    env: dict[str, str],
+    expected: str,
+    target_branch: str,
+) -> dict[str, str]:
+    """
+    Публикуем коммит из общего Git-хранилища без переключения checkout задачи.
+    """
+    await git("cat-file", "-e", f"{expected}^{{commit}}")
+    await git("push", "origin", f"{expected}:refs/heads/{target_branch}")
+    remote = await _remote_sha(target_branch, path=snapshot.directory, env=env)
+    if remote != expected:
+        raise ConflictError("Удалённая ветка не соответствует ожидаемому SHA")
+    # Обновляем tracking ref только после подтверждения публикации.
+    await git("update-ref", f"refs/remotes/origin/{target_branch}", expected)
+    await snapshot.copy((target_branch,))
+    return {"sha": expected, "remote_sha": remote, "branch": target_branch}
+
+
 async def _ensure_merge_request(
     *,
     repository: Repository,
-    binding: TaskRepository,
     expected: str,
     title: str,
     description: str,
+    source_branch: str,
+    target_branch: str,
 ) -> dict[str, Any]:
     api = gitlab_api_access(repository.git_credential)
     if api is None:
@@ -369,12 +405,12 @@ async def _ensure_merge_request(
             http_client=http,
         ).ensure_merge_request(
             project_path=project_path_from_git_url(repository.git_url),
-            source_branch=binding.branch_name,
-            target_branch=binding.base_branch,
+            source_branch=source_branch,
+            target_branch=target_branch,
             title=title,
             description=description,
         )
-    if mr.get("sha") != expected or mr.get("target_branch") != binding.base_branch:
+    if mr.get("sha") != expected or mr.get("target_branch") != target_branch:
         raise ConflictError("MR не соответствует ожидаемому коммиту или целевой ветке")
     return {
         "url": mr["web_url"],
@@ -518,7 +554,7 @@ async def _execute_operation(
             binding=binding,
             args=args,
         )
-        if name == "push":
+        if name == "push" and payload["branch"] == binding.branch_name:
             binding.pushed_at = datetime.now(UTC)
             if binding.merge_status is MergeStatus.NOT_PUSHED:
                 binding.merge_status = MergeStatus.PUSHED
@@ -543,10 +579,25 @@ async def repository_operation(
         )
     validate_branch_name(binding.branch_name)
     validate_branch_name(binding.base_branch)
+    target_branch = args.get("target_branch", binding.branch_name)
+    validate_branch_name(target_branch)
+    source_branch = args.get("source_branch", binding.branch_name)
+    validate_branch_name(source_branch)
+    if name == "ensure_merge_request":
+        target_branch = args.get("target_branch", binding.base_branch)
+        validate_branch_name(target_branch)
+        if source_branch == target_branch:
+            raise ValidationError("Исходная и целевая ветки MR должны различаться")
+    other_branch = name == "push" and target_branch != binding.branch_name
+    custom_mr = name == "ensure_merge_request" and (
+        source_branch != binding.branch_name or target_branch != binding.base_branch
+    )
+    if other_branch and args.get("expected_remote_sha"):
+        raise ValidationError("Принудительная публикация в другую ветку запрещена")
     if name in _PUBLICATION_TOOLS:
         if binding.role is not RepositoryRole.READ_WRITE:
             raise ForbiddenError("Репозиторий доступен только для чтения")
-        if binding.branch_name == binding.base_branch:
+        if binding.branch_name == binding.base_branch and not (other_branch or custom_mr):
             raise ForbiddenError("Публикация напрямую в базовую ветку запрещена")
         if not re.fullmatch(_SHA_PATTERN, args["expected_sha"]):
             raise ValidationError("Передайте полный SHA проверенного коммита")
@@ -559,17 +610,28 @@ async def repository_operation(
             return output.strip()
 
         if name == "fetch":
-            return await _fetch_snapshot(git=git, binding=binding, snapshot=snapshot, env=env)
+            return await _fetch_snapshot(
+                git=git, binding=binding, snapshot=snapshot, env=env, target_branch=target_branch
+            )
         if name not in _PUBLICATION_TOOLS:
             raise ValidationError("Неизвестная Git-операция")
         expected = args["expected_sha"]
-        await _check_worktree(
-            git=git,
-            binding=binding,
-            expected=expected,
-            snapshot=snapshot,
-            path=path,
-        )
+        if other_branch:
+            return await _push_other_branch(
+                git=git,
+                snapshot=snapshot,
+                env=env,
+                expected=expected,
+                target_branch=target_branch,
+            )
+        if not custom_mr:
+            await _check_worktree(
+                git=git,
+                binding=binding,
+                expected=expected,
+                snapshot=snapshot,
+                path=path,
+            )
         if name == "push":
             await _push_snapshot(
                 git=git,
@@ -579,7 +641,9 @@ async def repository_operation(
                 env=env,
                 args=args,
             )
-        remote = await _remote_sha(binding.branch_name, path=network_path, env=env)
+        remote = await _remote_sha(
+            source_branch if custom_mr else binding.branch_name, path=network_path, env=env
+        )
         if remote != expected:
             raise ConflictError("Удалённая ветка не соответствует ожидаемому SHA")
         if name == "push":
@@ -587,10 +651,11 @@ async def repository_operation(
             return {"sha": expected, "remote_sha": remote, "branch": binding.branch_name}
     return await _ensure_merge_request(
         repository=repository,
-        binding=binding,
         expected=expected,
         title=args["title"],
         description=args["description"],
+        source_branch=source_branch,
+        target_branch=target_branch,
     )
 
 
@@ -622,7 +687,9 @@ def _error_response(
     return _response(payload, error=True)
 
 
-async def build_git_tools(task: Task) -> McpSdkServerConfig:
+async def build_git_tools(
+    task: Task, *, publication_guard: GitPublicationGuard | None = None
+) -> McpSdkServerConfig:
     task_id = task.id
 
     async def handle(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -633,6 +700,13 @@ async def build_git_tools(task: Task) -> McpSdkServerConfig:
                 if current is None:
                     raise NotFoundError("Задача не найдена")
                 repositories = await load_task_repositories(db, task_id)
+                if publication_guard is not None:
+                    publication_guard.default_branches.update(
+                        {
+                            str(repo.id): (tr.branch_name, tr.base_branch)
+                            for tr, repo in repositories
+                        }
+                    )
                 if name == "repositories":
                     return _response(
                         {"repositories": [capabilities(repo, tr) for tr, repo in repositories]}
@@ -692,22 +766,41 @@ async def build_git_tools(task: Task) -> McpSdkServerConfig:
         "readiness": {},
         "repositories": {},
         "check_access": {"repository_id": str, "capability": str},
-        "fetch": {"repository_id": str},
+        "fetch": {
+            "type": "object",
+            "properties": {
+                "repository_id": {"type": "string"},
+                "target_branch": {"type": "string"},
+            },
+            "required": ["repository_id"],
+            "additionalProperties": False,
+        },
         "push": {
             "type": "object",
             "properties": {
                 "repository_id": {"type": "string"},
                 "expected_sha": {"type": "string"},
                 "expected_remote_sha": {"type": "string"},
+                "target_branch": {"type": "string"},
             },
             "required": ["repository_id", "expected_sha"],
             "additionalProperties": False,
         },
         "ensure_merge_request": {
-            "repository_id": str,
-            "expected_sha": str,
-            "title": str,
-            "description": str,
+            "type": "object",
+            "properties": {
+                key: {"type": "string"}
+                for key in (
+                    "repository_id",
+                    "expected_sha",
+                    "title",
+                    "description",
+                    "source_branch",
+                    "target_branch",
+                )
+            },
+            "required": ["repository_id", "expected_sha", "title", "description"],
+            "additionalProperties": False,
         },
     }
     tools = []
