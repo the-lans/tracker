@@ -35,6 +35,7 @@ from db.models.test_runs import TestRun
 from db.models.users import User
 from db.session import async_session_factory
 from prompts.catalog import prompt_text
+from services import test_admission
 from services.account_router import (
     ROUTE_LOCK_KEY,
     ROUTE_LOCK_TTL_SECONDS,
@@ -97,6 +98,7 @@ from services.test_runs import (
     cancelled,
     cleanup_run,
     create_run,
+    docker_command,
     execute_run,
     update_run,
 )
@@ -610,6 +612,7 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
     invoked = False
     monitor = None
     deferred = False
+    route_reserved = False
     result_message: TurnPayload | None = None
     turn: asyncio.Task[Any] | None = None
     account_error: str | None = None
@@ -631,9 +634,26 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
                     return
 
     try:
+        ticket, wait_reason = await test_admission.acquire(
+            docker_command,
+            run_id,
+            {**run.profile, "_check": run.check},
+            build=not bool(run.profile.get("runner_image")),
+        )
+        if ticket is None:
+            await update_run(
+                run_id,
+                status="queued",
+                next_attempt_at=datetime.now(UTC) + timedelta(seconds=5),
+                resource_usage={**(run.resource_usage or {}), "wait_reason": wait_reason},
+            )
+            deferred = True
+            return True
         try:
             route = await ci_agent_route(task.created_by, run_id=run_id)
+            route_reserved = True
         except CiLimitWaitError as wait:
+            await test_admission.release(run_id)
             if await cancelled(run_id):
                 await update_run(run_id, status="cancelled", finished_at=datetime.now(UTC))
             else:
@@ -656,7 +676,7 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
 
         @tool("execute", "Выполнить назначенную проверку и очистку. Вызвать ровно один раз.", {})
         async def execute(_args: dict[str, Any]) -> dict[str, Any]:
-            nonlocal invoked
+            nonlocal invoked, deferred
             if invoked:
                 return response("Проверка уже выполнена", error=True)
             invoked = True
@@ -665,6 +685,8 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
                 result = await db.get(TestRun, run_id)
                 if result is None:
                     raise NotFoundError("Прогон не найден")
+                if result.status == "queued":
+                    deferred = True
                 return response(compact_result(result))
 
         async with redis_connection() as redis, llm_session_token(redis, run_id) as token:
@@ -750,6 +772,8 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
                 result = await turn
                 result_message = result.result
                 account_error = result.assistant_error
+            if deferred:
+                return True
             if (
                 (result_message is None or result_message.is_error)
                 and account_error in ("rate_limit", "authentication_failed")
@@ -784,6 +808,8 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
         logger.warning("ci_agent_cancelled", run_id=str(run_id))
         raise
     except Exception as exc:
+        if deferred:
+            return True
         reason = "agent_error"
         agent_exit = getattr(exc, "exit_code", None)
         # Только отрицательный returncode процесса прямо подтверждает сигнал.
@@ -822,11 +848,12 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
                     await client.abort_turn()
             with contextlib.suppress(Exception):
                 await client.disconnect()
-        if not deferred:
+        if not deferred or route_reserved:
             async with redis_connection() as redis:
                 await redis.delete(
                     gate_key(run_id), request_key(run_id), reservation_key(task.created_by, run_id)
                 )
+        if not deferred:
             with contextlib.suppress(RuntimeError, OSError, TimeoutError):
                 await cleanup_run(run_id)
-    return False
+    return deferred

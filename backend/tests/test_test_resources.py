@@ -393,3 +393,57 @@ class TestBuilderDiagnosticOrder:
         assert events == (
             ["capture", "remove"] if failure == "capture" else ["capture", "persist", "remove"]
         )
+
+
+@pytest.mark.parametrize(
+    "adapter,custom", [(None, False), ("shop-service", True), ("shop-service", False)]
+)
+async def test_pool_adapter_preserves_unknown_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adapter: str | None, custom: bool
+) -> None:
+    from services import test_admission as admission
+    from services import test_service_pool as pool
+
+    repository = tmp_path / "repository"
+    (repository / ".git").mkdir(parents=True)
+    (repository / "compose.yml").write_text("services: {}")
+    directory = tmp_path / "runs" / "run"
+    directory.mkdir(parents=True)
+    run = TestRun(
+        id=uuid.uuid4(),
+        task_id=uuid.uuid4(),
+        logs="",
+        check="unit",
+        repository_name="repository",
+        profile={"pool_adapter": adapter, "commands": {"unit": "true"}},
+    )
+    executor = test_runs.ComposeExecutor(run, directory)
+    executor.admission = {"slot": 0, "memory": 2048 * MIB}
+    config = {
+        "services": {
+            "app": {
+                "environment": {"DATABASE_URL": "postgres://db/test"} if custom else {},
+                "depends_on": {"db": {}},
+            },
+            "db": {"image": "postgres:16-alpine"},
+        }
+    }
+    monkeypatch.setattr(executor, "command", AsyncMock(return_value=json.dumps(config)))
+    monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=None))
+    monkeypatch.setattr(test_runs, "prepare_local_base_images", AsyncMock())
+    monkeypatch.setattr(test_runs, "update_run", AsyncMock())
+    monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+    provision = AsyncMock(return_value={"POSTGRES_HOST": "pooled"})
+    monkeypatch.setattr(pool, "provision", provision)
+    monkeypatch.setattr(pool, "attach_network", AsyncMock())
+    monkeypatch.setattr(admission, "runtime", AsyncMock(return_value=2048 * MIB))
+    await test_runs.prepare(executor)
+    result = json.loads((directory / "compose.json").read_text())
+    if adapter is None or custom:
+        provision.assert_not_awaited()
+        assert "db" in result["services"]
+        if custom:
+            assert result["services"]["app"]["environment"]["DATABASE_URL"] == "postgres://db/test"
+    else:
+        provision.assert_awaited_once()
+        assert "db" not in result["services"]

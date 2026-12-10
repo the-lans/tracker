@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -25,6 +26,18 @@ if TYPE_CHECKING:
 
 
 class TestCiAgentModelRoute:
+    @pytest.fixture(autouse=True)
+    def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "services.test_admission.acquire",
+            AsyncMock(
+                return_value=(
+                    {"slot": 0, "memory": 768 * 1024 * 1024, "stage": "run"},
+                    None,
+                )
+            ),
+        )
+
     async def test_route_uses_updated_profile_model(
         self,
         db_session: AsyncSession,

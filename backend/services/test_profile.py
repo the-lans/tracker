@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -45,7 +45,16 @@ def detect_directory(root: Path) -> TestProfile:
     ):
         if (root / "scripts" / file).is_file():
             commands[name] = f"sh /app/scripts/{file}"
-    return TestProfile(compose_files=[filenames[0]], service=service, commands=commands)
+    adapter: Literal["shop-service", "master-api", "generic"] | None = None
+    if (root / "app/shop_service/settings.py").is_file():
+        adapter = "shop-service"
+    elif (root / "app/core/settings.py").is_file() and (
+        root / "app/external/clients/redis_client.py"
+    ).is_file():
+        adapter = "master-api"
+    return TestProfile(
+        compose_files=[filenames[0]], service=service, commands=commands, pool_adapter=adapter
+    )
 
 
 async def detect_remote(

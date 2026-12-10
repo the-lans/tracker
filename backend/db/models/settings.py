@@ -60,6 +60,14 @@ class SystemSettings(Base):
 
     __tablename__ = "system_settings"
 
+    test_memory_budget_mb: Mapped[int] = mapped_column(
+        sa.Integer, default=3072, server_default="3072"
+    )
+    test_max_parallel_runs: Mapped[int] = mapped_column(sa.Integer, default=3, server_default="3")
+    test_build_cache_ttl_hours: Mapped[int] = mapped_column(
+        sa.Integer, default=24, server_default="24"
+    )
+
     agent_activity_limit_mb: Mapped[int] = mapped_column(
         sa.Integer,
         default=DEFAULT_AGENT_ACTIVITY_LIMIT_MB,
@@ -67,6 +75,11 @@ class SystemSettings(Base):
     )
 
     __table_args__ = (
+        sa.CheckConstraint("test_memory_budget_mb BETWEEN 1024 AND 1048576", name="ck_test_budget"),
+        sa.CheckConstraint("test_max_parallel_runs BETWEEN 1 AND 3", name="ck_test_parallel"),
+        sa.CheckConstraint(
+            "test_build_cache_ttl_hours BETWEEN 1 AND 8760", name="ck_test_cache_hours"
+        ),
         sa.CheckConstraint(
             f"agent_activity_limit_mb BETWEEN {MIN_AGENT_ACTIVITY_LIMIT_MB} "
             f"AND {MAX_AGENT_ACTIVITY_LIMIT_MB}",

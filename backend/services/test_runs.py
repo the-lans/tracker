@@ -29,6 +29,7 @@ from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
+from services import test_admission, test_service_pool
 from services.ci_log_files import LogWriter, log_relative
 from services.ci_log_files import redact as redact
 from services.ci_turn_gate import gate_key, request_key, reservation_key
@@ -44,6 +45,7 @@ from services.errors import ConflictError, NotFoundError, ValidationError
 from services.redis_connection import redis_connection
 from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import prepare_task_workspace, resolve_repos_root, task_repos_path
+from services.test_build_cache import build_cache
 from services.test_build_context import prepare_local_base_images
 from services.test_command_checks import session_check_config
 from services.test_profile_types import TestExecutionProfile
@@ -331,6 +333,7 @@ class RunCancelled(Exception):
 
 class ComposeExecutor:
     def __init__(self, run: TestRun, directory: Path, *, task_code: str | None = None) -> None:
+        self.admission: dict[str, Any] | None = None
         self.run = run
         self.directory = directory
         self.logs = run.logs
@@ -629,6 +632,7 @@ async def isolated_config(
     snapshot: Path,
     run_id: uuid.UUID,
     main_service: str | None = None,
+    budget: TestResourceBudget | None = None,
 ) -> dict[str, Any]:
     """
     Преобразует Compose в окружение без общих портов, сетей и данных.
@@ -748,7 +752,9 @@ async def isolated_config(
             mounts.append(entry)
         service["volumes"] = mounts
     limit_test_services(
-        config["services"], TestResourceBudget.from_environment(), main_service=main_service
+        config["services"],
+        budget or TestResourceBudget.from_environment(),
+        main_service=main_service,
     )
     for service_name, service in config["services"].items():
         if service.get("build"):
@@ -819,9 +825,15 @@ def prune_unused_resources(config: dict[str, Any]) -> dict[str, Any]:
 
 
 async def prepare(executor: ComposeExecutor) -> None:
-    budget = TestResourceBudget.from_environment()
     run = executor.run
     profile = TestExecutionProfile.model_validate(run.profile)
+    legacy_budget = TestResourceBudget.from_environment()
+    ticket = getattr(executor, "admission", None)
+    budget = TestResourceBudget(
+        memory=ticket["memory"] if ticket else legacy_budget.memory,
+        cpus=legacy_budget.cpus,
+        pids=legacy_budget.pids,
+    )
     snapshot = executor.directory / "source"
     source = executor.directory.parent.parent / run.repository_name
     if not (executor.directory / "checkpoint.ready").is_file() and not (source / ".git").exists():
@@ -899,11 +911,76 @@ async def prepare(executor: ComposeExecutor) -> None:
         profile.service,
         start_dependencies=profile.start_dependencies.get(run.check, run.check != "lint"),
     )
+    pooled_roles: list[str] = []
+    if profile.shared_services and (profile.pool_adapter or profile.runner_image) and ticket:
+        candidates = {
+            key: value for key, value in config["services"].items() if key != profile.service
+        }
+        supported = {}
+        for key, value in candidates.items():
+            role = str(value.get("image", "")).rsplit("/", 1)[-1].split(":")[0].split("@")[0]
+            accepted_images = {"postgres:16-alpine", "mysql:8.0", "redis:7", "redis:7-alpine"}
+            if (
+                role in test_service_pool.IMAGES
+                and value.get("image") in accepted_images
+                and not value.get("build")
+                and (
+                    profile.runner_image
+                    or not value.get("command")
+                    or (
+                        role == "redis"
+                        and value.get("command") == ["redis-server", "--appendonly", "yes"]
+                    )
+                )
+                and not any(
+                    "/docker-entrypoint-initdb.d" in str(v) for v in value.get("volumes", [])
+                )
+            ):
+                supported[key] = role
+        # Не подменяем неизвестные зависимости или версии молча.
+        connection_keys = set(config["services"][profile.service].get("environment", {})) | set(
+            profile.environment
+        )
+        custom_connection = bool(
+            connection_keys & {"DATABASE_URL", "SQLALCHEMY_DATABASE_URI", "DB_URL"}
+        )
+        if candidates and len(supported) == len(candidates) and not custom_connection:
+            pooled_roles = sorted(set(supported.values()))
+            config["services"] = {profile.service: config["services"][profile.service]}
+            config["services"][profile.service]["depends_on"] = {}
+            config = prune_unused_resources(config)
+        elif candidates:
+            # Не меняем семантику нестандартных СУБД/образов: отдельное окружение.
+            run.profile = {
+                **run.profile,
+                "shared_services": False,
+                "memory_reservation_mb": max(
+                    profile.memory_reservation_mb, legacy_budget.memory // (1024 * 1024)
+                ),
+            }
+            await update_run(run.id, profile=run.profile)
+    if ticket:
+        budget = TestResourceBudget(
+            memory=test_admission.required_memory(run.profile, build=False),
+            cpus=budget.cpus,
+            pids=budget.pids,
+        )
+    explicit_memory = {}
+    for key, service in config["services"].items():
+        configured = service.get("deploy", {}).get("resources", {}).get("limits", {})
+        limits = [
+            memory_bytes(v)
+            for v in (service.get("mem_limit"), configured.get("memory"))
+            if v is not None
+        ]
+        if limits:
+            explicit_memory[key] = min(limits)
     config = await isolated_config(
         config,
         snapshot=snapshot,
         run_id=run.id,
         main_service=profile.service,
+        budget=budget,
     )
     if profile.runner_image:
         config["services"][profile.service]["security_opt"] = ["no-new-privileges:true"]
@@ -912,7 +989,10 @@ async def prepare(executor: ComposeExecutor) -> None:
     for service in config["services"].values():
         service["environment"] = {
             **service.get("environment", {}),
-            **{key: value.replace("$", "$$") for key, value in profile.environment.items()},
+            **{
+                key: value.replace("$", "$$")
+                for key, value in run.profile.get("environment", {}).items()
+            },
         }
     await prepare_local_base_images(config, executor.directory, docker_command, executor.command)
     manifest = executor.directory / "compose.json"
@@ -925,6 +1005,45 @@ async def prepare(executor: ComposeExecutor) -> None:
         for service in config["services"].values():
             if service.pop("build", None):
                 service["pull_policy"] = "never"
+        manifest.write_text(json.dumps(config))
+    if pooled_roles:
+        assert ticket is not None
+        values = await test_service_pool.provision(
+            docker_command, run.id, ticket["slot"], pooled_roles
+        )
+        if "postgres" in pooled_roles and profile.pool_adapter == "shop-service":
+            values["PYTEST_ADDOPTS"] = profile.environment.get("PYTEST_ADDOPTS", "") + " --reuse-db"
+        run.profile = {**run.profile, "environment": {**profile.environment, **values}}
+        await update_run(run.id, profile=run.profile)
+        network = project_name(run.id) + "-services"
+        await test_service_pool.attach_network(docker_command, run.id, network, pooled_roles)
+        config["networks"] = {"default": {"external": True, "name": network}}
+        config["services"][profile.service]["networks"] = {"default": {}}
+
+        config["services"][profile.service]["environment"].update(
+            {
+                key: value.replace("$", "$$")
+                for key, value in run.profile.get("environment", {}).items()
+            }
+        )
+    if ticket:
+        available = await test_admission.runtime(docker_command, run.id, run.profile)
+        # Приложение может расти в пределах свободного бюджета, а не только оценки.
+        for key, service in config["services"].items():
+            service.pop("mem_limit", None)
+            service.pop("memswap_limit", None)
+            service.get("deploy", {}).get("resources", {}).get("limits", {}).pop("memory", None)
+            if key in explicit_memory:
+                service["mem_limit"] = explicit_memory[key]
+        limit_test_services(
+            config["services"],
+            TestResourceBudget(
+                memory=available,
+                cpus=budget.cpus,
+                pids=budget.pids,
+            ),
+            main_service=profile.service,
+        )
         manifest.write_text(json.dumps(config))
     dependencies = list(config["services"][profile.service].get("depends_on", {}))
     if dependencies:
@@ -946,6 +1065,9 @@ async def build_test_images(executor: ComposeExecutor) -> None:
     BuildKit получает тот же бюджет; обычный Compose build не ограничивает сборку.
     """
     budget = TestResourceBudget.from_environment()
+    if executor.admission:
+        memory = await test_admission.build_limit(docker_command, executor.run.id)
+        budget = TestResourceBudget(memory=memory, cpus=budget.cpus, pids=budget.pids)
     name = project_name(executor.run.id)
     config = executor.directory / _BUILDER_CONFIG_NAME
     config.write_text(_BUILDER_CONFIG)
@@ -977,7 +1099,8 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                 "restart-policy=no",
             ]
         )
-        await executor.command(executor.compose("build", "--builder", name))
+        with build_cache(run=executor.run, manifest=executor.directory / "compose.json"):
+            await executor.command(executor.compose("build", "--builder", name))
     finally:
         # Не используем executor: отмена прогона не должна отменять очистку builder.
         pending_error = sys.exception()
@@ -1066,7 +1189,7 @@ async def _cleanup_run(
         task = await db.get(Task, run.task_id)
         assert task is not None
         directory = run_directory(task, run.id)
-        if run.status in ACTIVE_STATUSES:
+        if run.status in ACTIVE_STATUSES and run.termination_reason != "resource_wait":
             raise ConflictError("Сначала остановите выполняющийся прогон")
     await update_run(run_id, cleanup_status="running", cleanup_error=None)
     try:
@@ -1118,6 +1241,8 @@ async def _cleanup_run(
             )
             await docker_command("rm", "-f", "-v", *containers)
         networks = (await docker_command("network", "ls", "-q", "--filter", selector)).split()
+        # Контейнеры приложения уже остановлены, новых записей в БД не будет.
+        await test_service_pool.cleanup(docker_command, run_id)
         if networks:
             await docker_command("network", "rm", *networks)
         volumes = (await docker_command("volume", "ls", "-q", "--filter", selector)).split()
@@ -1157,7 +1282,9 @@ async def _cleanup_run(
         ).strip():
             raise RuntimeError("Контейнеры предыдущей попытки ещё не удалены; повтор заблокирован")
         if directory.exists():
-            if can_retry(run) and (directory / "checkpoint.ready").is_file():
+            if (can_retry(run) or run.termination_reason == "resource_wait") and (
+                directory / "checkpoint.ready"
+            ).is_file():
                 for child in directory.iterdir():
                     if child.name in {"checkpoint", "checkpoint.ready"}:
                         continue
@@ -1167,6 +1294,8 @@ async def _cleanup_run(
                         child.unlink()
             else:
                 await asyncio.to_thread(shutil.rmtree, directory)
+        if include_agent or run.source != "ci-agent" or run.termination_reason == "resource_wait":
+            await test_admission.release(run_id)
         await update_run(
             run_id,
             cleanup_status="done" if include_agent or run.source != "ci-agent" else "pending",
@@ -1273,6 +1402,8 @@ async def execute_run(run_id: uuid.UUID) -> None:
     owned = False
     while True:
         claimed = await _execute_attempt(run_id)
+        if claimed is None:
+            return
         if claimed:
             owned = True
         elif not owned:
@@ -1304,14 +1435,41 @@ async def execute_run(run_id: uuid.UUID) -> None:
             await asyncio.sleep(min(remaining, 1))
 
 
-async def _execute_attempt(run_id: uuid.UUID) -> bool:
+async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
     with execution_lock(run_id) as owned:
         if not owned:
             return False
-        return await _execute_owned_attempt(run_id)
+        async with async_session_factory() as db:
+            run = await db.get(TestRun, run_id)
+        if run is None or run.status not in {"queued", "agent", "retrying"}:
+            return False
+        if run.cancel_requested:
+            return await _execute_owned_attempt(run_id)
+        ticket, reason = await test_admission.acquire(
+            docker_command,
+            run_id,
+            {**run.profile, "_check": run.check},
+            build=not bool(run.profile.get("runner_image")),
+        )
+        if ticket is None:
+            await update_run(
+                run_id,
+                heartbeat_at=datetime.now(UTC),
+                resource_usage={
+                    **(run.resource_usage or {}),
+                    "wait_reason": reason,
+                },
+            )
+            from tasks.test_runs import execute_test_run
+
+            execute_test_run.apply_async(args=[str(run_id)], countdown=5)
+            return None
+        return await _execute_owned_attempt(run_id, admission=ticket)
 
 
-async def _execute_owned_attempt(run_id: uuid.UUID) -> bool:
+async def _execute_owned_attempt(
+    run_id: uuid.UUID, *, admission: dict[str, Any] | None = None
+) -> bool | None:
     async with async_session_factory() as db:
         claimed = await db.execute(
             sa.update(TestRun)
@@ -1344,6 +1502,12 @@ async def _execute_owned_attempt(run_id: uuid.UUID) -> bool:
         assert task is not None
         directory = run_directory(task, run.id)
     directory.mkdir(parents=True, exist_ok=True)
+    if admission:
+        async with test_admission.control_lock():
+            tickets = test_service_pool.read_json(test_service_pool.root() / "tickets.json")
+            if str(run_id) in tickets:
+                tickets[str(run_id)]["directory"] = str(directory)
+                test_service_pool.write_json(test_service_pool.root() / "tickets.json", tickets)
     run.profile = {
         **run.profile,
         "test_environment_cleaned": False,
@@ -1362,6 +1526,7 @@ async def _execute_owned_attempt(run_id: uuid.UUID) -> bool:
             writer.write(header, final=True)
         await update_run(run_id, logs=run.logs)
     executor = ComposeExecutor(run, directory, task_code=task.code)
+    executor.admission = admission
 
     monitor = TestRunMonitor(
         run_id,
@@ -1407,6 +1572,10 @@ async def _execute_owned_attempt(run_id: uuid.UUID) -> bool:
                 )
             )
             status, exit_code = "passed", 0
+    except test_admission.ResourceWait as exc:
+        status = "retrying"
+        error = str(exc)
+        termination_reason = "resource_wait"
     except RunCancelled:
         status = "cancelled"
         termination_reason = "user_cancelled"
@@ -1529,6 +1698,33 @@ async def _execute_owned_attempt(run_id: uuid.UUID) -> bool:
                 run_id, include_agent=run.source != "ci-agent", reschedule_retries=False
             )
 
+    if termination_reason == "resource_wait":
+        async with async_session_factory() as db:
+            current = await db.get(TestRun, run_id)
+        if (
+            current is not None
+            and current.profile.get("test_environment_cleaned")
+            and not current.cleanup_error
+        ):
+            await update_run(
+                run_id,
+                status="queued",
+                next_attempt_at=datetime.now(UTC) + timedelta(seconds=5),
+                finished_at=None,
+                resource_usage={"wait_reason": error},
+                error=None,
+            )
+            from tasks.test_runs import execute_test_run
+
+            execute_test_run.apply_async(args=[str(run_id)], countdown=5)
+            return None
+        # Не публикуем временную нехватку ресурсов как провал проверки.
+        # Терминальная ошибка нужна только если подтверждённая очистка не удалась.
+        await update_run(
+            run_id,
+            status="ci_error",
+            error="Не удалось очистить окружение перед повторным допуском",
+        )
     return True
 
 

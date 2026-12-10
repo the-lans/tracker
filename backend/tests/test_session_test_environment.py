@@ -20,6 +20,18 @@ from services import session_test_environment as env
 from services import session_test_environment_worker as worker
 from services.session_heartbeat import beat
 
+
+@pytest.fixture(autouse=True)
+def direct_environment_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path / "repos"))
+    monkeypatch.setattr(
+        "services.test_admission.acquire", AsyncMock(return_value=({"slot": 0}, None))
+    )
+    monkeypatch.setattr("services.test_admission.release", AsyncMock())
+
+
 if TYPE_CHECKING:
     from redis.asyncio import Redis
 
@@ -365,6 +377,15 @@ class TestGoLintCompatibility:
 
 
 class TestLateCancellation:
+    @pytest.fixture(autouse=True)
+    def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr(
+            "services.test_admission.acquire", AsyncMock(return_value=({"slot": 0}, None))
+        )
+        monkeypatch.setattr("services.test_admission.release", AsyncMock())
+
     async def test_late_cancel(self, monkeypatch: pytest.MonkeyPatch) -> None:
         entered = asyncio.Event()
         release = threading.Event()

@@ -1,0 +1,566 @@
+"""Настоящие Docker/SQL/Redis: запускать с TRACKER_TEST_POOL_LIVE=1.
+
+Собственный случайный пул, без опубликованных портов. Все ресурсы удаляются
+в finally даже при провале проверки. Продовые контейнеры не используются.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from db.base import Base
+from db.models.enums import RepositoryRole
+from db.models.repositories import Repository
+from db.models.tasks import TaskRepository
+from db.models.test_runs import TestRun as Run
+from services import session_test_environment as env
+from services import test_admission as admission
+from services import test_build_cache as cache
+from services import test_runs
+from services import test_service_pool as pool
+from services.session_test_environment_worker import run_environment_operation
+from services.test_profile_types import TestExecutionProfile as ExecutionProfile
+from tests.factories import make_task
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("TRACKER_TEST_POOL_LIVE") != "1", reason="Нужен явный запуск Docker-проверки"
+)
+
+
+async def docker(*args: str) -> str:
+    process = await asyncio.create_subprocess_exec(
+        "docker", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    async with asyncio.timeout(180):
+        output, error = await process.communicate()
+    if process.returncode:
+        # В SQL/ACL могут быть временные пароли; аргументы и сырой stderr не выводим.
+
+        detail = re.sub(r"[a-f0-9]{24,}", "[секрет]", error.decode())
+        raise RuntimeError(f"Docker {args[0]}: {detail[:600]}")
+    return output.decode().strip()
+
+
+class TestLivePool:
+    async def test_parallel_isolation(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+        monkeypatch.setenv("TRACKER_TEST_POOL_NAME", "tracker-pool-live-" + uuid.uuid4().hex[:12])
+        name = pool.pool_name()
+        runs = [uuid.uuid4() for _ in range(3)]
+        values = []
+        try:
+            values = list(
+                await asyncio.gather(
+                    *(
+                        pool.provision(docker, run, slot, ["postgres", "mysql", "redis"])
+                        for slot, run in enumerate(runs)
+                    )
+                )
+            )
+
+            # Три одновременных приложения с одинаковыми именами таблиц и ключей.
+            async def exercise(index: int) -> None:
+                env = values[index]
+                db = env["POSTGRES_DB"]
+                await docker(
+                    "exec",
+                    "-e",
+                    "PGPASSWORD=" + env["POSTGRES_PASSWORD"],
+                    name + "-postgres",
+                    "psql",
+                    "-h",
+                    "127.0.0.1",
+                    "-U",
+                    env["POSTGRES_USER"],
+                    "-d",
+                    db,
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-tAc",
+                    f"CREATE TABLE sample (n int); INSERT INTO sample VALUES ({index})",
+                )
+                await docker(
+                    "exec",
+                    "-e",
+                    "MYSQL_PWD=" + env["MYSQL_DB_PASSWORD"],
+                    name + "-mysql",
+                    "mysql",
+                    "-h127.0.0.1",
+                    "-u" + env["MYSQL_DB_USER"],
+                    db,
+                    "-e",
+                    f"CREATE TABLE sample (n int); INSERT INTO sample VALUES ({index})",
+                )
+                await pool.redis(docker, "SET", "same-key", str(index), db=1, slot=index)
+                await pool.redis(docker, "SET", db + "_same-key", str(index), slot=index)
+
+            await asyncio.gather(*(exercise(i) for i in range(3)))
+            # PostgreSQL не даёт роли первого прогона подключиться к базе второго.
+            with pytest.raises(RuntimeError):
+                await docker(
+                    "exec",
+                    "-e",
+                    "PGPASSWORD=" + values[0]["POSTGRES_PASSWORD"],
+                    name + "-postgres",
+                    "psql",
+                    "-h",
+                    "127.0.0.1",
+                    "-U",
+                    values[0]["POSTGRES_USER"],
+                    "-d",
+                    values[1]["POSTGRES_DB"],
+                    "-c",
+                    "SELECT 1",
+                )
+            with pytest.raises(RuntimeError):
+                await docker(
+                    "exec",
+                    "-e",
+                    "MYSQL_PWD=" + values[0]["MYSQL_DB_PASSWORD"],
+                    name + "-mysql",
+                    "mysql",
+                    "-h127.0.0.1",
+                    "-u" + values[0]["MYSQL_DB_USER"],
+                    values[1]["MYSQL_DB_NAME"],
+                    "-e",
+                    "SELECT 1",
+                )
+            # Запрещены глобальные очистки и через named user, и через password-only AUTH.
+            for user in ("runner", "default"):
+                for command in ("CONFIG", "ACL", "SHUTDOWN"):
+                    arguments = [
+                        "exec",
+                        "-e",
+                        "REDISCLI_AUTH=" + values[0]["REDIS_PASSWORD"],
+                        name + "-redis-0",
+                        "redis-cli",
+                        "--no-auth-warning",
+                        "-e",
+                        "--user",
+                        user,
+                    ]
+                    arguments += (
+                        [command, "GET", "*"]
+                        if command == "CONFIG"
+                        else [command, "LIST"]
+                        if command == "ACL"
+                        else [command]
+                    )
+                    with pytest.raises(RuntimeError):
+                        await docker(*arguments)
+            # Пароль первого прогона не даёт удалить данные в экземпляре второго.
+            with pytest.raises(RuntimeError):
+                await docker(
+                    "exec",
+                    "-e",
+                    "REDISCLI_AUTH=" + values[0]["REDIS_PASSWORD"],
+                    name + "-redis-1",
+                    "redis-cli",
+                    "--no-auth-warning",
+                    "-e",
+                    "--user",
+                    "runner",
+                    "-n",
+                    "1",
+                    "DEL",
+                    "same-key",
+                )
+            await pool.redis(docker, "SET", "line\nbreak", "alive", slot=0)
+            # Сбой очистки не теряет журнал; следующий исполнитель может продолжить.
+            original_sql = pool.sql
+
+            async def fail_once(*args: object) -> str:
+                raise RuntimeError("Искусственный временный сбой SQL")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(pool, "sql", fail_once)
+                with pytest.raises(RuntimeError):
+                    await pool.cleanup(docker, runs[0])
+            assert pool.sql is original_sql
+            assert pool.lease_path(runs[0]).exists()
+            await pool.cleanup(docker, runs[0])
+            await pool.cleanup(docker, runs[0])
+            # Повтор того же прогона/слота получает чистые базы, даже с теми же именами.
+            values[0] = await pool.provision(docker, runs[0], 0, ["postgres", "mysql", "redis"])
+            fresh_db = values[0]["POSTGRES_DB"]
+            assert (
+                await docker(
+                    "exec",
+                    name + "-postgres",
+                    "psql",
+                    "-U",
+                    "postgres",
+                    "-d",
+                    fresh_db,
+                    "-tAc",
+                    "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'",
+                )
+                == "0"
+            )
+            assert (
+                await pool.sql(
+                    docker,
+                    "mysql",
+                    "SELECT count(*) FROM information_schema.tables "
+                    f"WHERE TABLE_SCHEMA='{fresh_db}'",
+                )
+                == "0"
+            )
+            assert await pool.redis(docker, "DBSIZE", db=1) == "0"
+            assert await pool.redis(docker, "GET", fresh_db + "_same-key") == ""
+            await exercise(0)
+            await pool.cleanup(docker, runs[0])
+            for index in (1, 2):
+                db = values[index]["POSTGRES_DB"]
+                result = await docker(
+                    "exec",
+                    name + "-postgres",
+                    "psql",
+                    "-U",
+                    "postgres",
+                    "-d",
+                    db,
+                    "-tAc",
+                    "SELECT n FROM sample",
+                )
+                assert result == str(index)
+                assert await pool.sql(docker, "mysql", f"SELECT n FROM `{db}`.sample") == str(index)
+                assert await pool.redis(docker, "GET", "same-key", db=1, slot=index) == str(index)
+                assert await pool.redis(docker, "GET", db + "_same-key", slot=index) == str(index)
+            await pool.cleanup(docker, runs[1])
+            await pool.cleanup(docker, runs[2])
+            assert not list(pool.root().glob("run-*.json"))
+            assert (
+                await pool.sql(
+                    docker,
+                    "postgres",
+                    "SELECT datname FROM pg_database "
+                    "WHERE datname LIKE 'r%' OR datname LIKE 'test_r%'",
+                )
+                == ""
+            )
+            assert (
+                await pool.sql(
+                    docker,
+                    "mysql",
+                    "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA "
+                    "WHERE SCHEMA_NAME LIKE 'r%' OR SCHEMA_NAME LIKE 'test_r%'",
+                )
+                == ""
+            )
+            for slot in range(3):
+                for index in range(16):
+                    assert await pool.redis(docker, "DBSIZE", db=index, slot=slot) == "0"
+            # Все три прогона использовали ровно три постоянных сервисных контейнера.
+            ids = (await docker("ps", "-q", "--filter", f"label={pool.LABEL}={name}")).split()
+            assert len(ids) == 5
+        finally:
+            # Удаляем только случайное имя собственного пула. Без глобального prune.
+            ids = (await docker("ps", "-aq", "--filter", f"label={pool.LABEL}={name}")).split()
+            if ids:
+                await docker("rm", "-f", "-v", *ids)
+            for kind in ("network", "volume"):
+                names = (
+                    await docker(kind, "ls", "-q", "--filter", f"label={pool.LABEL}={name}")
+                ).split()
+                if names:
+                    await docker(kind, "rm", *names)
+            assert not (await docker("ps", "-aq", "--filter", f"label={pool.LABEL}={name}"))
+
+    async def test_executor_lifecycle(
+        self,
+        scratch_database: str,
+        redis_container: None,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Весь путь Tracker: queued -> prepare -> app -> passed -> cleanup=done."""
+
+        engine = create_async_engine(scratch_database)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        monkeypatch.setattr(test_runs, "async_session_factory", factory)
+        monkeypatch.setattr(admission, "async_session_factory", factory)
+        monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path / "repos"))
+        monkeypatch.setenv("TRACKER_TEST_POOL_NAME", "tracker-pool-exec-" + uuid.uuid4().hex[:12])
+        name = pool.pool_name()
+        commands = (
+            'export PGPASSWORD="$POSTGRES_PASSWORD"; '
+            'psql -h "$POSTGRES_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
+            '-v ON_ERROR_STOP=1 -c "CREATE TABLE sample (n int); SELECT pg_sleep(15);"'
+        )
+        try:
+            async with factory() as db:
+                task = await make_task(db)
+                repo = Repository(name="pool-smoke", git_url="https://example.invalid/smoke.git")
+                db.add(repo)
+                await db.flush()
+                db.add(
+                    TaskRepository(
+                        task_id=task.id,
+                        repository_id=repo.id,
+                        role=RepositoryRole.READ_WRITE,
+                        branch_name="smoke",
+                        base_branch="main",
+                    )
+                )
+                await db.commit()
+                source = tmp_path / "repos" / task.code / repo.name
+                (source / ".git").mkdir(parents=True)
+                (source / "README.md").write_text("Временный репозиторий проверки исполнителя")
+                profile = ExecutionProfile(
+                    runner_image="postgres:16-alpine",
+                    services=["postgres"],
+                    commands={"integration": commands},
+                    start_dependencies={"integration": True},
+                    timeout_seconds=120,
+                    memory_reservation_mb=128,
+                )
+                ids = []
+                for _ in range(3):
+                    run = await test_runs.create_run(
+                        db=db,
+                        task=task,
+                        repository_id=repo.id,
+                        check="integration",
+                        source="manual",
+                        idempotency_key=uuid.uuid4(),
+                        profile_snapshot=profile.model_dump(),
+                    )
+                    ids.append(run.id)
+            execution = asyncio.gather(*(test_runs.execute_run(run_id) for run_id in ids))
+            overlapped = False
+            for _ in range(150):
+                names = (await docker("ps", "--format", "{{.Names}}")).split()
+                if all(f"tracker-check-{run_id.hex}-run" in names for run_id in ids):
+                    overlapped = True
+                    break
+                if execution.done():
+                    break
+                await asyncio.sleep(0.2)
+            await execution
+            assert overlapped, "Три контейнера должны реально работать одновременно"
+            async with factory() as db:
+                rows = list((await db.scalars(sa.select(Run))).all())
+                assert len(rows) == 3
+                assert all(row.status == "passed" for row in rows), [
+                    (row.status, row.error) for row in rows
+                ]
+                assert all(row.cleanup_status == "done" for row in rows), [
+                    (row.cleanup_status, row.cleanup_error) for row in rows
+                ]
+                assert len({row.profile["environment"]["POSTGRES_DB"] for row in rows}) == 3
+            # Отрицательные исходы тоже обязаны завершиться подтверждённой очисткой.
+            for expected in ("failed", "cancelled", "timed_out"):
+                negative = profile.model_copy(deep=True)
+                negative.commands = {
+                    "integration": "exit 1" if expected == "failed" else "sleep 30"
+                }
+                negative.failure_exit_codes = {"integration": [1]}
+                negative.timeout_seconds = 10
+                async with factory() as db:
+                    run = await test_runs.create_run(
+                        db=db,
+                        task=task,
+                        repository_id=repo.id,
+                        check="integration",
+                        source="manual",
+                        idempotency_key=uuid.uuid4(),
+                        profile_snapshot=negative.model_dump(),
+                    )
+                    ids.append(run.id)
+                process = asyncio.create_task(test_runs.execute_run(run.id))
+                if expected == "cancelled":
+                    for _ in range(100):
+                        names = (await docker("ps", "--format", "{{.Names}}")).split()
+                        if f"tracker-check-{run.id.hex}-run" in names:
+                            break
+                        await asyncio.sleep(0.1)
+                    await test_runs.update_run(run.id, cancel_requested=True)
+                await process
+                async with factory() as db:
+                    result = await db.get(Run, run.id)
+                    assert result is not None
+                    assert result.status == expected, (result.status, result.error)
+                    assert result.cleanup_status == "done", result.cleanup_error
+            assert not list(pool.root().glob("run-*.json"))
+            assert pool.read_json(pool.root() / "tickets.json") == {}
+            assert (
+                await pool.sql(
+                    docker,
+                    "postgres",
+                    "SELECT datname FROM pg_database "
+                    "WHERE datname LIKE 'r%' OR datname LIKE 'test_r%'",
+                )
+            ) == ""
+        finally:
+            # В случае падения ассерта останавливаем только приложения этой проверки.
+            for run_id in locals().get("ids", []):
+                containers = (
+                    await docker("ps", "-aq", "--filter", f"label=tracker.test_run={run_id}")
+                ).split()
+                if containers:
+                    await docker("rm", "-f", "-v", *containers)
+                networks = (
+                    await docker(
+                        "network",
+                        "ls",
+                        "-q",
+                        "--filter",
+                        f"label=com.docker.compose.project=tracker-check-{run_id.hex}",
+                    )
+                ).split()
+                if networks:
+                    await docker("network", "rm", *networks)
+            ids_pool = (await docker("ps", "-aq", "--filter", f"label={pool.LABEL}={name}")).split()
+            if ids_pool:
+                await docker("rm", "-f", "-v", *ids_pool)
+            for kind in ("network", "volume"):
+                names = (
+                    await docker(kind, "ls", "-q", "--filter", f"label={pool.LABEL}={name}")
+                ).split()
+                if names:
+                    await docker(kind, "rm", *names)
+            await engine.dispose()
+
+    async def test_builder_cache(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Второй BuildKit читает слои первого; изменение файла обновляет образ."""
+
+        monkeypatch.setattr(cache, "resolve_repos_root", lambda: tmp_path)
+        prefix = "tracker-pool-cache-" + uuid.uuid4().hex[:12]
+        image = prefix + ":test"
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "Dockerfile").write_text(
+            f"FROM scratch\nLABEL tracker.pool_cache_test={prefix}\nCOPY payload /payload\n"
+        )
+        (source / "payload").write_text("Первая версия")
+        manifest = tmp_path / "compose.json"
+        run = Run(task_id=uuid.uuid4(), repository_id=uuid.uuid4())
+        builders = []
+        try:
+            identifiers = []
+            logs = []
+            for attempt in range(3):
+                if attempt == 2:
+                    (source / "payload").write_text("Вторая версия")
+                builder = prefix + "-" + str(attempt)
+                builders.append(builder)
+                await docker(
+                    "buildx",
+                    "create",
+                    "--name",
+                    builder,
+                    "--driver",
+                    "docker-container",
+                    "--driver-opt",
+                    "memory=512m,memory-swap=512m,restart-policy=no",
+                )
+                manifest.write_text(
+                    json.dumps({"services": {"app": {"build": {"context": str(source)}}}})
+                )
+                with cache.build_cache(run=run, manifest=manifest):
+                    build = json.loads(manifest.read_text())["services"]["app"]["build"]
+                    command = [
+                        "docker",
+                        "buildx",
+                        "build",
+                        "--builder",
+                        builder,
+                        "--load",
+                        "--tag",
+                        image,
+                        "--progress",
+                        "plain",
+                    ]
+                    for key in ("cache_from", "cache_to"):
+                        for entry in build.get(key, []):
+                            command += ["--" + key.replace("_", "-"), entry]
+                    command.append(str(source))
+                    process = await asyncio.create_subprocess_exec(
+                        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                    )
+                    async with asyncio.timeout(180):
+                        out, err = await process.communicate()
+                    assert process.returncode == 0, (out + err).decode()[-2000:]
+                    logs.append((out + err).decode())
+                # Каждый экспорт — новое поколение: старые blobs не накапливаются.
+
+                cache_path = Path(
+                    build["cache_to"][0].split("dest=", 1)[1].split(",", 1)[0]
+                ).with_suffix("")
+                blobs = {entry.name for entry in (cache_path / "blobs/sha256").iterdir()}
+                pending = re.findall(
+                    r"sha256:([a-f0-9]{64})", (cache_path / "index.json").read_text()
+                )
+                reached = set()
+                while pending:
+                    digest = pending.pop()
+                    if digest in reached:
+                        continue
+                    reached.add(digest)
+                    try:
+                        pending += re.findall(
+                            r"sha256:([a-f0-9]{64})",
+                            (cache_path / "blobs/sha256" / digest).read_text(),
+                        )
+                    except (UnicodeError, FileNotFoundError):
+                        pass  # uncompressed digest из cache-config не является отдельным blob
+                assert not (blobs - reached)
+                identifiers.append(await docker("image", "inspect", "--format", "{{.Id}}", image))
+                await docker("buildx", "rm", "--force", builder)
+                builders.remove(builder)
+            assert identifiers[0] == identifiers[1]
+            assert identifiers[1] != identifiers[2]
+            assert "CACHED" in logs[1]
+            assert "importing cache manifest" in logs[1]
+        finally:
+            for builder in builders:
+                await docker("buildx", "rm", "--force", builder)
+            if (await docker("image", "ls", "-q", "--filter", f"reference={image}")).strip():
+                await docker("image", "rm", image)
+            leftover = (
+                await docker(
+                    "image", "ls", "-aq", "--filter", f"label=tracker.pool_cache_test={prefix}"
+                )
+            ).split()
+            if leftover:
+                await docker("image", "rm", *set(leftover))
+
+    async def test_manual_lifecycle(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+
+        monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+        monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
+        task_id = uuid.uuid4()
+        name = env.network_name(task_id)
+        try:
+            result = await run_environment_operation(task_id, "redis")
+            assert result.get("status") != "waiting_resources"
+            assert (
+                pool.read_json(pool.root() / "tickets.json")[str(task_id)]["kind"] == "environment"
+            )
+            await run_environment_operation(task_id)
+            assert str(task_id) not in pool.read_json(pool.root() / "tickets.json")
+            assert not (await docker("ps", "-aq", "--filter", f"name=^{name}-redis$"))
+        finally:
+            await asyncio.to_thread(env.cleanup_environment, task_id)
+            await admission.release(task_id)

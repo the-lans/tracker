@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
 import { useUpdateRepository } from "@/hooks/useRepositories";
 import { api } from "@/lib/apiClient";
@@ -68,6 +69,20 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     <div><Label htmlFor="check-files">Compose-файлы</Label>
       <Textarea id="check-files" value={files} onChange={(e) => setFiles(e.target.value)} />
       <p className="text-small text-text-3">Относительные пути, каждый с новой строки. Порядок учитывается.</p></div>
+    <div><Label htmlFor="check-pool-adapter">Переиспользование тестовых сервисов</Label>
+      <Select value={profile.shared_services === false ? "none" : profile.pool_adapter ?? "none"}
+        onValueChange={(value) => setProfile({ ...profile, shared_services: value !== "none",
+          pool_adapter: value === "none" ? null : value as TestProfile["pool_adapter"] })}>
+        <SelectTrigger id="check-pool-adapter"><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="none">Отдельное окружение Compose</SelectItem>
+          <SelectItem value="shop-service">Адаптер shop-service</SelectItem>
+          <SelectItem value="master-api">Адаптер master-api</SelectItem>
+          <SelectItem value="generic">Стандартные тестовые DSN Tracker</SelectItem>
+        </SelectContent>
+      </Select>
+      <p className="text-small text-text-3">Адаптер выбирается явно. Пользовательские адреса подключения и инициализация БД остаются в отдельном окружении.</p>
+    </div>
     <div><Label htmlFor="check-service">Сервис выполнения</Label>
       <Input id="check-service" value={profile.service} onChange={(e) => setProfile({ ...profile, service: e.target.value })} /></div>
     <div><Label htmlFor="check-workdir">Рабочая директория в контейнере</Label>

@@ -63,3 +63,13 @@ test("lint по умолчанию без зависимостей, при не�
     method: "PATCH", body: { test_profile: expect.objectContaining({ start_dependencies: { lint: true } }) },
   })));
 });
+
+test("адаптер пула включается только явным выбором", async ({ api }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  await user.click(screen.getByRole("combobox", { name: "Переиспользование тестовых сервисов" }));
+  await user.click(screen.getByRole("option", { name: "Адаптер shop-service" }));
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual(expect.objectContaining({
+    method: "PATCH", body: { test_profile: expect.objectContaining({ pool_adapter: "shop-service", shared_services: true }) },
+  })));
+});

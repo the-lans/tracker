@@ -151,7 +151,7 @@ class TestMigrations:
             if path.name not in previous_versions:
                 migrations.append(str(path.relative_to(root)))
                 path.unlink()
-        # Прежняя ORM не знает новое поле периода личной переписки.
+        # Прежняя ORM не знает новые поля переписки и бюджета тестов.
         model = root / "backend/db/models/settings.py"
         source = model.read_text()
         removed_lines: set[int] = set()
@@ -159,11 +159,17 @@ class TestMigrations:
             if (
                 isinstance(node, ast.AnnAssign)
                 and isinstance(node.target, ast.Name)
-                and node.target.id == "chat_direct_history_days"
+                and node.target.id
+                in {
+                    "chat_direct_history_days",
+                    "test_memory_budget_mb",
+                    "test_max_parallel_runs",
+                    "test_build_cache_ttl_hours",
+                }
             ):
                 assert node.end_lineno is not None
                 removed_lines.update(range(node.lineno, node.end_lineno + 1))
-        assert removed_lines, "В фикстуре не найдено ORM-поле миграции чатов"
+        assert removed_lines, "В фикстуре не найдены новые ORM-поля настроек"
         model.write_text(
             "".join(
                 line
@@ -247,6 +253,9 @@ class TestMigrations:
     async def main() -> None:
         async with async_session_factory() as session:
             settings = await get_system_settings(session)
+            assert not hasattr(settings, 'test_memory_budget_mb')
+            assert not hasattr(settings, 'test_max_parallel_runs')
+            assert not hasattr(settings, 'test_build_cache_ttl_hours')
             settings.jira_url = 'https://previous-version.example.com'
             await session.commit()
     asyncio.run(main())
@@ -271,5 +280,13 @@ class TestMigrations:
                     )
                     is False
                 )
+                assert (
+                    await connection.execute(
+                        text(
+                            "SELECT test_memory_budget_mb, test_max_parallel_runs, "
+                            "test_build_cache_ttl_hours FROM system_settings"
+                        )
+                    )
+                ).one() == (3072, 3, 24)
         finally:
             await engine.dispose()

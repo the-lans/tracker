@@ -42,6 +42,10 @@ _MAX_BACKUP_FIELD_LENGTH = 255
 
 
 class SystemSettingsBody(BaseModel):
+    test_memory_budget_mb: int = Field(default=3072, ge=1024, le=1048576)
+    test_max_parallel_runs: int = Field(default=3, ge=1, le=3)
+    test_build_cache_ttl_hours: int = Field(default=24, ge=1, le=8760)
+
     agent_activity_limit_mb: int = Field(
         default=DEFAULT_AGENT_ACTIVITY_LIMIT_MB,
         ge=MIN_AGENT_ACTIVITY_LIMIT_MB,

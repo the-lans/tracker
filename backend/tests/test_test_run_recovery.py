@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.repositories import Repository
 from db.models.tasks import Task
-from services import test_runs
+from services import test_admission, test_runs
 from services.test_run_metrics import TestRunMonitor
 from services.test_run_recovery import transient_infrastructure_error
 from tests.test_plan_mode import _non_closing_session_factory
@@ -25,6 +25,20 @@ from tests.test_test_runs import configured_task as configured_task
 
 
 class TestRunRecovery:
+    @pytest.fixture(autouse=True)
+    def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
+        monkeypatch.setattr(
+            test_admission,
+            "acquire",
+            AsyncMock(
+                return_value=(
+                    {"slot": 0, "memory": 768 * 1024 * 1024, "stage": "run"},
+                    None,
+                )
+            ),
+        )
+
     @pytest.mark.parametrize(
         ("error", "code", "transient"),
         [
@@ -389,3 +403,65 @@ class TestRunRecovery:
             if not old.done():
                 old.cancel()
             await asyncio.gather(old, return_exceptions=True)
+
+
+async def test_resource_wait_never_publishes_false_terminal_result(
+    configured_task: tuple[Task, Repository],
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from db.models.test_runs import TestRun
+    from tasks.test_runs import execute_test_run
+
+    task, repository = configured_task
+    run = await test_runs.create_run(
+        db=db_session,
+        task=task,
+        repository_id=repository.id,
+        check="unit",
+        source="manual",
+        idempotency_key=uuid.uuid4(),
+    )
+    monkeypatch.setattr(
+        test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+    )
+    monkeypatch.setattr(test_runs, "run_directory", lambda *_: tmp_path)
+    monkeypatch.setattr(
+        test_admission,
+        "acquire",
+        AsyncMock(return_value=({"slot": 0, "memory": 2048 * 1024**2}, None)),
+    )
+    monkeypatch.setattr(
+        test_runs, "prepare", AsyncMock(side_effect=test_admission.ResourceWait("Ожидание памяти"))
+    )
+    monkeypatch.setattr(test_runs, "save_reports", AsyncMock(return_value=[]))
+    monkeypatch.setattr(test_runs, "docker_command", AsyncMock(return_value=""))
+    dispatch = Mock()
+    monkeypatch.setattr(execute_test_run, "apply_async", dispatch)
+    original_update = test_runs.update_run
+    statuses = []
+
+    async def update(run_id: uuid.UUID, **values: Any) -> None:
+        if "heartbeat_at" in values and "status" not in values:
+            return
+        if "status" in values:
+            statuses.append(values["status"])
+        await original_update(run_id, **values)
+
+    async def cleanup(run_id: uuid.UUID, **kwargs: Any) -> None:
+        current = await db_session.get(TestRun, run_id)
+        assert current is not None
+        await original_update(
+            run_id,
+            cleanup_status="done",
+            profile={**current.profile, "test_environment_cleaned": True},
+        )
+
+    monkeypatch.setattr(test_runs, "update_run", update)
+    monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
+    await test_runs.execute_run(run.id)
+    await db_session.refresh(run)
+    assert run.status == "queued"
+    assert "ci_error" not in statuses and "failed" not in statuses
+    dispatch.assert_called_once()

@@ -1035,6 +1035,9 @@ export interface ActiveCeleryTask {
 
 /** Раздел 15.5: значения по умолчанию для новых нод. */
 export interface SystemSettings {
+  test_memory_budget_mb: number;
+  test_max_parallel_runs: number;
+  test_build_cache_ttl_hours: number;
   agent_activity_limit_mb: number;
   chat_direct_history_days: number;
   chat_hidden_direct_retention_days: number;
@@ -1141,6 +1144,9 @@ export interface ApiErrorBody {
 
 
 export interface TestProfile {
+  pool_adapter?: "shop-service" | "master-api" | "generic" | null;
+  shared_services?: boolean;
+  memory_reservation_mb?: number;
   start_dependencies?: Record<string, boolean>;
   failure_exit_codes?: Record<string, number[]>;
   working_directory?: string | null;
@@ -1174,6 +1180,7 @@ export interface ContainerResources {
 }
 
 export interface RunResources {
+  wait_reason?: string | null;
   measured_at: string | null;
   containers: ContainerResources[];
   collection_error: string | null;

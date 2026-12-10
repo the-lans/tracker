@@ -89,6 +89,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
           href={`/api/tasks/${taskId}/artifacts/${run.log_artifact.split("/").map(encodeURIComponent).join("/")}`}>
           Скачать полный журнал
         </a>}
+        {run.resource_usage?.wait_reason && <p role="status" className="text-small text-text-3">{run.resource_usage.wait_reason}</p>}
         <TestRunResources resources={run.resource_usage} taskId={taskId} runId={run.id} />
         <TestRunLogs taskId={taskId} runId={run.id} />
         {run.report_files.length > 0 && <div className="flex flex-wrap gap-3 text-small">

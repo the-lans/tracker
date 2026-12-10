@@ -63,6 +63,12 @@ function SettingsFieldset({ legend, children }: { legend: string; children: Reac
 function SettingsForm({ initial }: { initial: SystemSettings }) {
   const [values, setValues] = useState(initial);
   const update = useUpdateSystemSettings();
+  const [testMemory, setTestMemory] = useState(String(initial.test_memory_budget_mb ?? 3072));
+  const [testParallel, setTestParallel] = useState(String(initial.test_max_parallel_runs ?? 3));
+  const [testCache, setTestCache] = useState(String(initial.test_build_cache_ttl_hours ?? 24));
+  const testMemoryValue = parseIntegerInRange(testMemory, 1024, 1048576);
+  const testParallelValue = parseIntegerInRange(testParallel, 1, 3);
+  const testCacheValue = parseIntegerInRange(testCache, 1, 8760);
   const [activityDraft, setActivityDraft] = useState(String(initial.agent_activity_limit_mb ?? 512));
   const activityLimit = parseIntegerInRange(activityDraft, 1, 1048576);
   const nightWindowEmpty =
@@ -92,9 +98,13 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
+    if (!testMemoryValue.valid || !testParallelValue.valid || !testCacheValue.valid) return;
     if (!activityLimit.valid || !appLogsDays.valid || !weekThreshold.valid || !compactMin.valid || !historyDays.valid || !directDays.valid || !threadDays.valid) return;
     update.mutate({
       ...values,
+      test_memory_budget_mb: testMemoryValue.value,
+      test_max_parallel_runs: testParallelValue.value,
+      test_build_cache_ttl_hours: testCacheValue.value,
       agent_activity_limit_mb: activityLimit.value,
       app_logs_retention_days: appLogsDays.value,
       chat_direct_history_days: historyDays.value,
@@ -113,6 +123,17 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
 
   return (
     <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+      <SettingsFieldset legend="Тестовые прогоны">
+        <IntegerSettingField id="test-memory" label="Общий бюджет тестов, МиБ" draft={testMemory}
+          parsed={testMemoryValue} min={1024} max={1048576} onChange={setTestMemory}
+          hint="3072 МиБ = 3 ГиБ. Учитываются приложения, общие тестовые БД, Redis, сборки и резерв исполнителя. Новые запуски ждут, если памяти недостаточно." />
+        <IntegerSettingField id="test-parallel" label="Максимум параллельных прогонов" draft={testParallel}
+          parsed={testParallelValue} min={1} max={3} onChange={setTestParallel}
+          hint="Фактическая параллельность зависит от свободной памяти. Работающие проверки не прерываются при уменьшении бюджета." />
+        <IntegerSettingField id="test-cache" label="Хранение неиспользуемого кэша сборок, ч" draft={testCache}
+          parsed={testCacheValue} min={1} max={8760} onChange={setTestCache}
+          hint="По умолчанию 24 часа. Кэш активной сборки не удаляется." />
+      </SettingsFieldset>
       {NUMERIC_FIELDS.map(({ field, label }) => (
         <div key={field}>
           <Label htmlFor={field}>{label}</Label>
@@ -186,6 +207,7 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
         <Button
           type="submit"
           disabled={
+            !testMemoryValue.valid || !testParallelValue.valid || !testCacheValue.valid ||
             update.isPending ||
             nightWindowEmpty ||
             !activityLimit.valid ||
