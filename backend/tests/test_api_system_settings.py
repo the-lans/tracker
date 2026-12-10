@@ -17,6 +17,9 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 _SETTINGS = {
+    "test_memory_budget_mb": 3072,
+    "test_max_parallel_runs": 3,
+    "test_build_cache_ttl_hours": 24,
     "agent_activity_limit_mb": 512,
     "chat_direct_history_days": 15,
     "default_timeout_seconds": 900,
@@ -53,6 +56,10 @@ class TestSystemSettings:
     @pytest.mark.parametrize(
         ("field", "value"),
         [
+            ("test_memory_budget_mb", 0),
+            ("test_max_parallel_runs", 4),
+            ("test_max_parallel_runs", 0),
+            ("test_build_cache_ttl_hours", 0),
             ("default_timeout_seconds", 0),
             ("default_max_retries", 11),
             ("default_retry_base_delay_seconds", -1),

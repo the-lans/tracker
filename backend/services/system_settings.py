@@ -66,6 +66,9 @@ class SystemSettingsValues:
     llm_switch_threshold_week_pct: int
     # Раздел 19.7: короче этого контекст при смене аккаунта не сжимается.
     llm_compact_min_context_chars: int
+    test_memory_budget_mb: int = 3072
+    test_max_parallel_runs: int = 3
+    test_build_cache_ttl_hours: int = 24
     agent_activity_limit_mb: int = DEFAULT_AGENT_ACTIVITY_LIMIT_MB
     chat_direct_history_days: int = DEFAULT_CHAT_DIRECT_HISTORY_DAYS
     chat_hidden_direct_retention_days: int = DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS
@@ -115,6 +118,9 @@ async def update_system_settings(
     settings.default_timeout_seconds = values.default_timeout_seconds
     settings.default_max_retries = values.default_max_retries
     settings.default_retry_base_delay_seconds = values.default_retry_base_delay_seconds
+    settings.test_memory_budget_mb = values.test_memory_budget_mb
+    settings.test_max_parallel_runs = values.test_max_parallel_runs
+    settings.test_build_cache_ttl_hours = values.test_build_cache_ttl_hours
     settings.agent_activity_limit_mb = values.agent_activity_limit_mb
     settings.app_logs_retention_days = values.app_logs_retention_days
     settings.chat_direct_history_days = values.chat_direct_history_days

@@ -322,6 +322,9 @@ export function makeBackupRun(overrides: Partial<BackupRun> = {}): BackupRun {
 /** Настройки бэкапа в S3: всё заполнено, секреты сохранены, запусков ещё не было. */
 export function makeSystemSettings(overrides: Partial<SystemSettings> = {}): SystemSettings {
   return {
+    test_memory_budget_mb: 3072,
+    test_max_parallel_runs: 3,
+    test_build_cache_ttl_hours: 24,
     default_timeout_seconds: 900,
     default_max_retries: 2,
     default_retry_base_delay_seconds: 10,

@@ -31,7 +31,7 @@ async def _execute(run_id: uuid.UUID) -> None:
             return
         async with async_session_factory() as db:
             current = await db.get(TestRun, run_id)
-            if current is not None and current.status == "awaiting_limit":
+            if current is not None and current.status in {"awaiting_limit", "queued"}:
                 delay = (
                     max(
                         (current.next_attempt_at - datetime.now(UTC)).total_seconds(),

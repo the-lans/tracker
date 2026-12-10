@@ -14,6 +14,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from services.test_service_pool import LABEL, lease_path, pool_name, read_json
+
 DockerCommand = Callable[..., Awaitable[str]]
 SAMPLE_INTERVAL_SECONDS = 5
 COMMAND_TIMEOUT_SECONDS = 8
@@ -61,6 +63,8 @@ class ContainerResources(BaseModel):
 
 
 class RunResources(BaseModel):
+    wait_reason: str | None = None
+
     measured_at: datetime | None = None
     containers: list[ContainerResources] = Field(default_factory=list)
     collection_error: str | None = None
@@ -119,7 +123,23 @@ class TestRunMonitor:
             "ps", "-aq", "--filter", f"label=tracker.test_run={self.run_id}"
         )
         builder = await self.command("ps", "-aq", "--filter", f"name=^/{self.builder_name}$")
-        return list(dict.fromkeys((listing + " " + builder).split()))[:MAX_CONTAINERS]
+
+        pooled = ""
+        lease = lease_path(self.run_id)
+        if lease.exists():
+            state = read_json(lease)
+            roles = state.get("roles", [])
+            for role in roles:
+                role = f"redis-{state['slot']}" if role == "redis" else role
+                pooled += " " + await self.command(
+                    "ps",
+                    "-aq",
+                    "--filter",
+                    f"label={LABEL}={pool_name()}",
+                    "--filter",
+                    f"name=^{pool_name()}-{role}$",
+                )
+        return list(dict.fromkeys((listing + " " + builder + pooled).split()))[:MAX_CONTAINERS]
 
     async def _sample(self) -> None:
         identifiers = await self._container_ids()

@@ -107,6 +107,7 @@ async def create_command_run(
     if request.timeout_seconds is not None:
         profile.timeout_seconds = request.timeout_seconds
     if not configured:
+        profile.pool_adapter = "generic"
         profile.environment = connection_environment(request.services)
     snapshot = TestExecutionProfile(
         **profile.model_dump(),

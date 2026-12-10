@@ -348,6 +348,15 @@ class TestComposeIsolation:
 
 
 class TestAgentChecks:
+    @pytest.fixture(autouse=True)
+    def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr(
+            "services.test_admission.acquire", AsyncMock(return_value=({"slot": 0}, None))
+        )
+        monkeypatch.setattr("services.test_admission.release", AsyncMock())
+
     async def test_cancel_holds_environment_lock(
         self,
         configured_task: tuple[Task, Repository],
@@ -706,6 +715,20 @@ class TestBuildOptionsIsolation:
 
 
 class TestCiSessionAccount:
+    @pytest.fixture(autouse=True)
+    def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
+        monkeypatch.setattr(
+            test_runs.test_admission,
+            "acquire",
+            AsyncMock(
+                return_value=(
+                    {"slot": 0, "memory": 768 * 1024 * 1024, "stage": "run"},
+                    None,
+                )
+            ),
+        )
+
     @pytest.mark.parametrize("final_status", ["passed", "failed", "ci_error"])
     @pytest.mark.parametrize("summary_fails", [False, True, "cancel"])
     @pytest.mark.parametrize("wait_for_limit", [False, True])
@@ -1055,6 +1078,20 @@ class TestCiSessionAccount:
 
 
 class TestExecutionDiagnostics:
+    @pytest.fixture(autouse=True)
+    def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
+        monkeypatch.setattr(
+            test_runs.test_admission,
+            "acquire",
+            AsyncMock(
+                return_value=(
+                    {"slot": 0, "memory": 768 * 1024 * 1024, "stage": "run"},
+                    None,
+                )
+            ),
+        )
+
     @pytest.mark.parametrize(
         ("failure", "expected_status", "reason"),
         [
@@ -1214,6 +1251,20 @@ class TestNewRunArtifacts:
 
 
 class TestDependencyResourceDiagnostics:
+    @pytest.fixture(autouse=True)
+    def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
+        monkeypatch.setattr(
+            test_runs.test_admission,
+            "acquire",
+            AsyncMock(
+                return_value=(
+                    {"slot": 0, "memory": 768 * 1024 * 1024, "stage": "run"},
+                    None,
+                )
+            ),
+        )
+
     async def test_preparation_oom(
         self,
         configured_task: tuple[Task, Repository],
@@ -1332,6 +1383,20 @@ class TestResourceApi:
 
 
 class TestMetricFailureIsolation:
+    @pytest.fixture(autouse=True)
+    def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
+        monkeypatch.setattr(
+            test_runs.test_admission,
+            "acquire",
+            AsyncMock(
+                return_value=(
+                    {"slot": 0, "memory": 768 * 1024 * 1024, "stage": "run"},
+                    None,
+                )
+            ),
+        )
+
     async def test_result_and_cleanup(
         self,
         configured_task: tuple[Task, Repository],
