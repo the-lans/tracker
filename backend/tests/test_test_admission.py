@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from services import session_test_environment as environment
 from services import session_test_environment_worker as worker
 from services import test_admission as admission
 from services import test_agent, test_runs
@@ -46,7 +47,8 @@ class TestAdmission:
         tickets = [ticket for ticket, _ in answers if ticket]
         assert len(tickets) == 3
         assert {t["slot"] for t in tickets} == {0, 1, 2}
-        assert "слота" in answers[-1][1]
+        reason = answers[-1][1]
+        assert reason is not None and "слота" in reason
 
     async def test_memory_limit(self, isolated: None) -> None:
         docker = AsyncMock()
@@ -59,7 +61,7 @@ class TestAdmission:
         ticket, reason = await admission.acquire(
             docker, uuid.uuid4(), PROFILE, build=False, limits=limits
         )
-        assert ticket is None and "памяти" in reason
+        assert ticket is None and reason is not None and "памяти" in reason
 
     async def test_persistent_reservation(self, isolated: None) -> None:
         run = uuid.uuid4()
@@ -84,7 +86,7 @@ class TestAdmission:
         second, reason = await admission.acquire(
             docker, uuid.uuid4(), PROFILE, build=True, limits=admission.Policy()
         )
-        assert second is None and "памяти" in reason
+        assert second is None and reason is not None and "памяти" in reason
 
     async def test_memory_growth(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
         run = uuid.uuid4()
@@ -111,7 +113,7 @@ class TestAdmission:
         ticket, reason = await admission.acquire(
             docker, uuid.uuid4(), PROFILE, build=False, limits=admission.Policy()
         )
-        assert ticket is None and "памяти" in reason
+        assert ticket is None and reason is not None and "памяти" in reason
 
     async def test_budget_reduction(self, isolated: None) -> None:
         run = uuid.uuid4()
@@ -141,7 +143,7 @@ class TestAdmission:
         ticket, reason = await admission.acquire(
             AsyncMock(), uuid.uuid4(), PROFILE, build=False, limits=admission.Policy()
         )
-        assert ticket is None and "сервере" in reason
+        assert ticket is None and reason is not None and "сервере" in reason
 
     async def test_deferred_worker(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
 
@@ -164,6 +166,7 @@ class TestAdmission:
         dispatch = Mock()
         monkeypatch.setattr(execute_test_run, "apply_async", dispatch)
         assert await test_runs._execute_attempt(run.id) is None
+        assert update.await_args is not None
         assert update.await_args.kwargs["resource_usage"]["wait_reason"] == "Ожидание памяти"
         dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)
 
@@ -203,7 +206,8 @@ class TestAdmission:
             for _ in range(3)
         ]
         assert sum(ticket is not None for ticket, _ in answers) == 1
-        assert "памяти" in answers[1][1]
+        reason = answers[1][1]
+        assert reason is not None and "памяти" in reason
 
     async def test_deferred_retry(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
 
@@ -248,7 +252,7 @@ class TestAdmission:
 
         monkeypatch.setattr(admission, "acquire", AsyncMock(return_value=(None, "Ожидание памяти")))
         prepare = AsyncMock()
-        monkeypatch.setattr(worker.environment, "prepare_environment", prepare)
+        monkeypatch.setattr(environment, "prepare_environment", prepare)
         result = await worker.run_environment_operation(uuid.uuid4(), "mysql,redis")
         assert result["status"] == "waiting_resources"
         prepare.assert_not_called()
@@ -290,12 +294,12 @@ class TestAdmission:
         release = AsyncMock()
         monkeypatch.setattr(admission, "release", release)
 
-        def fail(*args, **kwargs):
-            raise worker.environment.EnvironmentError("сбой подготовки")
+        def fail(*args: object, **kwargs: object) -> None:
+            raise environment.EnvironmentError("сбой подготовки")
 
-        monkeypatch.setattr(worker.environment, "prepare_environment", fail)
-        monkeypatch.setattr(worker.environment, "inspect_owned", lambda *args: None)
+        monkeypatch.setattr(environment, "prepare_environment", fail)
+        monkeypatch.setattr(environment, "inspect_owned", lambda *args: None)
         run = uuid.uuid4()
-        with pytest.raises(worker.environment.EnvironmentError):
+        with pytest.raises(environment.EnvironmentError):
             await worker.run_environment_operation(run, "redis")
         release.assert_awaited_once_with(run)

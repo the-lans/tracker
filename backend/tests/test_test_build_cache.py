@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from db.models.test_runs import TestRun as Run
 from services import system_settings
 from services import test_build_cache as cache
 
@@ -20,7 +21,7 @@ class TestBuildCache:
     def test_shared_cache(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(cache, "resolve_repos_root", lambda: tmp_path)
         repo = uuid.uuid4()
-        run = SimpleNamespace(task_id=uuid.uuid4(), repository_id=repo)
+        run = Run(task_id=uuid.uuid4(), repository_id=repo)
         manifest = tmp_path / "compose.json"
 
         def reset() -> None:
@@ -42,7 +43,7 @@ class TestBuildCache:
     def test_busy_cache(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(cache, "resolve_repos_root", lambda: tmp_path)
         repo = uuid.uuid4()
-        run = SimpleNamespace(task_id=uuid.uuid4(), repository_id=repo)
+        run = Run(task_id=uuid.uuid4(), repository_id=repo)
         manifest = tmp_path / "compose.json"
         original = '{"services":{"app":{"build":{"context":"source"}}}}'
         manifest.write_text(original)

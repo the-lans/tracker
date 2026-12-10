@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.repositories import Repository
 from db.models.tasks import Task
-from services import test_runs
+from services import test_admission, test_runs
 from services.test_run_metrics import TestRunMonitor
 from services.test_run_recovery import transient_infrastructure_error
 from tests.test_plan_mode import _non_closing_session_factory
@@ -29,7 +29,7 @@ class TestRunRecovery:
     def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
         monkeypatch.setattr(
-            test_runs.test_admission,
+            test_admission,
             "acquire",
             AsyncMock(
                 return_value=(
@@ -406,10 +406,12 @@ class TestRunRecovery:
 
 
 async def test_resource_wait_never_publishes_false_terminal_result(
-    configured_task, db_session, monkeypatch, tmp_path
-):
+    configured_task: tuple[Task, Repository],
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     from db.models.test_runs import TestRun
-    from services import test_admission
     from tasks.test_runs import execute_test_run
 
     task, repository = configured_task
@@ -440,15 +442,16 @@ async def test_resource_wait_never_publishes_false_terminal_result(
     original_update = test_runs.update_run
     statuses = []
 
-    async def update(run_id, **values):
+    async def update(run_id: uuid.UUID, **values: Any) -> None:
         if "heartbeat_at" in values and "status" not in values:
             return
         if "status" in values:
             statuses.append(values["status"])
         await original_update(run_id, **values)
 
-    async def cleanup(run_id, **kwargs):
+    async def cleanup(run_id: uuid.UUID, **kwargs: Any) -> None:
         current = await db_session.get(TestRun, run_id)
+        assert current is not None
         await original_update(
             run_id,
             cleanup_status="done",

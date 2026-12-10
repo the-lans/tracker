@@ -12,7 +12,6 @@ import os
 import re
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -184,7 +183,7 @@ class TestLivePool:
             # Сбой очистки не теряет журнал; следующий исполнитель может продолжить.
             original_sql = pool.sql
 
-            async def fail_once(*args):
+            async def fail_once(*args: object) -> str:
                 raise RuntimeError("Искусственный временный сбой SQL")
 
             with monkeypatch.context() as patch:
@@ -396,6 +395,7 @@ class TestLivePool:
                 await process
                 async with factory() as db:
                     result = await db.get(Run, run.id)
+                    assert result is not None
                     assert result.status == expected, (result.status, result.error)
                     assert result.cleanup_status == "done", result.cleanup_error
             assert not list(pool.root().glob("run-*.json"))
@@ -455,7 +455,7 @@ class TestLivePool:
         )
         (source / "payload").write_text("Первая версия")
         manifest = tmp_path / "compose.json"
-        run = SimpleNamespace(task_id=uuid.uuid4(), repository_id=uuid.uuid4())
+        run = Run(task_id=uuid.uuid4(), repository_id=uuid.uuid4())
         builders = []
         try:
             identifiers = []

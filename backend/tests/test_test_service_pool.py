@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,7 +27,7 @@ class TestServicePool:
         run = uuid.uuid4()
         calls = []
 
-        async def sql(docker, role, statement):
+        async def sql(docker: pool.Docker, role: str, statement: str) -> str:
             assert pool.lease_path(run).is_file()
             calls.append(statement)
             return ""
@@ -163,7 +164,7 @@ class TestPoolConcurrency:
         commands: list[tuple[str, ...]] = []
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def owned(docker: pool.Docker, kind: str, name: str) -> dict | None:
+        async def owned(docker: pool.Docker, kind: str, name: str) -> dict[str, Any] | None:
             return {"State": {"Running": True}} if name in created else None
 
         async def docker(*args: str) -> str:

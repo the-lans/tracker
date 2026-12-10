@@ -24,7 +24,7 @@ from db.models.enums import RepositoryRole
 from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
-from services import session_test_environment, test_agent, test_runs
+from services import session_test_environment, test_admission, test_agent, test_runs
 from services.ci_turn_gate import reservation_key, reservations
 from services.errors import ConflictError, ValidationError
 from services.test_profile import detect_directory
@@ -719,7 +719,7 @@ class TestCiSessionAccount:
     def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
         monkeypatch.setattr(
-            test_runs.test_admission,
+            test_admission,
             "acquire",
             AsyncMock(
                 return_value=(
@@ -1082,7 +1082,7 @@ class TestExecutionDiagnostics:
     def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
         monkeypatch.setattr(
-            test_runs.test_admission,
+            test_admission,
             "acquire",
             AsyncMock(
                 return_value=(
@@ -1255,7 +1255,7 @@ class TestDependencyResourceDiagnostics:
     def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
         monkeypatch.setattr(
-            test_runs.test_admission,
+            test_admission,
             "acquire",
             AsyncMock(
                 return_value=(
@@ -1387,7 +1387,7 @@ class TestMetricFailureIsolation:
     def admitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Эти сценарии проверяют итог/диагностику, допуск проверяется отдельно.
         monkeypatch.setattr(
-            test_runs.test_admission,
+            test_admission,
             "acquire",
             AsyncMock(
                 return_value=(
