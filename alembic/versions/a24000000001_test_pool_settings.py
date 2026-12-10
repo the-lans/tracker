@@ -8,6 +8,7 @@ revision = "a24000000001"
 down_revision = "acc120609004"
 branch_labels = None
 depends_on = None
+backward_compatible = True
 
 
 def upgrade() -> None:
