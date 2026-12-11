@@ -254,16 +254,7 @@ async def protected_references(db: AsyncSession) -> set[str]:
                 references.update(SERVICES[name]["image"] for name in execution.services)
                 continue
             profile = TestProfile.model_validate(
-                execution.model_dump(
-                    exclude={
-                        "runner_image",
-                        "services",
-                        "command_request",
-                        "infrastructure_attempts",
-                        "test_environment_cleaned",
-                        "infrastructure_retry_pending",
-                    }
-                )
+                execution.model_dump(include=set(TestProfile.model_fields))
             )
             directory = run_directory(task, run.id)
             manifest = inside(directory, "compose.json")

@@ -510,7 +510,14 @@ class TestActiveRunProtection:
             idempotency_key=uuid.uuid4(),
             check="unit",
             source="manual",
-            profile=profile.model_dump(),
+            profile={
+                **profile.model_dump(),
+                "memory_history": {
+                    "estimates": {
+                        "run": {"memory": 512 * 1024**2, "source": "history", "samples": 3}
+                    }
+                },
+            },
             repository_name=repository.name,
         )
         db_session.add(run)
