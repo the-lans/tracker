@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -181,7 +181,8 @@ class TestConversationSearch:
 
 class TestSearchWindows:
     @pytest.mark.parametrize("capped_pages", [False, True])
-    async def test_large_archive(self, capped_pages: bool) -> None:
+    @pytest.mark.parametrize("window_days", [None, 3, 5])
+    async def test_large_archive(self, capped_pages: bool, window_days: int | None) -> None:
         rows: list[dict[str, Any]] = [
             {
                 "ts": str(datetime(2026, 11, 20 + i // 6000, tzinfo=UTC).timestamp() + i),
@@ -227,7 +228,13 @@ class TestSearchWindows:
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             client = SlackClient(token="test-token", http_client=http)
-            found = await client.search_messages(query="in:general", after_date="2026-11-19")
+            if window_days is None:
+                found = await client.search_messages(query="in:general", after_date="2026-11-19")
+            else:
+                after = date(2026, 11, 19)
+                found = await client._search_window(
+                    query="in:general", after=after, before=after + timedelta(days=window_days)
+                )
         assert len(found) == len({row["ts"] for row in found}) == 10001
         assert {row["ts"] for row in found} == {row["ts"] for row in rows}
         assert max(pages) <= 100

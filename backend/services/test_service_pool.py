@@ -21,6 +21,7 @@ from typing import Any
 
 from services.errors import ValidationError
 from services.task_workspace import resolve_repos_root
+from services.test_resources import memory_bytes
 
 Docker = Callable[..., Awaitable[str]]
 PRIVATE_DIRECTORY_MODE = 0o700
@@ -30,6 +31,8 @@ READINESS_ATTEMPTS = 90
 READINESS_RETRY_SECONDS = 1
 CLEANUP_TIMEOUT_SECONDS = 180
 LOCK_RETRY_SECONDS = 0.05
+PERSISTENT_SERVICES = ("postgres", "mysql", "redis-0", "redis-1", "redis-2")
+POOL_READY_TIMEOUT_SECONDS = 300
 
 LABEL = "tracker.test_pool"
 IMAGES = {"postgres": "postgres:16-alpine", "mysql": "mysql:8.0", "redis": "redis:7-alpine"}
@@ -112,6 +115,12 @@ async def owned(docker: Docker, kind: str, name: str) -> dict[str, Any] | None:
     if (labels or {}).get(LABEL) != pool_name():
         raise ValidationError("Имя тестового ресурса занято чужим окружением")
     return info
+
+
+async def ensure_persistent_services(docker: Docker) -> None:
+    """Весь постоянный пул готов до приёма прогонов; данные активных слотов сохраняются."""
+    async with asyncio.timeout(POOL_READY_TIMEOUT_SECONDS):
+        await ensure_services(docker, list(PERSISTENT_SERVICES))
 
 
 async def ensure_services(docker: Docker, roles: list[str]) -> None:
@@ -198,6 +207,11 @@ async def _ensure_service(*, docker: Docker, key: str, name: str, auth: dict[str
         await docker(*args)
     elif not info["State"]["Running"]:
         await docker("start", container)
+    if info is not None and "HostConfig" in info:
+        total = memory_bytes(MEMORY[role])
+        config = info["HostConfig"]
+        if config.get("Memory") != total or config.get("MemorySwap") != total:
+            await docker("update", "--memory", str(total), "--memory-swap", str(total), container)
     await _wait_ready(docker=docker, key=key, role=role, container=container, auth=auth)
     with state_lock():
         ready = read_json(root() / "ready.json")

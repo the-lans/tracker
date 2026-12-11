@@ -124,9 +124,9 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
   return (
     <form onSubmit={handleSubmit} className="flex flex-col gap-3">
       <SettingsFieldset legend="Тестовые прогоны">
-        <IntegerSettingField id="test-memory" label="Общий бюджет тестов, МиБ" draft={testMemory}
+        <IntegerSettingField id="test-memory" label="Бюджет допуска тестов: RAM + swap, МиБ" draft={testMemory}
           parsed={testMemoryValue} min={1024} max={1048576} onChange={setTestMemory}
-          hint="3072 МиБ = 3 ГиБ. Учитываются приложения, общие тестовые БД, Redis, сборки и резерв исполнителя. Новые запуски ждут, если памяти недостаточно." />
+          hint="3072 МиБ = 3 ГиБ RAM + swap. Учитываются приложения, БД, Redis, сборки и исполнитель. Бюджет управляет допуском новых прогонов, а не ограничивает память работающего приложения." />
         <IntegerSettingField id="test-parallel" label="Максимум параллельных прогонов" draft={testParallel}
           parsed={testParallelValue} min={1} max={3} onChange={setTestParallel}
           hint="Фактическая параллельность зависит от свободной памяти. Работающие проверки не прерываются при уменьшении бюджета." />

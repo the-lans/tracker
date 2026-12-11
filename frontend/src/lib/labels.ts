@@ -331,6 +331,7 @@ export const TEST_TERMINATION_REASON_LABEL: Record<string, string> = {
   signal: "Процесс получил сигнал; источник неизвестен",
   executor_cancelled: "Исполнитель проверки прерван",
   executor_error: "Сбой исполнителя проверки",
+  builder_cleanup_error: "Сборка завершена; сбой очистки сборщика BuildKit",
   worker_lost: "Потеряна связь с воркером",
   infrastructure_unavailable: "Временный сбой связи с исполнителем",
   agent_signal: "CI-агент получил сигнал; источник неизвестен",

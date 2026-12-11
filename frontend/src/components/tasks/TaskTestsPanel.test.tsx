@@ -89,7 +89,7 @@ test("диагностика контейнера остаётся доступ�
   expect(summary.parentElement).not.toHaveAttribute("open");
   await user.click(summary);
   expect(screen.getByText("OOM: нехватка памяти")).toBeInTheDocument();
-  expect(screen.getByText(/250.0 МБ/)).toBeInTheDocument();
+  expect(screen.getByText(/250.0 МиБ/)).toBeInTheDocument();
   expect(screen.getByText(/CPU 100% = одно ядро/)).toBeInTheDocument();
   await user.click(screen.getByText(/Диагностика: master_db/));
   expect(screen.getByText("Unable to start server")).toBeVisible();

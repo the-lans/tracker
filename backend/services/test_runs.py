@@ -29,7 +29,7 @@ from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
-from services import test_admission, test_service_pool
+from services import test_admission, test_memory_history, test_service_pool
 from services.ci_log_files import LogWriter, log_relative
 from services.ci_log_files import redact as redact
 from services.ci_turn_gate import gate_key, request_key, reservation_key
@@ -56,7 +56,7 @@ from services.test_resources import (
     memory_bytes,
 )
 from services.test_run_lock import execution_lock
-from services.test_run_metrics import SAMPLE_INTERVAL_SECONDS, TestRunMonitor
+from services.test_run_metrics import SAMPLE_INTERVAL_SECONDS, TestRunMonitor, diagnose_result
 from services.test_run_recovery import (
     INFRA_RETRY_DELAY_SECONDS,
     MAX_INFRA_RETRIES,
@@ -859,6 +859,14 @@ async def prepare(executor: ComposeExecutor) -> None:
         # Поток копирования должен закончить запись до удаления снимка.
         await copying
         raise
+    if executor.resource_monitor is not None and run.profile.get("memory_history"):
+        keys = await asyncio.to_thread(
+            test_memory_history.configuration_keys, run.profile, snapshot, run.check
+        )
+        executor.resource_monitor.snapshot.memory_history = {
+            **executor.resource_monitor.snapshot.memory_history,
+            "keys": keys,
+        }
     example = inside(snapshot, ".env.example")
     env_file = snapshot / ".env"
     variables = "\n".join(
@@ -954,9 +962,6 @@ async def prepare(executor: ComposeExecutor) -> None:
             run.profile = {
                 **run.profile,
                 "shared_services": False,
-                "memory_reservation_mb": max(
-                    profile.memory_reservation_mb, legacy_budget.memory // (1024 * 1024)
-                ),
             }
             await update_run(run.id, profile=run.profile)
     if ticket:
@@ -966,6 +971,7 @@ async def prepare(executor: ComposeExecutor) -> None:
             pids=budget.pids,
         )
     explicit_memory = {}
+    explicit_swap = {}
     for key, service in config["services"].items():
         configured = service.get("deploy", {}).get("resources", {}).get("limits", {})
         limits = [
@@ -975,6 +981,9 @@ async def prepare(executor: ComposeExecutor) -> None:
         ]
         if limits:
             explicit_memory[key] = min(limits)
+        combined = service.get("memswap_limit")
+        if combined not in (None, 0, -1):
+            explicit_swap[key] = memory_bytes(combined)
     config = await isolated_config(
         config,
         snapshot=snapshot,
@@ -1001,6 +1010,8 @@ async def prepare(executor: ComposeExecutor) -> None:
     manifest.write_text(json.dumps(config))
     if any(service.get("build") for service in config["services"].values()):
         await build_test_images(executor)
+        if executor.resource_monitor is not None:
+            executor.resource_monitor.set_phase("preparation")
         # run не поддерживает --no-build. Исключаем неявную сборку самим манифестом.
         for service in config["services"].values():
             if service.pop("build", None):
@@ -1028,13 +1039,15 @@ async def prepare(executor: ComposeExecutor) -> None:
         )
     if ticket:
         available = await test_admission.runtime(docker_command, run.id, run.profile)
-        # Приложение может расти в пределах свободного бюджета, а не только оценки.
+        # Оценка используется только для допуска, память приложения не ограничивается.
         for key, service in config["services"].items():
             service.pop("mem_limit", None)
             service.pop("memswap_limit", None)
             service.get("deploy", {}).get("resources", {}).get("limits", {}).pop("memory", None)
             if key in explicit_memory:
                 service["mem_limit"] = explicit_memory[key]
+            if key in explicit_swap:
+                service["memswap_limit"] = explicit_swap[key]
         limit_test_services(
             config["services"],
             TestResourceBudget(
@@ -1068,6 +1081,8 @@ async def build_test_images(executor: ComposeExecutor) -> None:
     if executor.admission:
         memory = await test_admission.build_limit(docker_command, executor.run.id)
         budget = TestResourceBudget(memory=memory, cpus=budget.cpus, pids=budget.pids)
+    if executor.resource_monitor is not None:
+        executor.resource_monitor.set_phase("build")
     name = project_name(executor.run.id)
     config = executor.directory / _BUILDER_CONFIG_NAME
     config.write_text(_BUILDER_CONFIG)
@@ -1086,10 +1101,6 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                 "--buildkitd-config",
                 str(config),
                 "--driver-opt",
-                f"memory={budget.memory}",
-                "--driver-opt",
-                f"memory-swap={budget.memory}",
-                "--driver-opt",
                 f"cpu-period={CPU_PERIOD}",
                 "--driver-opt",
                 f"cpu-quota={int(budget.cpus * CPU_PERIOD)}",
@@ -1099,7 +1110,12 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                 "restart-policy=no",
             ]
         )
-        with build_cache(run=executor.run, manifest=executor.directory / "compose.json"):
+        with build_cache(run=executor.run, manifest=executor.directory / "compose.json") as cache:
+            if executor.resource_monitor is not None:
+                executor.resource_monitor.snapshot.memory_history = {
+                    **executor.resource_monitor.snapshot.memory_history,
+                    "cache": cache,
+                }
             await executor.command(executor.compose("build", "--builder", name))
     finally:
         # Не используем executor: отмена прогона не должна отменять очистку builder.
@@ -1116,15 +1132,23 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                 except Exception:
                     logger.warning("test_builder_metrics_failed", run_id=str(executor.run.id))
         finally:
+            if pending_error is None and executor.resource_monitor is not None:
+                executor.resource_monitor.set_phase("builder_cleanup")
             await remove_test_builder(executor.run.id, pending_error=pending_error)
+
+
+class BuilderCleanupFailed(RuntimeError):
+    """Сборка успешна, но удаление её сборщика не подтверждено."""
 
 
 async def remove_test_builder(run_id: uuid.UUID, *, pending_error: BaseException | None) -> None:
     try:
         await docker_command("buildx", "rm", "--force", project_name(run_id))
-    except (RuntimeError, OSError, TimeoutError):
+    except (RuntimeError, OSError, TimeoutError) as exc:
         if pending_error is None:
-            raise
+            raise BuilderCleanupFailed(
+                f"Сборка завершена; не удалось удалить сборщик BuildKit: {exc}"
+            ) from exc
         logger.warning("test_builder_cleanup_failed", run_id=str(run_id))
 
 
@@ -1193,6 +1217,7 @@ async def _cleanup_run(
             raise ConflictError("Сначала остановите выполняющийся прогон")
     await update_run(run_id, cleanup_status="running", cleanup_error=None)
     try:
+        await test_admission.mark_cleanup(run_id)
         if run.cleanup_error and run.cleanup_error.startswith("Не удалось сохранить отчёты"):
             reports = await save_reports(run, task, directory)
             await update_run(run_id, report_files=reports)
@@ -1435,6 +1460,30 @@ async def execute_run(run_id: uuid.UUID) -> None:
             await asyncio.sleep(min(remaining, 1))
 
 
+async def _defer_for_resources(
+    run: TestRun, reason: str | None, admission_details: dict[str, Any]
+) -> bool:
+    """Не возвращаем в очередь прогон, завершённый родительской SDK-сессией."""
+    async with async_session_factory() as db:
+        changed = await db.scalar(
+            sa.update(TestRun)
+            .where(TestRun.id == run.id, TestRun.status == run.status)
+            .values(
+                heartbeat_at=datetime.now(UTC),
+                status="queued" if run.status == "agent" else run.status,
+                resource_usage={
+                    **(run.resource_usage or {}),
+                    "wait_reason": reason,
+                    "admission": admission_details,
+                    "memory_history": run.profile.get("memory_history", {}),
+                },
+            )
+            .returning(TestRun.id)
+        )
+        await db.commit()
+    return changed is not None
+
+
 async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
     with execution_lock(run_id) as owned:
         if not owned:
@@ -1445,21 +1494,28 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
             return False
         if run.cancel_requested:
             return await _execute_owned_attempt(run_id)
+        if getattr(run, "repository_id", None):
+            history = await test_memory_history.prepare(run)
+            run.profile = {**run.profile, "memory_history": history}
+            await update_run(run_id, profile=run.profile)
+        admission_details: dict[str, Any] = {}
         ticket, reason = await test_admission.acquire(
             docker_command,
             run_id,
             {**run.profile, "_check": run.check},
             build=not bool(run.profile.get("runner_image")),
+            diagnostics=admission_details,
         )
         if ticket is None:
-            await update_run(
-                run_id,
-                heartbeat_at=datetime.now(UTC),
-                resource_usage={
-                    **(run.resource_usage or {}),
-                    "wait_reason": reason,
-                },
-            )
+            if not await _defer_for_resources(run, reason, admission_details):
+                return False
+            if reason != (run.resource_usage or {}).get("wait_reason"):
+                logger.info(
+                    "test_admission_deferred",
+                    run_id=str(run_id),
+                    reason=reason,
+                    estimates=run.profile.get("memory_history", {}).get("estimates", {}),
+                )
             from tasks.test_runs import execute_test_run
 
             execute_test_run.apply_async(args=[str(run_id)], countdown=5)
@@ -1532,8 +1588,11 @@ async def _execute_owned_attempt(
         run_id,
         docker_command,
         lambda text: redact(text, run.profile.get("environment", {})),
+        budget_bytes=admission.get("budget") if admission else None,
+        parallel_limit=admission.get("parallel", 3) if admission else 3,
     )
 
+    monitor.snapshot.memory_history = run.profile.get("memory_history", {})
     executor.resource_monitor = monitor
 
     async def heartbeat() -> None:
@@ -1557,6 +1616,7 @@ async def _execute_owned_attempt(
             await prepare(executor)
             await update_run(run_id, status="running")
             executing = True
+            monitor.set_phase("tests")
             command = run.profile["commands"][run.check]
             await executor.command(
                 executor.compose(
@@ -1616,6 +1676,9 @@ async def _execute_owned_attempt(
                 f"Команда завершилась с кодом {exc.exit_code}; результат не определён. "
                 "Укажите коды провала проверки в профиле репозитория."
             )
+    except BuilderCleanupFailed as exc:
+        error = str(exc)
+        termination_reason = "builder_cleanup_error"
     except asyncio.CancelledError:
         termination_reason = "executor_cancelled"
         error = "Исполнитель проверки был прерван; результат не подтверждён"
@@ -1644,6 +1707,14 @@ async def _execute_owned_attempt(
         except Exception:
             logger.warning("test_metrics_sampling_failed", run_id=str(run_id))
         try:
+            await test_admission.mark_cleanup(run_id)
+        except OSError as exc:
+            logger.warning(
+                "test_admission_cleanup_mark_failed",
+                run_id=str(run_id),
+                error_type=type(exc).__name__,
+            )
+        try:
             resources = await monitor.finish(failed=status != "passed")
         except Exception:
             logger.warning("test_metrics_finalization_failed", run_id=str(run_id))
@@ -1658,9 +1729,48 @@ async def _execute_owned_attempt(
             error = "Docker подтвердил нехватку памяти (OOM): " + ", ".join(
                 row.service for row in resources.containers if row.oom_killed
             )
+        application = next(
+            (row for row in resources.containers if row.name == f"{project_name(run_id)}-run"),
+            None,
+        )
+        command_started = (
+            application.status in {"running", "exited", "removed"}
+            if application
+            else None
+            if resources.collection_error
+            else False
+        )
+        resources.diagnosis = diagnose_result(
+            status=status,
+            phase=resources.phase,
+            exit_code=exit_code,
+            termination_reason=termination_reason,
+            oom=termination_reason == "oom_killed",
+            command_started=command_started,
+        )
+        observation = resources.memory_observations.get("run")
+        if observation:
+            observation.complete = (
+                status in {"passed", "failed"}
+                and observation.samples >= 2
+                and observation.errors == 0
+                and not resources.collection_error
+                and termination_reason != "oom_killed"
+            )
+        if termination_reason == "oom_killed":
+            for observation in resources.memory_observations.values():
+                observation.complete = False
+                observation.oom = True
         try:
             reports = await save_reports(run, task, directory, container_expected=executing)
         except (OSError, ValidationError, TimeoutError) as exc:
+            resources.diagnosis = diagnose_result(
+                status="ci_error",
+                phase="reports",
+                exit_code=exit_code,
+                termination_reason="report_error",
+                oom=False,
+            )
             await update_run(
                 run_id,
                 status="ci_error",

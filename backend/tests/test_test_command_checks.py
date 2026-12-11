@@ -21,7 +21,6 @@ from db.models.test_runs import TestRun
 from services import docker_image_protection, test_agent, test_runs
 from services.errors import ConflictError, NotFoundError, ValidationError
 from services.test_command_checks import CommandCheckRequest, create_command_run
-from services.test_resources import memory_bytes
 from tests.test_plan_mode import _non_closing_session_factory
 from tests.test_test_runs import configured_task as configured_task
 
@@ -179,7 +178,10 @@ class TestCommandChecks:
         assert runner["security_opt"] == ["no-new-privileges:true"] and runner["cap_drop"] == [
             "ALL"
         ]
-        assert memory_bytes(runner["deploy"]["resources"]["limits"]["memory"]) > 0
+        assert "memory" not in runner["deploy"]["resources"]["limits"]
+        assert "mem_limit" not in runner and "memswap_limit" not in runner
+        assert runner["deploy"]["resources"]["limits"]["cpus"]
+        assert runner["pids_limit"] > 0
         assert runner["volumes"][0]["source"] == str(directory / "source")
         assert set(runner["environment"]) == {"HOME", "CI_PROJECT_DIR", *run.profile["environment"]}
         assert "PRODUCTION_PASSWORD" not in (directory / "source" / ".env").read_text()

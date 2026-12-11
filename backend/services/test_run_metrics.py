@@ -10,11 +10,13 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from time import perf_counter
 from typing import Any
 
 from pydantic import BaseModel, Field
 
-from services.test_service_pool import LABEL, lease_path, pool_name, read_json
+from services.test_container_memory import TestContainerMemory, read_test_memory
+from services.test_service_pool import LABEL, lease_path, pool_name, read_json, root
 
 DockerCommand = Callable[..., Awaitable[str]]
 SAMPLE_INTERVAL_SECONDS = 5
@@ -30,7 +32,7 @@ _BUILDER_CONTAINER_PREFIX = "buildx_buildkit_tracker-check-"
 _BUILDER_SERVICE = "BuildKit"
 _REMOVED_STATUS = "removed"
 _MEMORY_UNITS = "BKMGT"
-_PEAK_FIELDS = ("memory_peak_bytes", "cpu_peak_percent")
+_PEAK_FIELDS = ("memory_peak_bytes", "swap_peak_bytes", "combined_peak_bytes", "cpu_peak_percent")
 _INSPECT_FORMAT = (
     '{"id":{{json .Id}},"name":{{json .Name}},'
     '"service":{{json (index .Config.Labels "com.docker.compose.service")}},'
@@ -50,6 +52,10 @@ class ContainerResources(BaseModel):
     memory_bytes: int | None = None
     memory_peak_bytes: int | None = None
     memory_limit_bytes: int | None = None
+    swap_bytes: int | None = None
+    swap_peak_bytes: int | None = None
+    combined_bytes: int | None = None
+    combined_peak_bytes: int | None = None
     cpu_percent: float | None = None
     cpu_peak_percent: float | None = None
     cpu_limit: float | None = None
@@ -62,8 +68,100 @@ class ContainerResources(BaseModel):
     logs: str | None = None
 
 
+class MemoryTotals(BaseModel):
+    ram_bytes: int = 0
+    swap_bytes: int = 0
+    combined_bytes: int = 0
+    ram_peak_bytes: int = 0
+    swap_peak_bytes: int = 0
+    combined_peak_bytes: int = 0
+
+
+class SystemMemoryResources(MemoryTotals):
+    measured_at: datetime
+    budget_bytes: int | None = None
+    budget_exceeded: bool = False
+    active_runs: int = 0
+    parallel_limit: int = 3
+    estimated_runs_bytes: int = 0
+    host_available_ram_bytes: int | None = None
+    host_free_swap_bytes: int | None = None
+    components: dict[str, MemoryTotals] = Field(default_factory=dict)
+
+
+class MemoryObservation(MemoryTotals):
+    errors: int = 0
+    oom: bool = False
+    samples: int = 0
+    measured_at: datetime | None = None
+    complete: bool = False
+
+
+class TestRunDiagnosis(BaseModel):
+    category: str
+    phase: str
+    reason: str
+    exit_code: int | None = None
+
+
+def diagnose_result(
+    *,
+    status: str,
+    phase: str,
+    exit_code: int | None,
+    termination_reason: str | None,
+    oom: bool,
+    command_started: bool | None = None,
+) -> TestRunDiagnosis:
+    if oom:
+        category, reason = "infrastructure", "Docker подтвердил нехватку памяти (OOM)"
+    elif status == "passed":
+        category, reason = "passed", "Команда проверки завершилась успешно"
+    elif status == "cancelled":
+        category, reason = "cancelled", "Прогон остановлен; результат тестов не подтверждён"
+    elif status == "timed_out":
+        category, reason = "timeout", "Превышен таймаут; это не подтверждает ошибку тестов"
+    elif termination_reason == "resource_wait":
+        category, reason = "waiting", "Ожидание ресурсов перед выполнением"
+    elif termination_reason == "builder_cleanup_error":
+        category, reason = "infrastructure", "Сборка завершена; сбой очистки сборщика BuildKit"
+    elif termination_reason in {"infrastructure_unavailable", "report_error", "executor_cancelled"}:
+        category, reason = "infrastructure", "Сбой инфраструктуры или исполнителя проверки"
+    elif status == "failed" and phase == "tests" and command_started is True:
+        category, reason = "test_failure", "Команда сообщила о провале проверки согласно профилю"
+    elif status == "failed" and phase == "tests" and command_started is False:
+        category, reason = (
+            "infrastructure",
+            "Контейнер проверки не был запущен; тесты не начинались",
+        )
+    elif phase == "build":
+        category, reason = (
+            "build_failure",
+            "Сборка не завершена; подробная причина в журнале сборки",
+        )
+    elif phase == "preparation":
+        category, reason = "infrastructure", "Окружение не подготовлено; тесты не начинались"
+    else:
+        category, reason = "unknown", "Причина завершения не подтверждена; проверьте журнал"
+    return TestRunDiagnosis(category=category, phase=phase, reason=reason, exit_code=exit_code)
+
+
+class PhaseResources(BaseModel):
+    phase: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    duration_seconds: float = 0
+
+
 class RunResources(BaseModel):
     wait_reason: str | None = None
+    admission: dict[str, Any] = Field(default_factory=dict)
+    memory_history: dict[str, Any] = Field(default_factory=dict)
+    memory_observations: dict[str, MemoryObservation] = Field(default_factory=dict)
+    system_memory: SystemMemoryResources | None = None
+    phase: str = "preparation"
+    phases: list[PhaseResources] = Field(default_factory=list)
+    diagnosis: TestRunDiagnosis | None = None
 
     measured_at: datetime | None = None
     containers: list[ContainerResources] = Field(default_factory=list)
@@ -92,14 +190,48 @@ class TestRunMonitor:
     __test__ = False
 
     def __init__(
-        self, run_id: uuid.UUID, docker: DockerCommand, redact: Callable[[str], str]
+        self,
+        run_id: uuid.UUID,
+        docker: DockerCommand,
+        redact: Callable[[str], str],
+        *,
+        budget_bytes: int | None = None,
+        parallel_limit: int = 3,
     ) -> None:
+        self.budget_bytes = budget_bytes
+        self.parallel_limit = parallel_limit
         self.run_id = run_id
         self.docker = docker
         self.redact = redact
-        self.snapshot = RunResources()
+        self.snapshot = RunResources(
+            phases=[PhaseResources(phase="preparation", started_at=datetime.now(UTC))]
+        )
+        self._phase_started = perf_counter()
         self._lock = asyncio.Lock()
         self.builder_name = f"{_BUILDER_CONTAINER_PREFIX}{run_id.hex}"
+
+    def _update_phase_time(self, *, close: bool = False) -> None:
+        current = self.snapshot.phases[-1]
+        if current.finished_at is None:
+            current.duration_seconds = max(0, perf_counter() - self._phase_started)
+            if close:
+                current.finished_at = datetime.now(UTC)
+
+    def set_phase(self, phase: str) -> None:
+        if phase == self.snapshot.phase:
+            return
+        self._update_phase_time(close=True)
+        if self.snapshot.phase == "build" and phase == "builder_cleanup":
+            observation = self.snapshot.memory_observations.get("build")
+            if observation:
+                observation.complete = (
+                    observation.samples >= 2
+                    and observation.errors == 0
+                    and not self.snapshot.collection_error
+                )
+        self.snapshot.phase = phase
+        self.snapshot.phases.append(PhaseResources(phase=phase, started_at=datetime.now(UTC)))
+        self._phase_started = perf_counter()
 
     async def command(self, *args: str) -> str:
         async with asyncio.timeout(COMMAND_TIMEOUT_SECONDS):
@@ -111,12 +243,16 @@ class TestRunMonitor:
             return self.snapshot.model_copy(deep=True)
 
     async def _safe_sample(self) -> None:
+        self._update_phase_time()
         try:
             await self._sample()
             self.snapshot.collection_error = None
         except Exception:
             # Наблюдение не меняет результат тестов и не раскрывает ответ Docker.
             self.snapshot.collection_error = "Не удалось обновить метрики контейнеров"
+            phase = "build" if self.snapshot.phase == "build" else "run"
+            observation = self.snapshot.memory_observations.setdefault(phase, MemoryObservation())
+            observation.errors += 1
 
     async def _container_ids(self) -> list[str]:
         listing = await self.command(
@@ -152,7 +288,14 @@ class TestRunMonitor:
         raw = await self.command("inspect", "--format", _INSPECT_FORMAT, *identifiers)
         rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
         stats, stats_failed = await self._read_stats(rows)
-        self._merge_snapshot(rows, stats)
+        memory: list[TestContainerMemory] | None = None
+        try:
+            memory = await read_test_memory(self.command)
+        except (RuntimeError, OSError, TimeoutError, ValueError, KeyError, TypeError):
+            stats_failed = True
+        self._merge_snapshot(rows, stats, memory)
+        if memory is not None:
+            self._merge_system_memory(memory)
         if stats_failed:
             raise RuntimeError("stats unavailable")
 
@@ -178,11 +321,18 @@ class TestRunMonitor:
         self,
         rows: list[dict[str, Any]],
         stats: dict[str, dict[str, str]],
+        memory: list[TestContainerMemory] | None = None,
     ) -> None:
         now = datetime.now(UTC)
         previous = {row.id: row for row in self.snapshot.containers}
+        measured = {row.id: row.memory for row in memory or []}
         for row in rows:
             resource = self._container(row, stats.get(row["id"], {}), now)
+            sample = measured.get(resource.id)
+            if sample and row["state"].get("Running"):
+                resource.memory_bytes = resource.memory_peak_bytes = sample.ram_bytes
+                resource.swap_bytes = resource.swap_peak_bytes = sample.swap_bytes
+                resource.combined_bytes = resource.combined_peak_bytes = sample.total_bytes
             if resource.error:
                 resource.error = self.redact(resource.error)[:MAX_LOG_CHARS]
             if resource.name == self.builder_name:
@@ -195,6 +345,86 @@ class TestRunMonitor:
                 self._mark_removed(resource)
         self.snapshot.containers = list(previous.values())[-MAX_CONTAINERS:]
         self.snapshot.measured_at = now
+
+    @staticmethod
+    def _memory_totals(rows: list[TestContainerMemory], old: MemoryTotals | None) -> MemoryTotals:
+        ram = sum(row.memory.ram_bytes for row in rows)
+        swap = sum(row.memory.swap_bytes for row in rows)
+        return MemoryTotals(
+            ram_bytes=ram,
+            swap_bytes=swap,
+            combined_bytes=ram + swap,
+            ram_peak_bytes=max(ram, old.ram_peak_bytes if old else 0),
+            swap_peak_bytes=max(swap, old.swap_peak_bytes if old else 0),
+            combined_peak_bytes=max(ram + swap, old.combined_peak_bytes if old else 0),
+        )
+
+    def _observe_memory(self, memory: list[TestContainerMemory]) -> None:
+        phase = "build" if self.snapshot.phase == "build" else "run"
+        own = [
+            row
+            for row in memory
+            if (
+                row.name == self.builder_name
+                if phase == "build"
+                else row.name == f"tracker-check-{self.run_id.hex}-run"
+            )
+        ]
+        if not own:
+            return
+        previous = self.snapshot.memory_observations.get(phase)
+        self.snapshot.memory_observations[phase] = MemoryObservation(
+            **self._memory_totals(own, previous).model_dump(),
+            samples=(previous.samples if previous else 0) + 1,
+            errors=previous.errors if previous else 0,
+            measured_at=datetime.now(UTC),
+        )
+
+    def _merge_system_memory(self, memory: list[TestContainerMemory]) -> None:
+        self._observe_memory(memory)
+        old = self.snapshot.system_memory
+        totals = self._memory_totals(memory, old)
+        components = {}
+        for kind in ("application", "pool", "worker", "agent"):
+            components[kind] = self._memory_totals(
+                [row for row in memory if row.kind == kind],
+                old.components.get(kind) if old else None,
+            )
+        tickets = read_json(root() / "tickets.json")
+        ticket = tickets.get(str(self.run_id), {})
+        self.snapshot.admission = {
+            key: ticket[key]
+            for key in ("memory", "stage", "estimates", "decision", "observed_samples")
+            if key in ticket
+        }
+        available, swap = None, None
+        try:
+            from pathlib import Path
+
+            values = {
+                line.split(":", 1)[0]: int(line.split()[1]) * 1024
+                for line in Path("/proc/meminfo").read_text().splitlines()
+                if line.startswith(("MemAvailable:", "SwapFree:"))
+            }
+            available, swap = values.get("MemAvailable"), values.get("SwapFree")
+        except FileNotFoundError:
+            pass  # Локальный macOS не предоставляет /proc.
+        self.snapshot.system_memory = SystemMemoryResources(
+            **totals.model_dump(),
+            measured_at=datetime.now(UTC),
+            budget_bytes=self.budget_bytes,
+            budget_exceeded=self.budget_bytes is not None
+            and totals.combined_bytes > self.budget_bytes,
+            active_runs=len(tickets),
+            parallel_limit=self.parallel_limit,
+            estimated_runs_bytes=sum(
+                max(int(ticket["memory"]), int(ticket.get("observed_peak", 0)))
+                for ticket in tickets.values()
+            ),
+            host_available_ram_bytes=available,
+            host_free_swap_bytes=swap,
+            components=components,
+        )
 
     @staticmethod
     def _carry_evidence(resource: ContainerResources, old: ContainerResources | None) -> None:
@@ -211,6 +441,8 @@ class TestRunMonitor:
     def _mark_removed(resource: ContainerResources) -> None:
         resource.status = _REMOVED_STATUS
         resource.memory_bytes = None
+        resource.swap_bytes = None
+        resource.combined_bytes = None
         resource.cpu_percent = None
         resource.pids = None
         resource.health = None
@@ -273,7 +505,7 @@ class TestRunMonitor:
                 row.logs = "Логи контейнера недоступны"
 
     async def finish(self, *, failed: bool) -> RunResources:
-        result = await self.capture(failed=failed)
+        self._update_phase_time(close=True)
+        await self.capture(failed=failed)
         self.snapshot.finalized = True
-        result.finalized = True
-        return result
+        return self.snapshot.model_copy(deep=True)

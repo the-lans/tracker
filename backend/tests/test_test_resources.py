@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from db.models.test_runs import TestRun
-from services import test_runs
+from services import test_admission, test_runs
 from services.errors import ValidationError
 from services.test_resources import MIB, limit_test_services, memory_bytes
 from services.test_resources import TestResourceBudget as Budget
@@ -29,7 +29,7 @@ class TestResourceBudget:
         assert sum(s["cpus"] for s in services.values()) <= budget.cpus
         for service in services.values():
             assert service["scale"] == 1
-            assert service["memswap_limit"] == service["mem_limit"]
+            assert service["memswap_limit"] >= service["mem_limit"]
             assert service["pids_limit"] == 128
             assert int(service["deploy"]["resources"]["limits"]["memory"]) == service["mem_limit"]
 
@@ -56,12 +56,8 @@ class TestResourceBudget:
         }
         limit_test_services(services, Budget(memory=1024 * MIB, cpus=1, pids=128))
         service = services["app"]
-        assert (
-            service["mem_limit"]
-            == service["memswap_limit"]
-            == service["mem_reservation"]
-            == 64 * MIB
-        )
+        assert service["mem_limit"] == service["mem_reservation"] == 64 * MIB
+        assert service["memswap_limit"] == 1024 * MIB
         assert service["cpus"] == 0.05
         assert service["pids_limit"] == 16
         assert "cpu_quota" not in service and "cpu_period" not in service
@@ -123,8 +119,7 @@ class TestResourceBudget:
         else:
             await test_runs.build_test_images(executor)
         create, build = commands
-        assert "memory=2147483648" in create
-        assert "memory-swap=2147483648" in create
+        assert not any(arg.startswith(("memory=", "memory-swap=")) for arg in create)
         assert "cpu-quota=100000" in create
         assert "default-load=true" in create
         assert "--builder" in build
@@ -148,6 +143,9 @@ class TestResourceBudget:
         build_failed: bool,
     ) -> None:
         executor = test_runs.ComposeExecutor(TestRun(id=uuid.uuid4(), logs=""), tmp_path)
+        monitor = TestRunMonitor(executor.run.id, AsyncMock(return_value=""), lambda text: text)
+        executor.resource_monitor = monitor
+        monkeypatch.setattr(test_runs, "update_run", AsyncMock())
         command = AsyncMock(
             side_effect=["", RuntimeError("Сбой сборки")] if build_failed else ["", ""]
         )
@@ -155,12 +153,22 @@ class TestResourceBudget:
         monkeypatch.setattr(
             test_runs, "docker_command", AsyncMock(side_effect=RuntimeError("Сбой очистки"))
         )
-        with pytest.raises(RuntimeError, match="Сбой сборки" if build_failed else "Сбой очистки"):
+        with pytest.raises(
+            RuntimeError, match="Сбой сборки" if build_failed else "Сбой очистки"
+        ) as caught:
             await test_runs.build_test_images(executor)
+
+        if build_failed:
+            assert not isinstance(caught.value, test_runs.BuilderCleanupFailed)
+            assert monitor.snapshot.phase == "build"
+        else:
+            assert isinstance(caught.value, test_runs.BuilderCleanupFailed)
+            assert isinstance(caught.value.__cause__, RuntimeError)
+            assert monitor.snapshot.phase == "builder_cleanup"
 
 
 class TestRoleBudgets:
-    def test_selected_app_gets_remaining_memory(self) -> None:
+    def test_app_unlimited_dependencies_keep_policy(self) -> None:
         services: dict[str, Any] = {
             "app": {},
             "master_db": {"image": "mysql:8.0"},
@@ -168,8 +176,7 @@ class TestRoleBudgets:
             "cache": {"image": "redis:7"},
         }
         limit_test_services(services, Budget(2048 * MIB, 1, 128), main_service="app")
-        assert {k: v["mem_limit"] // MIB for k, v in services.items()} == {
-            "app": 1216,
+        assert {k: v["memswap_limit"] // MIB for k, v in services.items() if k != "app"} == {
             "master_db": 512,
             "db": 256,
             "cache": 64,
@@ -177,25 +184,23 @@ class TestRoleBudgets:
         assert sum(v["cpus"] for v in services.values()) == 1
         assert services["master_db"]["cpus"] == 0.25
 
-    def test_lint_gets_entire_budget(self) -> None:
+    def test_lint_has_cpu_budget_without_memory_limit(self) -> None:
         services: dict[str, Any] = {"app": {}}
         limit_test_services(services, Budget(2048 * MIB, 1, 128), main_service="app")
-        assert services["app"]["mem_limit"] == 2048 * MIB
+        assert "mem_limit" not in services["app"]
         assert services["app"]["cpus"] == 1
 
     def test_smaller_dependency_cap(self) -> None:
         services: dict[str, Any] = {"app": {}, "db": {"image": "postgres:16", "mem_limit": "128m"}}
         limit_test_services(services, Budget(2048 * MIB, 1, 128), main_service="app")
         assert services["db"]["mem_limit"] == 128 * MIB
-        assert services["app"]["mem_limit"] == 1920 * MIB
+        assert "mem_limit" not in services["app"]
 
-    def test_small_budget_rejected_before_launch(self) -> None:
-        with pytest.raises(ValidationError, match="недостаточно"):
-            limit_test_services(
-                {"app": {}, "db": {"image": "mysql:8"}},
-                Budget(512 * MIB, 1, 128),
-                main_service="app",
-            )
+    def test_estimate_does_not_limit_app_or_dependency_policy(self) -> None:
+        services: dict[str, Any] = {"app": {}, "db": {"image": "mysql:8"}}
+        limit_test_services(services, Budget(512 * MIB, 1, 128), main_service="app")
+        assert "mem_limit" not in services["app"]
+        assert services["db"]["mem_limit"] == 512 * MIB
 
     def test_lint_without_dependencies(self) -> None:
         config: dict[str, Any] = {"services": {"app": {"depends_on": {"db": {}}}}}
@@ -221,11 +226,13 @@ class TestRoleBudgets:
 
 class TestLintPreparation:
     @pytest.mark.parametrize("dependencies", [False, True])
+    @pytest.mark.parametrize("combined_limit", [False, True])
     async def test_selected_services(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         dependencies: bool,
+        combined_limit: bool,
     ) -> None:
         repository = tmp_path / "repository"
         (repository / ".git").mkdir(parents=True)
@@ -241,6 +248,7 @@ class TestLintPreparation:
                 "compose_files": ["compose.yml"],
                 "service": "app",
                 "commands": {"lint": "ruff check app"},
+                "memory_reservation_mb": 2048,
                 "start_dependencies": {"lint": True} if dependencies else {},
             },
         )
@@ -253,6 +261,10 @@ class TestLintPreparation:
                 "redis": {"image": "redis:7"},
             }
         }
+        if combined_limit:
+            executor.admission = {"slot": 0, "memory": 2048 * MIB}
+            config["services"]["app"].update(mem_limit="128m", memswap_limit="128m")
+            monkeypatch.setattr(test_admission, "runtime", AsyncMock(return_value=2048 * MIB))
         commands: list[list[str]] = []
 
         def snapshot(source: Path, destination: Path) -> None:
@@ -274,7 +286,9 @@ class TestLintPreparation:
         result = json.loads((directory / "compose.json").read_text())
         assert (len(result["services"]) == 4) is dependencies
         assert any("up" in args for args in commands) is dependencies
-        assert result["services"]["app"]["mem_limit"] == (1216 if dependencies else 2048) * MIB
+        app = result["services"]["app"]
+        assert "mem_limit" not in app and "memswap_limit" not in app
+        assert "memory" not in app["deploy"]["resources"]["limits"]
 
 
 class TestBuiltDatabaseBudget:
@@ -447,3 +461,73 @@ async def test_pool_adapter_preserves_unknown_contract(
     else:
         provision.assert_awaited_once()
         assert "db" not in result["services"]
+
+
+class TestCombinedLimits:
+    def test_swap_and_repeated_configuration(self) -> None:
+        services: dict[str, Any] = {"app": {}}
+        budget = Budget(memory=1024 * MIB, cpus=1, pids=128)
+        limit_test_services(services, budget)
+        limit_test_services(services, budget)
+        assert services["app"]["mem_limit"] == 1024 * MIB
+        assert services["app"]["memswap_limit"] == 1024 * MIB
+
+    def test_dependency_limits_do_not_shrink_on_repeat(self) -> None:
+        services: dict[str, Any] = {"app": {}, "db": {"image": "postgres:16"}}
+        budget = Budget(1024 * MIB, 1, 128)
+        limit_test_services(services, budget, main_service="app")
+        expected = {
+            key: (value["mem_limit"], value["memswap_limit"])
+            for key, value in services.items()
+            if key != "app"
+        }
+        limit_test_services(services, budget, main_service="app")
+        assert expected == {
+            key: (value["mem_limit"], value["memswap_limit"])
+            for key, value in services.items()
+            if key != "app"
+        }
+
+    @pytest.mark.parametrize("main", [None, "app"])
+    def test_memory_policy_depends_on_selected_app(self, main: str | None) -> None:
+        services: dict[str, Any] = {"app": {"mem_limit": "128m", "memswap_limit": "128m"}}
+        limit_test_services(services, Budget(1024 * MIB, 1, 128), main_service=main)
+        if main:
+            assert "memswap_limit" not in services["app"]
+        else:
+            assert services["app"]["memswap_limit"] == 128 * MIB
+            assert services["app"]["mem_limit"] <= 128 * MIB
+        limit_test_services(services, Budget(1024 * MIB, 1, 128), main_service=main)
+        if main:
+            assert "memswap_limit" not in services["app"]
+        else:
+            assert services["app"]["memswap_limit"] == 128 * MIB
+
+
+class TestApplicationMemoryPolicy:
+    def test_removes_all_memory_limits_but_keeps_cpu_and_isolation(self) -> None:
+        app: dict[str, Any] = {
+            "mem_limit": "128m",
+            "memswap_limit": "256m",
+            "mem_reservation": "64m",
+            "mem_swappiness": 0,
+            "cpus": 0.1,
+            "pids_limit": 32,
+            "read_only": True,
+            "security_opt": ["no-new-privileges:true"],
+            "deploy": {
+                "resources": {
+                    "limits": {"memory": "128m", "cpus": "0.1"},
+                    "reservations": {"memory": "64m", "cpus": "0.05"},
+                }
+            },
+        }
+        for _ in range(2):
+            limit_test_services({"app": app}, Budget(768 * MIB, 1, 128), main_service="app")
+            assert not (
+                {"mem_limit", "memswap_limit", "mem_reservation", "mem_swappiness"} & app.keys()
+            )
+            assert "memory" not in app["deploy"]["resources"]["limits"]
+            assert "memory" not in app["deploy"]["resources"]["reservations"]
+            assert app["cpus"] == 0.1 and app["pids_limit"] == 32
+            assert app["read_only"] and app["security_opt"] == ["no-new-privileges:true"]

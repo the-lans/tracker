@@ -43,6 +43,10 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     onError: toastError("Не удалось заполнить профиль"),
   });
   function handleSave() {
+    const estimate = profile.memory_reservation_mb ?? 256;
+    if (!Number.isInteger(estimate) || estimate < 128 || estimate > 1048576) {
+      toast.error("Оценка памяти должна быть целым числом от 128 до 1048576 МиБ"); return;
+    }
     const failureExitCodes: Record<string, number[]> = {};
     for (const [key, value] of Object.entries(failureCodes)) {
       const codes = value.trim() ? value.split(",").map((part) => Number(part.trim())) : [];
@@ -82,6 +86,12 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
         </SelectContent>
       </Select>
       <p className="text-small text-text-3">Адаптер выбирается явно. Пользовательские адреса подключения и инициализация БД остаются в отдельном окружении.</p>
+    </div>
+    <div><Label htmlFor="check-memory-estimate">Оценка памяти прогона: RAM + swap, МиБ</Label>
+      <Input id="check-memory-estimate" type="number" min={128} max={1048576}
+        value={profile.memory_reservation_mb ?? 256}
+        onChange={(e) => setProfile({ ...profile, memory_reservation_mb: Number(e.target.value) })} />
+      <p className="text-small text-text-3">По умолчанию 256 МиБ. Стартовая оценка уточняется по истории и текущим замерам. Память приложения этим значением не ограничивается.</p>
     </div>
     <div><Label htmlFor="check-service">Сервис выполнения</Label>
       <Input id="check-service" value={profile.service} onChange={(e) => setProfile({ ...profile, service: e.target.value })} /></div>

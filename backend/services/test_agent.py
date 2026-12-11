@@ -637,7 +637,7 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
         ticket, wait_reason = await test_admission.acquire(
             docker_command,
             run_id,
-            {**run.profile, "_check": run.check},
+            {**run.profile, "_check": run.check, "_agent": True},
             build=not bool(run.profile.get("runner_image")),
         )
         if ticket is None:

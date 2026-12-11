@@ -120,14 +120,19 @@ def _memory_caps(
                 cap,
                 *(
                     memory_bytes(value)
-                    for value in (service.get("mem_limit"), configured.get("memory"))
+                    for value in (
+                        service.get("memswap_limit")
+                        if service.get("memswap_limit", 0) not in (0, -1, None)
+                        else service.get("mem_limit"),
+                        configured.get("memory")
+                        if service.get("memswap_limit", 0) in (0, -1, None)
+                        else None,
+                    )
                     if value is not None
                 ),
             )
         )
-    caps[main_service] = budget.memory - sum(caps.values())
-    if caps[main_service] < MIN_SERVICE_MEMORY:
-        raise ValidationError("Бюджета памяти недостаточно для зависимостей и сервиса проверки")
+    caps[main_service] = budget.memory
     return caps
 
 
@@ -135,7 +140,7 @@ def limit_test_services(
     services: dict[str, Any], budget: TestResourceBudget, *, main_service: str | None = None
 ) -> None:
     """
-    Сумма лимитов всех сервисов укладывается в бюджет; меньшие лимиты сохраняются.
+    CPU/PID ограничены; память приложения свободна, у зависимостей свои лимиты.
     """
     count = len(services)
     if not count:
@@ -151,15 +156,16 @@ def limit_test_services(
         else 1
         for name, service in services.items()
     }
-    if (
-        budget.memory // count < MIN_SERVICE_MEMORY
-        or budget.cpus * min(weights.values()) / sum(weights.values()) < MIN_CPUS
-    ):
+    if (main_service is None and budget.memory // count < MIN_SERVICE_MEMORY) or budget.cpus * min(
+        weights.values()
+    ) / sum(weights.values()) < MIN_CPUS:
         raise ValidationError("Слишком много сервисов для бюджета тестового прогона")
     for name, service in services.items():
         memory_cap = memory_caps[name]
         cpu_cap = budget.cpus * weights[name] / sum(weights.values())
         _set_service_limits(service, budget=budget, memory_cap=memory_cap, cpu_cap=cpu_cap)
+        if name == main_service:
+            remove_memory_limits(service)
 
 
 def _set_service_limits(
@@ -171,6 +177,9 @@ def _set_service_limits(
 ) -> None:
     resources = service.setdefault("deploy", {}).setdefault("resources", {})
     limits = resources.setdefault("limits", {})
+    combined = service.get("memswap_limit")
+    if combined not in (None, 0, -1):
+        memory_cap = min(memory_cap, memory_bytes(combined))
     memory = int(
         _positive_min(
             memory_cap,
@@ -186,7 +195,10 @@ def _set_service_limits(
     # Приводим к одной форме: Compose требует совпадения deploy и полей сервиса.
     for key in _CPU_ALIASES:
         service.pop(key, None)
-    service.update(mem_limit=memory, memswap_limit=memory, cpus=cpus, pids_limit=pids, scale=1)
+    total_memory = memory_cap
+    service.update(
+        mem_limit=memory, memswap_limit=total_memory, cpus=cpus, pids_limit=pids, scale=1
+    )
     limits.update(memory=str(memory), cpus=str(cpus), pids=pids)
     if "mem_reservation" in service:
         service["mem_reservation"] = min(memory, memory_bytes(service["mem_reservation"]))
@@ -195,3 +207,12 @@ def _set_service_limits(
         reservations["memory"] = str(min(memory, memory_bytes(reservations["memory"])))
     if "cpus" in reservations:
         reservations["cpus"] = str(_positive_min(cpus, reservations["cpus"]))
+
+
+def remove_memory_limits(service: dict[str, Any]) -> None:
+    """Тестовому приложению память распределяет Linux; исходный Compose не меняется."""
+    for key in ("mem_limit", "memswap_limit", "mem_reservation", "mem_swappiness"):
+        service.pop(key, None)
+    resources = service.get("deploy", {}).get("resources", {})
+    for section in ("limits", "reservations"):
+        resources.get(section, {}).pop("memory", None)

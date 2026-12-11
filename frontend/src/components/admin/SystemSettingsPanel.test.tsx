@@ -182,8 +182,8 @@ describe("SystemSettingsPanel: скрытые чаты", () => {
 describe("SystemSettingsPanel: тестовая подсистема", () => {
   test("сохраняет бюджет, параллельность и срок кэша", async ({ api }) => {
     const { user } = await renderPanel(api);
-    expect(screen.getByLabelText("Общий бюджет тестов, МиБ")).toHaveValue(3072);
-    fireEvent.change(screen.getByLabelText("Общий бюджет тестов, МиБ"), { target: { value: "4096" } });
+    expect(screen.getByLabelText("Бюджет допуска тестов: RAM + swap, МиБ")).toHaveValue(3072);
+    fireEvent.change(screen.getByLabelText("Бюджет допуска тестов: RAM + swap, МиБ"), { target: { value: "4096" } });
     fireEvent.change(screen.getByLabelText("Максимум параллельных прогонов"), { target: { value: "2" } });
     fireEvent.change(screen.getByLabelText("Хранение неиспользуемого кэша сборок, ч"), { target: { value: "12" } });
     await user.click(saveButton());
@@ -193,7 +193,7 @@ describe("SystemSettingsPanel: тестовая подсистема", () => {
   });
 
   test.for([
-    ["Общий бюджет тестов, МиБ", ""],
+    ["Бюджет допуска тестов: RAM + swap, МиБ", ""],
     ["Максимум параллельных прогонов", "4"],
     ["Хранение неиспользуемого кэша сборок, ч", "0"],
   ])("отклоняет недопустимое значение %s", async ([label, value], { api }) => {

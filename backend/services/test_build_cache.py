@@ -52,6 +52,12 @@ def _valid_index(path: Path) -> bool:
     return isinstance(data, dict) and isinstance(data.get("manifests"), list)
 
 
+def cache_state(repository_id: uuid.UUID) -> str:
+    """Наличие пригодного локального кэша, а не гарантия попадания слоёв."""
+    directory = resolve_repos_root() / CACHE_DIRECTORY / str(repository_id) / str(repository_id)
+    return "available" if any(_valid_index(path) for path in directory.glob("*")) else "cold"
+
+
 def _configure_cache(*, run: TestRun, manifest: Path, root: Path) -> list[tuple[Path, Path]]:
     config: dict[str, Any] = json.loads(manifest.read_text())
     exports = []
@@ -86,7 +92,7 @@ def _configure_cache(*, run: TestRun, manifest: Path, root: Path) -> list[tuple[
 
 
 @contextmanager
-def build_cache(*, run: TestRun, manifest: Path) -> Iterator[None]:
+def build_cache(*, run: TestRun, manifest: Path) -> Iterator[str]:
     """
     Не ждём занятой записи: параллельный прогон соберётся без общего кэша.
     """
@@ -107,7 +113,13 @@ def build_cache(*, run: TestRun, manifest: Path) -> Iterator[None]:
         except (OSError, ValueError, KeyError) as exc:
             logger.warning("test_build_cache_unavailable", task_id=str(run.task_id), error=str(exc))
         try:
-            yield
+            yield (
+                "available"
+                if any(_valid_index(path) for path, _ in exports)
+                else "cold"
+                if exports
+                else "unavailable"
+            )
             for path, staging in exports:
                 if _valid_index(staging):
                     previous = path.with_name(path.name + ".previous")

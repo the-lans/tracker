@@ -162,3 +162,166 @@ class TestDiagnosticFailures:
         assert result.containers[0].logs == "builder failed ***"
         assert result.containers[0].status == "removed"
         assert sum(args[0] == "logs" for args in calls) == 1
+
+
+class TestSoftMemoryMetrics:
+    async def test_ram_swap_peaks_and_budget_are_independent_of_failure(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from services import test_run_metrics as metrics
+        from services import test_service_pool as pool
+        from services.test_container_memory import MemoryUsage, TestContainerMemory
+
+        monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+        identity = "a" * 64
+        samples = [TestContainerMemory(identity, "mysql", "application", MemoryUsage(100, 200))]
+        reader = AsyncMock(side_effect=lambda _: list(samples))
+        monkeypatch.setattr(metrics, "read_test_memory", reader)
+        row = container()
+        row["memory_limit"] = 0
+
+        async def docker(*args: str) -> str:
+            if args[0] == "ps":
+                return identity
+            if args[0] == "inspect":
+                return json.dumps(row)
+            if args[0] == "stats":
+                return json.dumps({"ID": identity, "CPUPerc": "25%", "PIDs": "2"})
+            return ""
+
+        monitor = TestRunMonitor(uuid.uuid4(), docker, lambda text: text, budget_bytes=250)
+        first = await monitor.sample()
+        assert first.collection_error is None
+        assert first.containers[0].combined_bytes == 300
+        assert first.containers[0].memory_limit_bytes is None
+        assert first.system_memory and first.system_memory.budget_exceeded
+        # Превышение бюджета не превращается в OOM или провал тестов.
+        assert not first.containers[0].oom_killed
+        assert first.diagnosis is None
+        samples[:] = [TestContainerMemory(identity, "mysql", "application", MemoryUsage(200, 50))]
+        second = await monitor.sample()
+        resource = second.containers[0]
+        assert resource.memory_peak_bytes == 200 and resource.swap_peak_bytes == 200
+        assert resource.combined_peak_bytes == 300  # не сумма независимых пиков (400)
+        assert second.system_memory and second.system_memory.combined_peak_bytes == 300
+        assert not second.system_memory.budget_exceeded
+        samples.clear()
+        row["state"]["Running"] = False
+        final = await monitor.finish(failed=False)
+        assert final.containers[0].combined_bytes is None
+        assert final.containers[0].combined_peak_bytes == 300
+
+    @pytest.mark.parametrize(
+        "status,phase,reason,oom,category",
+        [
+            ("failed", "tests", None, False, "test_failure"),
+            ("ci_error", "tests", "oom_killed", True, "infrastructure"),
+            ("ci_error", "build", "oom_killed", True, "infrastructure"),
+            ("ci_error", "build", "unknown_exit", False, "build_failure"),
+            ("ci_error", "preparation", "executor_error", False, "infrastructure"),
+            ("ci_error", "tests", "unknown_exit", False, "unknown"),
+            ("check_error", "tests", None, False, "unknown"),
+            ("ci_error", "reports", "report_error", False, "infrastructure"),
+            ("ci_error", "builder_cleanup", "builder_cleanup_error", False, "infrastructure"),
+            ("timed_out", "tests", "timeout", False, "timeout"),
+            ("passed", "tests", None, False, "passed"),
+        ],
+    )
+    def test_evidence_based_failure_category(
+        self, status: str, phase: str, reason: str | None, oom: bool, category: str
+    ) -> None:
+        from services.test_run_metrics import diagnose_result
+
+        result = diagnose_result(
+            status=status,
+            phase=phase,
+            exit_code=137 if oom else 1,
+            termination_reason=reason,
+            oom=oom,
+            command_started=True,
+        )
+        assert result.category == category
+        assert result.phase == phase
+
+    @pytest.mark.parametrize("started,category", [(False, "infrastructure"), (None, "unknown")])
+    def test_exit_one_without_started_container_is_not_test_failure(
+        self, started: bool | None, category: str
+    ) -> None:
+        from services.test_run_metrics import diagnose_result
+
+        result = diagnose_result(
+            status="failed",
+            phase="tests",
+            exit_code=1,
+            termination_reason=None,
+            oom=False,
+            command_started=started,
+        )
+        assert result.category == category
+
+    async def test_preparation_build_and_test_durations(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from services import test_run_metrics as metrics
+
+        clock = [0.0]
+        monkeypatch.setattr(metrics, "perf_counter", lambda: clock[0])
+
+        async def docker(*args: str) -> str:
+            return ""
+
+        monitor = TestRunMonitor(uuid.uuid4(), docker, lambda text: text)
+        clock[0] = 1
+        monitor.set_phase("build")
+        clock[0] = 3
+        monitor.set_phase("tests")
+        clock[0] = 7
+        result = await monitor.finish(failed=False)
+        assert [(phase.phase, phase.duration_seconds) for phase in result.phases] == [
+            ("preparation", 1),
+            ("build", 2),
+            ("tests", 4),
+        ]
+        assert all(phase.finished_at for phase in result.phases)
+
+
+class TestMemoryObservations:
+    @pytest.mark.parametrize("errors", [0, 1])
+    def test_own_phase_peaks_exclude_pool_and_other_runs(self, errors: int) -> None:
+        from unittest.mock import AsyncMock
+
+        from services.test_container_memory import MemoryUsage, TestContainerMemory
+
+        run = uuid.uuid4()
+        monitor = TestRunMonitor(run, AsyncMock(), lambda text: text)
+        monitor.set_phase("build")
+        for ram, swap in [(100, 50), (130, 0)]:
+            monitor._observe_memory(
+                [
+                    TestContainerMemory(
+                        "b", monitor.builder_name, "application", MemoryUsage(ram, swap)
+                    ),
+                    TestContainerMemory("p", "pool", "pool", MemoryUsage(900, 0)),
+                    TestContainerMemory(
+                        "other", "tracker-check-other-run", "application", MemoryUsage(500, 0)
+                    ),
+                ]
+            )
+        monitor.snapshot.memory_observations["build"].errors = errors
+        monitor.set_phase("builder_cleanup")
+        build = monitor.snapshot.memory_observations["build"]
+        assert build.samples == 2 and build.complete == (errors == 0)
+        assert build.ram_peak_bytes == 130 and build.swap_peak_bytes == 50
+        assert build.combined_peak_bytes == 150  # Максимум суммы, не сумма максимумов.
+        monitor.set_phase("tests")
+        monitor._observe_memory(
+            [
+                TestContainerMemory(
+                    "app", f"tracker-check-{run.hex}-run", "application", MemoryUsage(80, 10)
+                )
+            ]
+        )
+        assert monitor.snapshot.memory_observations["run"].combined_peak_bytes == 90
+        assert monitor.snapshot.memory_observations["build"] == build

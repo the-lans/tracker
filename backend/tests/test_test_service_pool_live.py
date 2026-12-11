@@ -11,12 +11,14 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Callable, Coroutine
 from pathlib import Path
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from db.base import Base
 from db.models.enums import RepositoryRole
@@ -26,7 +28,7 @@ from db.models.test_runs import TestRun as Run
 from services import session_test_environment as env
 from services import test_admission as admission
 from services import test_build_cache as cache
-from services import test_runs
+from services import test_memory_history, test_runs
 from services import test_service_pool as pool
 from services.session_test_environment_worker import run_environment_operation
 from services.test_profile_types import TestExecutionProfile as ExecutionProfile
@@ -49,6 +51,28 @@ async def docker(*args: str) -> str:
         detail = re.sub(r"[a-f0-9]{24,}", "[секрет]", error.decode())
         raise RuntimeError(f"Docker {args[0]}: {detail[:600]}")
     return output.decode().strip()
+
+
+@pytest.fixture
+def deliver_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[uuid.UUID, async_sessionmaker[AsyncSession]], Coroutine[Any, Any, None]]:
+    """Повторная доставка ожидающих прогонов без внешнего Celery-потребителя."""
+    from tasks.test_runs import execute_test_run
+
+    monkeypatch.setattr(execute_test_run, "apply_async", Mock())
+
+    async def deliver(run_id: uuid.UUID, factory: async_sessionmaker[AsyncSession]) -> None:
+        async with asyncio.timeout(180):
+            while True:
+                await test_runs.execute_run(run_id)
+                async with factory() as db:
+                    run = await db.get(Run, run_id)
+                    if run is None or run.status not in test_runs.ACTIVE_STATUSES:
+                        return
+                await asyncio.sleep(5)
+
+    return deliver
 
 
 class TestLivePool:
@@ -109,6 +133,8 @@ class TestLivePool:
                 await pool.redis(docker, "SET", db + "_same-key", str(index), slot=index)
 
             await asyncio.gather(*(exercise(i) for i in range(3)))
+            # Повторный прогрев постоянного пула не стирает данные активных прогонов.
+            await pool.ensure_persistent_services(docker)
             # PostgreSQL не даёт роли первого прогона подключиться к базе второго.
             with pytest.raises(RuntimeError):
                 await docker(
@@ -285,6 +311,9 @@ class TestLivePool:
         self,
         scratch_database: str,
         redis_container: None,
+        deliver_check: Callable[
+            [uuid.UUID, async_sessionmaker[AsyncSession]], Coroutine[Any, Any, None]
+        ],
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -296,13 +325,14 @@ class TestLivePool:
             await conn.run_sync(Base.metadata.create_all)
         monkeypatch.setattr(test_runs, "async_session_factory", factory)
         monkeypatch.setattr(admission, "async_session_factory", factory)
+        monkeypatch.setattr(test_memory_history, "async_session_factory", factory)
         monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path / "repos"))
         monkeypatch.setenv("TRACKER_TEST_POOL_NAME", "tracker-pool-exec-" + uuid.uuid4().hex[:12])
         name = pool.pool_name()
         commands = (
             'export PGPASSWORD="$POSTGRES_PASSWORD"; '
             'psql -h "$POSTGRES_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
-            '-v ON_ERROR_STOP=1 -c "CREATE TABLE sample (n int); SELECT pg_sleep(15);"'
+            '-v ON_ERROR_STOP=1 -c "CREATE TABLE sample (n int); SELECT pg_sleep(45);"'
         )
         try:
             async with factory() as db:
@@ -343,12 +373,18 @@ class TestLivePool:
                         profile_snapshot=profile.model_dump(),
                     )
                     ids.append(run.id)
-            execution = asyncio.gather(*(test_runs.execute_run(run_id) for run_id in ids))
+            execution = asyncio.gather(*(deliver_check(run_id, factory) for run_id in ids))
             overlapped = False
-            for _ in range(150):
+            for _ in range(300):
                 names = (await docker("ps", "--format", "{{.Names}}")).split()
                 if all(f"tracker-check-{run_id.hex}-run" in names for run_id in ids):
                     overlapped = True
+                    for run_id in ids:
+                        info = json.loads(
+                            await docker("inspect", f"tracker-check-{run_id.hex}-run")
+                        )[0]
+                        assert info["HostConfig"]["Memory"] == 0
+                        assert info["HostConfig"]["MemorySwap"] == 0
                     break
                 if execution.done():
                     break
@@ -358,6 +394,12 @@ class TestLivePool:
             async with factory() as db:
                 rows = list((await db.scalars(sa.select(Run))).all())
                 assert len(rows) == 3
+                for row in rows:
+                    assert (
+                        row.resource_usage
+                        and row.resource_usage["diagnosis"]["category"] == "passed"
+                    )
+                    assert row.resource_usage["system_memory"]["combined_peak_bytes"] > 0
                 assert all(row.status == "passed" for row in rows), [
                     (row.status, row.error) for row in rows
                 ]
@@ -384,7 +426,7 @@ class TestLivePool:
                         profile_snapshot=negative.model_dump(),
                     )
                     ids.append(run.id)
-                process = asyncio.create_task(test_runs.execute_run(run.id))
+                process = asyncio.create_task(deliver_check(run.id, factory))
                 if expected == "cancelled":
                     for _ in range(100):
                         names = (await docker("ps", "--format", "{{.Names}}")).split()
@@ -397,6 +439,13 @@ class TestLivePool:
                     result = await db.get(Run, run.id)
                     assert result is not None
                     assert result.status == expected, (result.status, result.error)
+                    assert result.resource_usage
+                    expected_category = {
+                        "failed": "test_failure",
+                        "cancelled": "cancelled",
+                        "timed_out": "timeout",
+                    }[expected]
+                    assert result.resource_usage["diagnosis"]["category"] == expected_category
                     assert result.cleanup_status == "done", result.cleanup_error
             assert not list(pool.root().glob("run-*.json"))
             assert pool.read_json(pool.root() / "tickets.json") == {}
@@ -564,3 +613,149 @@ class TestLivePool:
         finally:
             await asyncio.to_thread(env.cleanup_environment, task_id)
             await admission.release(task_id)
+
+
+class TestHostMemoryReader:
+    async def test_image_without_shell(self, tmp_path: Path) -> None:
+        name = "tracker-memory-reader-" + uuid.uuid4().hex[:12]
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text(
+            "FROM redis:7-alpine AS tools\nFROM scratch\n"
+            "COPY --from=tools /bin/busybox /busybox\n"
+            "COPY --from=tools /lib /lib\n"
+            'ENTRYPOINT ["/busybox", "sleep", "120"]\n'
+        )
+        try:
+            await docker("build", "-t", name, str(tmp_path))
+            identity = await docker(
+                "run",
+                "-d",
+                "--name",
+                name,
+                "--network",
+                "none",
+                "--memory",
+                "32m",
+                "--memory-swap",
+                "32m",
+                name,
+            )
+            assert await docker("inspect", "--format", "{{.State.Running}}", name) == "true"
+            with pytest.raises(RuntimeError):
+                await docker("exec", name, "sh", "-c", "true")
+            measured = await admission.container_memory(docker, [identity])
+            assert 0 < measured[identity] <= 32 * 1024 * 1024
+            await docker("rm", "-f", name)
+            assert await admission.container_memory(docker, [identity]) == {}
+        finally:
+            if await docker("ps", "-aq", "--filter", f"name=^{name}$"):
+                await docker("rm", "-f", name)
+            if await docker("image", "ls", "-q", name):
+                await docker("image", "rm", name)
+
+
+class TestUnrestrictedApplication:
+    async def test_memory_can_grow_above_estimate(self, tmp_path: Path) -> None:
+        from services.test_resources import MIB, TestResourceBudget, limit_test_services
+
+        name = "tracker-soft-app-" + uuid.uuid4().hex[:12]
+        manifest = tmp_path / "compose.json"
+        command = (
+            'awk \'BEGIN { for (i=0;i<300000;i++) a[i]=sprintf("%0500d",i); '
+            'print "READY"; fflush(); system("sleep 10") }\''
+        )
+        services = {
+            "app": {
+                "image": "redis:7-alpine",
+                "network_mode": "none",
+                "entrypoint": ["sh", "-c"],
+                "command": [command],
+            }
+        }
+        limit_test_services(services, TestResourceBudget(128 * MIB, 1, 128), main_service="app")
+        manifest.write_text(json.dumps({"services": services}))
+        try:
+            await docker(
+                "compose",
+                "--project-name",
+                name,
+                "--file",
+                str(manifest),
+                "run",
+                "--name",
+                name,
+                "--no-deps",
+                "-d",
+                "app",
+            )
+            ready = False
+            for _ in range(50):
+                if "READY" in await docker("logs", name):
+                    ready = True
+                    break
+                await asyncio.sleep(0.2)
+            assert ready
+            info = json.loads(await docker("inspect", name))[0]
+            assert info["HostConfig"]["Memory"] == info["HostConfig"]["MemorySwap"] == 0
+            assert info["HostConfig"]["PidsLimit"] == 128
+            measured = await admission.container_memory(docker, [info["Id"]])
+            assert measured[info["Id"]] > 128 * MIB
+        finally:
+            if await docker("ps", "-aq", "--filter", f"name=^{name}$"):
+                await docker("rm", "-f", name)
+            await docker("compose", "--project-name", name, "--file", str(manifest), "down")
+
+
+class TestLiveGradualAdmission:
+    async def test_three_containers_use_fresh_measurements(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+        runs = [uuid.uuid4() for _ in range(3)]
+        names = [f"tracker-check-{run.hex}-run" for run in runs]
+        try:
+            for run, name in zip(runs, names, strict=True):
+                async with asyncio.timeout(90):
+                    while True:
+                        ticket, _ = await admission.acquire(
+                            docker, run, {}, build=False, limits=admission.Policy()
+                        )
+                        if ticket:
+                            break
+                        await asyncio.sleep(admission.SAMPLE_SECONDS)
+                await docker(
+                    "run",
+                    "-d",
+                    "--name",
+                    name,
+                    "--label",
+                    f"tracker.test_run={run}",
+                    "--network",
+                    "none",
+                    "--cpus",
+                    "0.25",
+                    "--pids-limit",
+                    "32",
+                    "--entrypoint",
+                    "sh",
+                    "redis:7-alpine",
+                    "-c",
+                    "sleep 120",
+                )
+            info = json.loads(await docker("inspect", *names))
+            assert all(row["State"]["Running"] for row in info)
+            assert all(
+                row["HostConfig"]["Memory"] == row["HostConfig"]["MemorySwap"] == 0 for row in info
+            )
+            fourth, reason = await admission.acquire(
+                docker, uuid.uuid4(), {}, build=False, limits=admission.Policy()
+            )
+            assert fourth is None and reason and "слота" in reason
+            tickets = pool.read_json(pool.root() / "tickets.json")
+            assert len(tickets) == 3 and {t["slot"] for t in tickets.values()} == {0, 1, 2}
+        finally:
+            for run, name in zip(runs, names, strict=True):
+                if await docker("ps", "-aq", "--filter", f"name=^{name}$"):
+                    await docker("rm", "-f", name)
+                await admission.release(run)
+        assert pool.read_json(pool.root() / "tickets.json") == {}

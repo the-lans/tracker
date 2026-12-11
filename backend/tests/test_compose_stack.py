@@ -33,6 +33,37 @@ def _volume_names(service: dict[str, Any]) -> set[str]:
     return {str(volume).split(":")[0] for volume in service.get("volumes", [])}
 
 
+class TestTestWorker:
+    def test_pool_before_consumer(self, compose: dict[str, Any]) -> None:
+        command = compose["services"]["test-worker"]["command"]
+        assert command[:2] == ["sh", "-c"]
+        startup, celery = command[2].split(" && ", 1)
+        assert startup == "python -m tasks.test_pool_startup"
+        args = shlex.split(celery)
+        assert args[:2] == ["exec", "celery"]
+        assert args[args.index("-Q") + 1] == "tests"
+
+    @pytest.mark.parametrize("ready", [True, False])
+    def test_failure_blocks_consumer(
+        self, compose: dict[str, Any], tmp_path: Path, ready: bool
+    ) -> None:
+        marker = tmp_path / "started"
+        python = tmp_path / "python"
+        python.write_text(f"#!/bin/sh\nexit {0 if ready else 1}\n")
+        python.chmod(0o755)
+        celery = tmp_path / "celery"
+        celery.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        celery.chmod(0o755)
+        result = subprocess.run(
+            compose["services"]["test-worker"]["command"],
+            env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+            capture_output=True,
+            check=False,
+        )
+        assert (result.returncode == 0) == ready
+        assert marker.exists() == ready
+
+
 class TestBackupWorker:
     def test_own_queue_one_process(self, compose: dict[str, Any]) -> None:
         command = compose["services"]["backup-worker"]["command"]
