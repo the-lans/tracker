@@ -73,3 +73,23 @@ test("адаптер пула включается только явным вы�
     method: "PATCH", body: { test_profile: expect.objectContaining({ pool_adapter: "shop-service", shared_services: true }) },
   })));
 });
+
+test("оценка RAM + swap сохраняется отдельно от лимита контейнера", async ({ api }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  const input = screen.getByLabelText("Оценка памяти прогона: RAM + swap, МиБ");
+  expect(input).toHaveValue(768);
+  await user.clear(input);
+  await user.type(input, "512");
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual({
+    method: "PATCH", path: "/repositories/r1", body: { test_profile: expect.objectContaining({ memory_reservation_mb: 512 }) },
+  }));
+});
+
+test("неверная оценка памяти не отправляется", async ({ api, toasts }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  await user.clear(screen.getByLabelText("Оценка памяти прогона: RAM + swap, МиБ"));
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  expect(toasts.error).toHaveBeenCalledWith("Оценка памяти должна быть целым числом от 128 до 1048576 МиБ");
+  expect(api.mutations()).toHaveLength(0);
+});

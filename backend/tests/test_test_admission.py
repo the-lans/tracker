@@ -303,3 +303,197 @@ class TestAdmission:
         with pytest.raises(environment.EnvironmentError):
             await worker.run_environment_operation(run, "redis")
         release.assert_awaited_once_with(run)
+
+
+class TestCombinedMemory:
+    def test_no_legacy_floor(self) -> None:
+        assert admission.required_memory({}, build=False) == 768 * MIB
+        assert (
+            admission.required_memory(
+                {"memory_reservation_mb": 1024, "shared_services": False}, build=False
+            )
+            == 1024 * MIB
+        )
+
+    @pytest.mark.parametrize("swap", [0, 2048])
+    def test_host_includes_swap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: int
+    ) -> None:
+        memory = tmp_path / "meminfo"
+        memory.write_text(f"MemAvailable: 524288 kB\nSwapFree: {swap * 1024} kB\n")
+        monkeypatch.setattr(admission, "Path", lambda _: memory)
+        assert admission.host_available() == (256 + swap) * MIB
+
+    async def test_measured_swap_is_charged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+
+        async def docker(*args: str) -> str:
+            if args[0] == "ps":
+                return "a" * 64 if "label=tracker.test_run" in args else ""
+            if args[0] == "inspect":
+                return '{"id":"' + "a" * 64 + '","name":"/tracker-check-example","running":true}'
+            assert args[0] == "run"
+            assert args[args.index("--entrypoint") + 1] == "sh"
+            assert args[args.index("--memory") + 1] == "32m"
+            return f"{'a' * 64} {100 * MIB} {200 * MIB}"
+
+        shared, runs = await admission.usage(docker)
+        assert shared == 0
+        assert runs == {"tracker-check-example": 300 * MIB}
+
+    async def test_parallel_estimates_reserve_admission_budget(
+        self, isolated: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(500 * MIB, {})))
+        monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
+        allocated = []
+        for _ in range(3):
+            run = uuid.uuid4()
+            ticket, _ = await admission.acquire(
+                AsyncMock(), run, {}, build=False, limits=admission.Policy()
+            )
+            if ticket is None:
+                break
+            cap = await admission.runtime(AsyncMock(), run, {})
+            allocated.append(cap)
+            saved = pool.read_json(pool.root() / "tickets.json")[str(run)]
+            assert saved["memory"] == cap
+        assert len(allocated) == 2
+        assert (
+            sum(allocated) + 500 * MIB + admission.CONTROLLER_RESERVE + admission.HEADROOM
+            <= 3072 * MIB
+        )
+
+    @pytest.mark.parametrize("failure", [RuntimeError("container disappeared"), OSError("socket")])
+    async def test_changed_containers_defer_admission(
+        self, isolated: None, monkeypatch: pytest.MonkeyPatch, failure: Exception
+    ) -> None:
+        monkeypatch.setattr(admission, "usage", AsyncMock(side_effect=failure))
+        run = uuid.uuid4()
+        ticket, reason = await admission.acquire(
+            AsyncMock(), run, {}, build=False, limits=admission.Policy()
+        )
+        assert ticket is None and reason and "замер" in reason
+        assert str(run) not in pool.read_json(pool.root() / "tickets.json")
+        with pytest.raises(admission.ResourceWait):
+            await admission.safe_usage(AsyncMock())
+
+    async def test_disappeared_cgroup_retries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+
+        async def docker(*args: str) -> str:
+            if args[0] == "ps":
+                return "a" * 64 if "label=tracker.test_run" in args else ""
+            if args[0] == "inspect":
+                return '{"id":"' + "a" * 64 + '","name":"/app","running":true}'
+            assert args[0] == "run"
+            return ""
+
+        with pytest.raises(RuntimeError):
+            await admission.usage(docker)
+
+    async def test_invalid_container_id_is_not_executed(self) -> None:
+        docker = AsyncMock()
+        with pytest.raises(RuntimeError):
+            await admission.container_memory(docker, ["untrusted"])
+        docker.assert_not_called()
+
+    @pytest.mark.parametrize("version,swap", [(2, True), (2, False), (1, True), (1, False)])
+    async def test_host_reader_cgroup_formats(
+        self, tmp_path: Path, version: int, swap: bool
+    ) -> None:
+        identity = "a" * 64
+        host = tmp_path / "cgroup"
+        host.mkdir()
+        if version == 2:
+            (host / "cgroup.controllers").touch()
+            directory = host / "system.slice" / f"docker-{identity}.scope"
+        else:
+            directory = host / "memory" / "docker" / identity
+        directory.mkdir(parents=True)
+        ram_file = "memory.current" if version == 2 else "memory.usage_in_bytes"
+        (directory / ram_file).write_text("100")
+        if swap:
+            filename = "memory.swap.current" if version == 2 else "memory.memsw.usage_in_bytes"
+            (directory / filename).write_text("50" if version == 2 else "150")
+
+        async def docker(*args: str) -> str:
+            script = args[args.index("-c") + 1].replace("/host-cgroup", str(host))
+            process = await asyncio.create_subprocess_exec(
+                "sh",
+                "-c",
+                script,
+                "reader",
+                identity,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            output, error = await process.communicate()
+            assert process.returncode == 0, error.decode()
+            return output.decode()
+
+        assert await admission.container_memory(docker, [identity]) == {
+            identity: 150 if swap else 100
+        }
+
+
+class TestSoftAdmission:
+    async def test_running_growth_defers_new_run_without_stopping_current(
+        self, isolated: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = uuid.uuid4()
+        ticket, _ = await admission.acquire(
+            AsyncMock(),
+            run,
+            {"memory_reservation_mb": 128},
+            build=False,
+            limits=admission.Policy(),
+        )
+        assert ticket
+        monkeypatch.setattr(
+            admission,
+            "usage",
+            AsyncMock(
+                return_value=(
+                    500 * MIB,
+                    {
+                        "tracker-check-" + run.hex + "-run": 2500 * MIB,
+                    },
+                )
+            ),
+        )
+        next_ticket, reason = await admission.acquire(
+            AsyncMock(),
+            uuid.uuid4(),
+            {"memory_reservation_mb": 128},
+            build=False,
+            limits=admission.Policy(),
+        )
+        assert next_ticket is None and reason and "памяти" in reason
+        assert str(run) in pool.read_json(pool.root() / "tickets.json")
+        assert ticket["memory"] == 128 * MIB
+
+    async def test_worker_actual_memory_is_not_counted_twice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from services.test_container_memory import MemoryUsage, TestContainerMemory
+
+        monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+        monkeypatch.setattr(
+            admission,
+            "read_test_memory",
+            AsyncMock(
+                return_value=[
+                    TestContainerMemory("w", "worker", "worker", MemoryUsage(400 * MIB, 100 * MIB)),
+                    TestContainerMemory("p", "pool", "pool", MemoryUsage(50 * MIB, 0)),
+                    TestContainerMemory("a", "app", "application", MemoryUsage(60 * MIB, 20 * MIB)),
+                ]
+            ),
+        )
+        shared, runs = await admission.usage(AsyncMock())
+        assert shared + admission.CONTROLLER_RESERVE == 550 * MIB
+        assert runs == {"app": 80 * MIB}

@@ -255,7 +255,10 @@ services:
       SLACK_USER_TOKEN: ""
       SLACK_SIGNING_SECRET: ""
       MY_SLACK_USER_ID: ""
-    command: ["celery", "-A", "tasks.celery_app", "worker", "-Q", "tests", "-O", "fair", "--concurrency", "${TEST_WORKER_CONCURRENCY:-3}", "-l", "info"]
+    command:
+      [
+        "sh", "-c", "python -m tasks.test_pool_startup && exec celery -A tasks.celery_app worker -Q tests -O fair --concurrency ${TEST_WORKER_CONCURRENCY:-3} -l info",
+      ]
 
   session-worker:
     <<: *worker

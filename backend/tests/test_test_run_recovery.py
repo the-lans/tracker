@@ -465,3 +465,62 @@ async def test_resource_wait_never_publishes_false_terminal_result(
     assert run.status == "queued"
     assert "ci_error" not in statuses and "failed" not in statuses
     dispatch.assert_called_once()
+
+
+async def test_successful_build_cleanup_error_has_infrastructure_diagnosis(
+    configured_task: tuple[Task, Repository],
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from services import test_build_cache
+
+    task, repository = configured_task
+    run = await test_runs.create_run(
+        db=db_session,
+        task=task,
+        repository_id=repository.id,
+        check="unit",
+        source="manual",
+        idempotency_key=uuid.uuid4(),
+    )
+    monkeypatch.setattr(
+        test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+    )
+    monkeypatch.setattr(test_admission, "acquire", AsyncMock(return_value=({"slot": 0}, None)))
+    monkeypatch.setattr(test_admission, "build_limit", AsyncMock(return_value=1536 * 1024**2))
+    monkeypatch.setattr(test_runs, "run_directory", lambda *_: tmp_path)
+    monkeypatch.setattr(test_build_cache, "resolve_repos_root", lambda: tmp_path)
+    commands = AsyncMock(return_value="")
+    monkeypatch.setattr(test_runs.ComposeExecutor, "command", commands)
+    monkeypatch.setattr(test_runs, "save_reports", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        test_runs, "docker_command", AsyncMock(side_effect=RuntimeError("cleanup unavailable"))
+    )
+    # Метрики не обращаются к БД конкурентно с основной проверкой.
+    original_update = test_runs.update_run
+
+    async def update(run_id: uuid.UUID, **values: Any) -> None:
+        if "heartbeat_at" not in values:
+            await original_update(run_id, **values)
+
+    async def prepare(executor: test_runs.ComposeExecutor) -> None:
+        (tmp_path / "compose.json").write_text('{"services":{}}')
+        await test_runs.build_test_images(executor)
+
+    async def cleanup(*args: Any, **kwargs: Any) -> None:
+        await original_update(run.id, cleanup_status="done")
+
+    monkeypatch.setattr(test_runs, "update_run", update)
+    monkeypatch.setattr(test_runs, "prepare", prepare)
+    monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
+    await test_runs.execute_run(run.id)
+    await db_session.refresh(run)
+    assert commands.await_count == 2  # create + build успешны, тесты не запускались
+    assert run.status == "ci_error" and run.termination_reason == "builder_cleanup_error"
+    assert run.resource_usage
+    diagnosis = run.resource_usage["diagnosis"]
+    assert diagnosis["phase"] == "builder_cleanup"
+    assert diagnosis["category"] == "infrastructure"
+    assert "Сборка завершена" in diagnosis["reason"]
+    assert run.error and "cleanup unavailable" in run.error

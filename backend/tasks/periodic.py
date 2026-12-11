@@ -42,6 +42,7 @@ from services.calendar_sync import sync_all_calendars
 from services.claude_config import resolve_sessions_root
 from services.container_snapshot import store_container_snapshot
 from services.docker_image_cleanup import CLEANUP_TASK, cleanup_docker_images, observe_docker_images
+from services.errors import ValidationError
 from services.events import purge_old_events
 from services.google_calendar import open_google_calendar_client
 from services.limit_wait import limit_waits_to_resume
@@ -65,7 +66,8 @@ from services.task_dispatcher import dispatch_queued_tasks, pending_queue_sessio
 from services.task_retention import ArtifactsPass, SessionHistoryPass
 from services.task_workspace import resolve_repos_root
 from services.test_build_cache import cleanup_build_cache
-from services.test_runs import recover_runs
+from services.test_runs import docker_command, recover_runs
+from services.test_service_pool import ensure_persistent_services
 from services.volume_usage import store_volume_usage
 from tasks.async_runner import run_with_fresh_pool
 from tasks.celery_app import (
@@ -442,9 +444,12 @@ def refresh_task_containers() -> None:
 @celery_app.task(name="purge_orphaned_docker_containers")
 def purge_orphaned_docker_containers() -> None:
     async def body(_db_session: AsyncSession) -> None:
+        try:
+            await ensure_persistent_services(docker_command)
+        except (RuntimeError, OSError, TimeoutError, ValidationError) as exc:
+            logger.warning("test_service_pool_recovery_failed", error_type=type(exc).__name__)
         await recover_runs()
         from services import test_admission
-        from services.test_runs import docker_command
 
         await test_admission.recover_orphans(docker_command)
         await cleanup_build_cache(_db_session)

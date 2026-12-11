@@ -109,6 +109,8 @@ class TestLivePool:
                 await pool.redis(docker, "SET", db + "_same-key", str(index), slot=index)
 
             await asyncio.gather(*(exercise(i) for i in range(3)))
+            # Повторный прогрев постоянного пула не стирает данные активных прогонов.
+            await pool.ensure_persistent_services(docker)
             # PostgreSQL не даёт роли первого прогона подключиться к базе второго.
             with pytest.raises(RuntimeError):
                 await docker(
@@ -349,6 +351,12 @@ class TestLivePool:
                 names = (await docker("ps", "--format", "{{.Names}}")).split()
                 if all(f"tracker-check-{run_id.hex}-run" in names for run_id in ids):
                     overlapped = True
+                    for run_id in ids:
+                        info = json.loads(
+                            await docker("inspect", f"tracker-check-{run_id.hex}-run")
+                        )[0]
+                        assert info["HostConfig"]["Memory"] == 0
+                        assert info["HostConfig"]["MemorySwap"] == 0
                     break
                 if execution.done():
                     break
@@ -358,6 +366,12 @@ class TestLivePool:
             async with factory() as db:
                 rows = list((await db.scalars(sa.select(Run))).all())
                 assert len(rows) == 3
+                for row in rows:
+                    assert (
+                        row.resource_usage
+                        and row.resource_usage["diagnosis"]["category"] == "passed"
+                    )
+                    assert row.resource_usage["system_memory"]["combined_peak_bytes"] > 0
                 assert all(row.status == "passed" for row in rows), [
                     (row.status, row.error) for row in rows
                 ]
@@ -397,6 +411,13 @@ class TestLivePool:
                     result = await db.get(Run, run.id)
                     assert result is not None
                     assert result.status == expected, (result.status, result.error)
+                    assert result.resource_usage
+                    expected_category = {
+                        "failed": "test_failure",
+                        "cancelled": "cancelled",
+                        "timed_out": "timeout",
+                    }[expected]
+                    assert result.resource_usage["diagnosis"]["category"] == expected_category
                     assert result.cleanup_status == "done", result.cleanup_error
             assert not list(pool.root().glob("run-*.json"))
             assert pool.read_json(pool.root() / "tickets.json") == {}
@@ -564,3 +585,94 @@ class TestLivePool:
         finally:
             await asyncio.to_thread(env.cleanup_environment, task_id)
             await admission.release(task_id)
+
+
+class TestHostMemoryReader:
+    async def test_image_without_shell(self, tmp_path: Path) -> None:
+        name = "tracker-memory-reader-" + uuid.uuid4().hex[:12]
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text(
+            "FROM redis:7-alpine AS tools\nFROM scratch\n"
+            "COPY --from=tools /bin/busybox /busybox\n"
+            "COPY --from=tools /lib /lib\n"
+            'ENTRYPOINT ["/busybox", "sleep", "120"]\n'
+        )
+        try:
+            await docker("build", "-t", name, str(tmp_path))
+            identity = await docker(
+                "run",
+                "-d",
+                "--name",
+                name,
+                "--network",
+                "none",
+                "--memory",
+                "32m",
+                "--memory-swap",
+                "32m",
+                name,
+            )
+            assert await docker("inspect", "--format", "{{.State.Running}}", name) == "true"
+            with pytest.raises(RuntimeError):
+                await docker("exec", name, "sh", "-c", "true")
+            measured = await admission.container_memory(docker, [identity])
+            assert 0 < measured[identity] <= 32 * 1024 * 1024
+            await docker("rm", "-f", name)
+            assert await admission.container_memory(docker, [identity]) == {}
+        finally:
+            if await docker("ps", "-aq", "--filter", f"name=^{name}$"):
+                await docker("rm", "-f", name)
+            if await docker("image", "ls", "-q", name):
+                await docker("image", "rm", name)
+
+
+class TestUnrestrictedApplication:
+    async def test_memory_can_grow_above_estimate(self, tmp_path: Path) -> None:
+        from services.test_resources import MIB, TestResourceBudget, limit_test_services
+
+        name = "tracker-soft-app-" + uuid.uuid4().hex[:12]
+        manifest = tmp_path / "compose.json"
+        command = (
+            'awk \'BEGIN { for (i=0;i<300000;i++) a[i]=sprintf("%0500d",i); '
+            'print "READY"; fflush(); system("sleep 10") }\''
+        )
+        services = {
+            "app": {
+                "image": "redis:7-alpine",
+                "network_mode": "none",
+                "entrypoint": ["sh", "-c"],
+                "command": [command],
+            }
+        }
+        limit_test_services(services, TestResourceBudget(128 * MIB, 1, 128), main_service="app")
+        manifest.write_text(json.dumps({"services": services}))
+        try:
+            await docker(
+                "compose",
+                "--project-name",
+                name,
+                "--file",
+                str(manifest),
+                "run",
+                "--name",
+                name,
+                "--no-deps",
+                "-d",
+                "app",
+            )
+            ready = False
+            for _ in range(50):
+                if "READY" in await docker("logs", name):
+                    ready = True
+                    break
+                await asyncio.sleep(0.2)
+            assert ready
+            info = json.loads(await docker("inspect", name))[0]
+            assert info["HostConfig"]["Memory"] == info["HostConfig"]["MemorySwap"] == 0
+            assert info["HostConfig"]["PidsLimit"] == 128
+            measured = await admission.container_memory(docker, [info["Id"]])
+            assert measured[info["Id"]] > 128 * MIB
+        finally:
+            if await docker("ps", "-aq", "--filter", f"name=^{name}$"):
+                await docker("rm", "-f", name)
+            await docker("compose", "--project-name", name, "--file", str(manifest), "down")

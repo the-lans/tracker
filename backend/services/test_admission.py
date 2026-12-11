@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
-import json
 import shutil
 import uuid
 from collections.abc import AsyncIterator
@@ -26,9 +25,11 @@ from db.models.settings import SYSTEM_SETTINGS_ROW_ID, SystemSettings
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
 from services import test_service_pool as pool
-from services.test_resources import MIB, TestResourceBudget, memory_bytes
+from services.test_container_memory import container_memory as read_container_memory
+from services.test_container_memory import read_test_memory
+from services.test_resources import MIB
 from services.test_run_lock import execution_lock
-from services.test_service_pool import LABEL, Docker, pool_name, read_json, root, write_json
+from services.test_service_pool import Docker, pool_name, read_json, root, write_json
 
 logger = get_logger("test_admission")
 CONTROLLER_RESERVE = 384 * MIB
@@ -115,31 +116,20 @@ async def control_lock() -> AsyncIterator[None]:
 
 
 async def usage(docker: Docker) -> tuple[int, dict[str, int]]:
-    ids = (await docker("ps", "-q", "--filter", f"label={LABEL}={pool_name()}")).split()
-    ids += (await docker("ps", "-q", "--filter", "label=tracker.test_run")).split()
-    ids += (await docker("ps", "-q", "--filter", "label=tracker.test-environment=1")).split()
-    agents = (
-        await docker("ps", "--format", "{{.Names}}", "--filter", "label=tracker.test_agent")
-    ).split()
-    ids += agents
-    if not ids:
-        with pool.state_lock():
-            write_json(root() / "ready.json", {})
-        return 0, {}
-    rows = (await docker("stats", "--no-stream", "--format", "{{json .}}", *ids)).splitlines()
+    snapshot = await read_test_memory(docker)
     shared = 0
     runs: dict[str, int] = {}
     observed = set()
-    for row in rows:
-        data = json.loads(row)
-        # docker stats показывает working set. Дополнительный запас учитывается отдельно.
-        consumed = memory_bytes(data["MemUsage"].split("/")[0].strip())
-        name = data["Name"]
-        observed.add(name)
-        if name.startswith(pool_name() + "-") or name in agents:
+    for row in snapshot:
+        observed.add(row.name)
+        consumed = row.memory.total_bytes
+        if row.kind == "worker":
+            # Минимальный резерв исполнителя учитывается отдельно.
+            shared += max(0, consumed - CONTROLLER_RESERVE)
+        elif row.kind in {"pool", "agent"}:
             shared += consumed
         else:
-            runs[name] = consumed
+            runs[row.name] = consumed
     with pool.state_lock():
         ready = read_json(root() / "ready.json")
         current = {key: value for key, value in ready.items() if f"{pool_name()}-{key}" in observed}
@@ -148,26 +138,39 @@ async def usage(docker: Docker) -> tuple[int, dict[str, int]]:
     return shared, runs
 
 
+async def safe_usage(docker: Docker) -> tuple[int, dict[str, int]]:
+    try:
+        return await usage(docker)
+    except (RuntimeError, OSError, TimeoutError) as exc:
+        raise ResourceWait("Повторный замер памяти тестовых контейнеров") from exc
+
+
+async def container_memory(docker: Docker, ids: list[str]) -> dict[str, int]:
+    """Совместимый интерфейс для учёта суммарной RAM + swap."""
+    return {
+        key: value.total_bytes for key, value in (await read_container_memory(docker, ids)).items()
+    }
+
+
 def host_available() -> int | None:
-    # В Linux-контейнере /proc показывает доступную RAM сервера. Swap не считаем.
+    # Общий ресурс сервера: доступная RAM и свободный swap, с резервом для ОС.
     source = Path("/proc/meminfo")
     if not source.exists():
         return None  # локальная проверка на macOS; бюджет Docker всё равно учитывается
-    for line in source.read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return max(0, int(line.split()[1]) * 1024 - HOST_RESERVE)
-    raise RuntimeError("Не удалось определить доступную память сервера")
+    values = {
+        line.split(":", 1)[0]: int(line.split()[1]) * 1024
+        for line in source.read_text().splitlines()
+        if line.startswith(("MemAvailable:", "SwapFree:"))
+    }
+    if "MemAvailable" not in values:
+        raise RuntimeError("Не удалось определить доступную память сервера")
+    return max(0, values["MemAvailable"] + values.get("SwapFree", 0) - HOST_RESERVE)
 
 
 def required_memory(profile: dict[str, Any], *, build: bool) -> int:
     if build:
         return MIN_BUILD_MEMORY
-    memory = int(profile.get("memory_reservation_mb", DEFAULT_APPLICATION_MEMORY_MB)) * MIB
-    if not profile.get("shared_services", True) or not (
-        profile.get("pool_adapter") or profile.get("runner_image") or profile.get("_environment")
-    ):
-        memory = max(memory, TestResourceBudget.from_environment().memory)
-    return memory
+    return int(profile.get("memory_reservation_mb", DEFAULT_APPLICATION_MEMORY_MB)) * MIB
 
 
 async def acquire(
@@ -191,7 +194,11 @@ async def acquire(
         others = {key: value for key, value in tickets.items() if key != str(run_id)}
         if len(others) >= limits.parallel:
             return None, "Ожидание свободного слота тестового исполнителя"
-        shared, measured = await usage(docker)
+        try:
+            shared, measured = await usage(docker)
+        except (RuntimeError, OSError, TimeoutError) as exc:
+            logger.warning("test_memory_snapshot_deferred", error_type=type(exc).__name__)
+            return None, "Повторный замер памяти тестовых контейнеров"
         occupied = {ticket["slot"] for ticket in others.values()}
         slot = int(previous["slot"]) if previous else next(i for i in range(3) if i not in occupied)
         pending = {**tickets, str(run_id): {"slot": slot, "pool_roles": expected_roles(profile)}}
@@ -228,6 +235,7 @@ async def acquire(
             "budget": limits.memory,
             "memory": min(MAX_BUILD_MEMORY, free) if build else required,
             "stage": "build" if build else "run",
+            "parallel": limits.parallel,
             "pool_roles": expected_roles(profile),
             "kind": "environment" if profile.get("_environment") else "run",
         }
@@ -237,7 +245,7 @@ async def acquire(
 
 
 async def runtime(docker: Docker, run_id: uuid.UUID, profile: dict[str, Any]) -> int:
-    """Переход build -> run: уменьшение либо проверка возможности расширения."""
+    """Проверка допуска фазы run; оценка не становится лимитом Docker."""
     limits = await policy()
     async with control_lock():
         path = root() / "tickets.json"
@@ -245,7 +253,7 @@ async def runtime(docker: Docker, run_id: uuid.UUID, profile: dict[str, Any]) ->
         ticket = tickets[str(run_id)]
         # Уменьшение настройки не отменяет уже допущенный прогон.
         admitted_budget = max(limits.memory, int(ticket.get("budget", limits.memory)))
-        shared, measured = await usage(docker)
+        shared, measured = await safe_usage(docker)
         other_tickets = {k: t for k, t in tickets.items() if k != str(run_id)}
         # Не считаем собственное приложение второй раз при переходе фазы.
         prefix = "tracker-check-" + run_id.hex
@@ -264,7 +272,7 @@ async def runtime(docker: Docker, run_id: uuid.UUID, profile: dict[str, Any]) ->
             raise ResourceWait("Ожидание памяти для запуска приложения после подготовки")
         ticket.update(memory=required, stage="run")
         write_json(path, tickets)
-        return free
+        return required
 
 
 async def build_limit(docker: Docker, run_id: uuid.UUID) -> int:
@@ -273,7 +281,7 @@ async def build_limit(docker: Docker, run_id: uuid.UUID) -> int:
         path = root() / "tickets.json"
         tickets = read_json(path)
         admitted_budget = max(limits.memory, int(tickets[str(run_id)].get("budget", limits.memory)))
-        shared, measured = await usage(docker)
+        shared, measured = await safe_usage(docker)
         other_tickets = {k: t for k, t in tickets.items() if k != str(run_id)}
         other = committed(other_tickets, {n: v for n, v in measured.items() if run_id.hex not in n})
         available = (

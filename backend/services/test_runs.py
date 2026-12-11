@@ -56,7 +56,7 @@ from services.test_resources import (
     memory_bytes,
 )
 from services.test_run_lock import execution_lock
-from services.test_run_metrics import SAMPLE_INTERVAL_SECONDS, TestRunMonitor
+from services.test_run_metrics import SAMPLE_INTERVAL_SECONDS, TestRunMonitor, diagnose_result
 from services.test_run_recovery import (
     INFRA_RETRY_DELAY_SECONDS,
     MAX_INFRA_RETRIES,
@@ -954,9 +954,6 @@ async def prepare(executor: ComposeExecutor) -> None:
             run.profile = {
                 **run.profile,
                 "shared_services": False,
-                "memory_reservation_mb": max(
-                    profile.memory_reservation_mb, legacy_budget.memory // (1024 * 1024)
-                ),
             }
             await update_run(run.id, profile=run.profile)
     if ticket:
@@ -966,6 +963,7 @@ async def prepare(executor: ComposeExecutor) -> None:
             pids=budget.pids,
         )
     explicit_memory = {}
+    explicit_swap = {}
     for key, service in config["services"].items():
         configured = service.get("deploy", {}).get("resources", {}).get("limits", {})
         limits = [
@@ -975,6 +973,9 @@ async def prepare(executor: ComposeExecutor) -> None:
         ]
         if limits:
             explicit_memory[key] = min(limits)
+        combined = service.get("memswap_limit")
+        if combined not in (None, 0, -1):
+            explicit_swap[key] = memory_bytes(combined)
     config = await isolated_config(
         config,
         snapshot=snapshot,
@@ -1001,6 +1002,8 @@ async def prepare(executor: ComposeExecutor) -> None:
     manifest.write_text(json.dumps(config))
     if any(service.get("build") for service in config["services"].values()):
         await build_test_images(executor)
+        if executor.resource_monitor is not None:
+            executor.resource_monitor.set_phase("preparation")
         # run не поддерживает --no-build. Исключаем неявную сборку самим манифестом.
         for service in config["services"].values():
             if service.pop("build", None):
@@ -1028,13 +1031,15 @@ async def prepare(executor: ComposeExecutor) -> None:
         )
     if ticket:
         available = await test_admission.runtime(docker_command, run.id, run.profile)
-        # Приложение может расти в пределах свободного бюджета, а не только оценки.
+        # Оценка используется только для допуска, память приложения не ограничивается.
         for key, service in config["services"].items():
             service.pop("mem_limit", None)
             service.pop("memswap_limit", None)
             service.get("deploy", {}).get("resources", {}).get("limits", {}).pop("memory", None)
             if key in explicit_memory:
                 service["mem_limit"] = explicit_memory[key]
+            if key in explicit_swap:
+                service["memswap_limit"] = explicit_swap[key]
         limit_test_services(
             config["services"],
             TestResourceBudget(
@@ -1068,6 +1073,8 @@ async def build_test_images(executor: ComposeExecutor) -> None:
     if executor.admission:
         memory = await test_admission.build_limit(docker_command, executor.run.id)
         budget = TestResourceBudget(memory=memory, cpus=budget.cpus, pids=budget.pids)
+    if executor.resource_monitor is not None:
+        executor.resource_monitor.set_phase("build")
     name = project_name(executor.run.id)
     config = executor.directory / _BUILDER_CONFIG_NAME
     config.write_text(_BUILDER_CONFIG)
@@ -1085,10 +1092,6 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                 _BUILDER_DRIVER,
                 "--buildkitd-config",
                 str(config),
-                "--driver-opt",
-                f"memory={budget.memory}",
-                "--driver-opt",
-                f"memory-swap={budget.memory}",
                 "--driver-opt",
                 f"cpu-period={CPU_PERIOD}",
                 "--driver-opt",
@@ -1116,15 +1119,23 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                 except Exception:
                     logger.warning("test_builder_metrics_failed", run_id=str(executor.run.id))
         finally:
+            if pending_error is None and executor.resource_monitor is not None:
+                executor.resource_monitor.set_phase("builder_cleanup")
             await remove_test_builder(executor.run.id, pending_error=pending_error)
+
+
+class BuilderCleanupFailed(RuntimeError):
+    """Сборка успешна, но удаление её сборщика не подтверждено."""
 
 
 async def remove_test_builder(run_id: uuid.UUID, *, pending_error: BaseException | None) -> None:
     try:
         await docker_command("buildx", "rm", "--force", project_name(run_id))
-    except (RuntimeError, OSError, TimeoutError):
+    except (RuntimeError, OSError, TimeoutError) as exc:
         if pending_error is None:
-            raise
+            raise BuilderCleanupFailed(
+                f"Сборка завершена; не удалось удалить сборщик BuildKit: {exc}"
+            ) from exc
         logger.warning("test_builder_cleanup_failed", run_id=str(run_id))
 
 
@@ -1532,6 +1543,8 @@ async def _execute_owned_attempt(
         run_id,
         docker_command,
         lambda text: redact(text, run.profile.get("environment", {})),
+        budget_bytes=admission.get("budget") if admission else None,
+        parallel_limit=admission.get("parallel", 3) if admission else 3,
     )
 
     executor.resource_monitor = monitor
@@ -1557,6 +1570,7 @@ async def _execute_owned_attempt(
             await prepare(executor)
             await update_run(run_id, status="running")
             executing = True
+            monitor.set_phase("tests")
             command = run.profile["commands"][run.check]
             await executor.command(
                 executor.compose(
@@ -1616,6 +1630,9 @@ async def _execute_owned_attempt(
                 f"Команда завершилась с кодом {exc.exit_code}; результат не определён. "
                 "Укажите коды провала проверки в профиле репозитория."
             )
+    except BuilderCleanupFailed as exc:
+        error = str(exc)
+        termination_reason = "builder_cleanup_error"
     except asyncio.CancelledError:
         termination_reason = "executor_cancelled"
         error = "Исполнитель проверки был прерван; результат не подтверждён"
@@ -1658,9 +1675,35 @@ async def _execute_owned_attempt(
             error = "Docker подтвердил нехватку памяти (OOM): " + ", ".join(
                 row.service for row in resources.containers if row.oom_killed
             )
+        application = next(
+            (row for row in resources.containers if row.name == f"{project_name(run_id)}-run"),
+            None,
+        )
+        command_started = (
+            application.status in {"running", "exited", "removed"}
+            if application
+            else None
+            if resources.collection_error
+            else False
+        )
+        resources.diagnosis = diagnose_result(
+            status=status,
+            phase=resources.phase,
+            exit_code=exit_code,
+            termination_reason=termination_reason,
+            oom=termination_reason == "oom_killed",
+            command_started=command_started,
+        )
         try:
             reports = await save_reports(run, task, directory, container_expected=executing)
         except (OSError, ValidationError, TimeoutError) as exc:
+            resources.diagnosis = diagnose_result(
+                status="ci_error",
+                phase="reports",
+                exit_code=exit_code,
+                termination_reason="report_error",
+                oom=False,
+            )
             await update_run(
                 run_id,
                 status="ci_error",

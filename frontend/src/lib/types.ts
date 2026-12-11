@@ -1167,6 +1167,10 @@ export interface ContainerResources {
   memory_bytes: number | null;
   memory_peak_bytes: number | null;
   memory_limit_bytes: number | null;
+  swap_bytes?: number | null;
+  swap_peak_bytes?: number | null;
+  combined_bytes?: number | null;
+  combined_peak_bytes?: number | null;
   cpu_percent: number | null;
   cpu_peak_percent: number | null;
   cpu_limit: number | null;
@@ -1179,7 +1183,39 @@ export interface ContainerResources {
   logs: string | null;
 }
 
+export interface MemoryTotals {
+  ram_bytes: number;
+  swap_bytes: number;
+  combined_bytes: number;
+  ram_peak_bytes: number;
+  swap_peak_bytes: number;
+  combined_peak_bytes: number;
+}
+
+export interface SystemMemoryResources extends MemoryTotals {
+  measured_at: string;
+  budget_bytes: number | null;
+  budget_exceeded: boolean;
+  active_runs: number;
+  parallel_limit: number;
+  estimated_runs_bytes: number;
+  host_available_ram_bytes: number | null;
+  host_free_swap_bytes: number | null;
+  components: Record<string, MemoryTotals>;
+}
+
+export interface TestRunDiagnosis {
+  category: string;
+  phase: string;
+  reason: string;
+  exit_code: number | null;
+}
+
 export interface RunResources {
+  system_memory?: SystemMemoryResources | null;
+  phase?: string | null;
+  phases?: { phase: string; started_at: string; finished_at: string | null; duration_seconds: number }[];
+  diagnosis?: TestRunDiagnosis | null;
   wait_reason?: string | null;
   measured_at: string | null;
   containers: ContainerResources[];
