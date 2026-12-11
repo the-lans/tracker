@@ -1456,3 +1456,250 @@ class TestMetricFailureIsolation:
         monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
         output = await test_runs.docker_command("logs", "container")
         assert "out" in output and "err" in output and "\ufffd" in output
+
+
+class TestMemoryHistoryIntegration:
+    @pytest.mark.parametrize("complete", [True, False])
+    async def test_real_history_is_loaded_and_used_for_admission(
+        self,
+        complete: bool,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from services import test_memory_history as history
+        from services import test_service_pool as pool
+        from services.test_resources import MIB
+
+        task, repository = configured_task
+        monkeypatch.setattr(
+            history, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(history, "task_repos_path", lambda _: str(tmp_path))
+        monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+        monkeypatch.setattr(test_admission, "usage", AsyncMock(return_value=(500 * MIB, {})))
+        profile = repository.test_profile
+        assert profile is not None
+        previous = await test_runs.create_run(
+            db=db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        (tmp_path / repository.name).mkdir()
+        keys = history.configuration_keys(previous.profile, tmp_path / repository.name, "unit")
+        previous.status = "passed"
+        previous.finished_at = datetime.now(UTC)
+        previous.resource_usage = {
+            "memory_history": {"keys": keys},
+            "memory_observations": {
+                "run": {"complete": complete, "samples": 5, "combined_peak_bytes": 400 * MIB}
+            },
+        }
+        await db_session.commit()
+        current = await test_runs.create_run(
+            db=db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        learned = await history.prepare(current)
+        assert learned["estimates"]["run"] == {
+            "memory": 460 * MIB,
+            "source": "history",
+            "samples": 1,
+            "partial_samples": int(not complete),
+        }
+        ticket, _ = await test_admission.acquire(
+            AsyncMock(),
+            current.id,
+            {**current.profile, "memory_history": learned},
+            build=False,
+            limits=test_admission.Policy(),
+        )
+        assert ticket and ticket["memory"] == 460 * MIB
+
+
+class TestAdmissionCleanup:
+    @pytest.fixture
+    async def admitted_run(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> TestRun:
+        monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path))
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(test_runs, "docker_command", AsyncMock(return_value=""))
+        monkeypatch.setattr(test_admission, "usage", AsyncMock(return_value=(500 * 1024**2, {})))
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db=db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        ticket, _ = await test_admission.acquire(
+            AsyncMock(), run.id, run.profile, build=False, limits=test_admission.Policy()
+        )
+        assert ticket
+        return run
+
+    async def test_sql_cleanup_failure_keeps_slot_without_global_startup_barrier(
+        self,
+        admitted_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from services import test_service_pool as pool
+
+        run = admitted_run
+        run.status = "passed"
+        await db_session.commit()
+        monkeypatch.setattr(pool, "cleanup", AsyncMock(side_effect=RuntimeError("SQL недоступен")))
+        with pytest.raises(RuntimeError, match="SQL недоступен"):
+            await test_runs._cleanup_run(run.id, include_agent=True)
+        await db_session.refresh(run)
+        assert run.cleanup_status == "failed"
+        held = pool.read_json(pool.root() / "tickets.json")[str(run.id)]
+        assert held["stage"] == "cleanup" and held["memory"] > 0
+        next_ticket, _ = await test_admission.acquire(
+            AsyncMock(), uuid.uuid4(), {}, build=False, limits=test_admission.Policy()
+        )
+        assert next_ticket and next_ticket["slot"] != held["slot"]
+
+    async def test_report_failure_finishes_startup_before_cleanup_is_called(
+        self,
+        admitted_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from services import test_service_pool as pool
+
+        run = admitted_run
+        monkeypatch.setattr(test_runs, "prepare", AsyncMock())
+        monkeypatch.setattr(test_runs.ComposeExecutor, "command", AsyncMock(return_value=""))
+        monkeypatch.setattr(
+            test_runs, "save_reports", AsyncMock(side_effect=OSError("диск недоступен"))
+        )
+        held = pool.read_json(pool.root() / "tickets.json")[str(run.id)]
+        assert await test_runs._execute_owned_attempt(run.id, admission=held)
+        await db_session.refresh(run)
+        assert run.termination_reason == "report_error" and run.cleanup_status == "failed"
+        saved = pool.read_json(pool.root() / "tickets.json")[str(run.id)]
+        assert saved["stage"] == "cleanup" and saved["slot"] == held["slot"]
+
+
+class TestAdmissionDeferralRace:
+    @pytest.fixture
+    async def waiting_run(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> TestRun:
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path))
+        # Разные identity map: исполнитель держит устаревший снимок, родитель пишет отдельно.
+        sessions = async_sessionmaker(
+            bind=db_session.bind, expire_on_commit=False, join_transaction_mode="create_savepoint"
+        )
+        monkeypatch.setattr(test_runs, "async_session_factory", sessions)
+        monkeypatch.setattr(test_agent, "async_session_factory", sessions)
+        monkeypatch.setattr("services.test_memory_history.prepare", AsyncMock(return_value={}))
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db=db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        run.status = "agent"
+        await db_session.commit()
+        return run
+
+    @pytest.mark.parametrize("terminal_status", ["ci_error", "cancelled", "failed", "passed"])
+    async def test_parent_finishes_during_admission_without_redelivery(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        terminal_status: str,
+    ) -> None:
+        from tasks.test_runs import execute_test_run
+
+        run = waiting_run
+
+        async def reject_after_parent_finishes(*args: Any, **kwargs: Any) -> tuple[None, str]:
+            if terminal_status in {"ci_error", "cancelled"}:
+                if terminal_status == "cancelled":
+                    await test_runs.update_run(run.id, cancel_requested=True)
+                await test_agent.record_agent_failure(run.id, "SDK завершился", "agent_error")
+            else:
+                await test_runs.update_run(
+                    run.id,
+                    status=terminal_status,
+                    finished_at=datetime.now(UTC),
+                    termination_reason="parent_result",
+                    resource_usage={"phase": "tests"},
+                )
+            return None, "Ожидание памяти"
+
+        monkeypatch.setattr(
+            test_admission, "acquire", AsyncMock(side_effect=reject_after_parent_finishes)
+        )
+        dispatch = AsyncMock()
+        monkeypatch.setattr(execute_test_run, "apply_async", dispatch)
+        assert await test_runs._execute_attempt(run.id) is False
+        await db_session.refresh(run)
+        assert run.status == terminal_status and run.finished_at is not None
+        assert not (run.resource_usage or {}).get("wait_reason")
+        assert run.termination_reason == (
+            "user_cancelled"
+            if terminal_status == "cancelled"
+            else "agent_error"
+            if terminal_status == "ci_error"
+            else "parent_result"
+        )
+        dispatch.assert_not_called()
+
+    @pytest.mark.parametrize("initial_status", ["agent", "queued", "retrying"])
+    async def test_waiting_run_is_redelivered_only_after_committed_transition(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        initial_status: str,
+    ) -> None:
+        from unittest.mock import Mock
+
+        from tasks.test_runs import execute_test_run
+
+        run = waiting_run
+        run.status = initial_status
+        await db_session.commit()
+        monkeypatch.setattr(
+            test_admission, "acquire", AsyncMock(return_value=(None, "Ожидание памяти"))
+        )
+        dispatch = Mock()
+        monkeypatch.setattr(execute_test_run, "apply_async", dispatch)
+        assert await test_runs._execute_attempt(run.id) is None
+        await db_session.refresh(run)
+        assert run.status == ("queued" if initial_status == "agent" else initial_status)
+        assert run.resource_usage and run.resource_usage["wait_reason"] == "Ожидание памяти"
+        assert run.finished_at is None
+        dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)

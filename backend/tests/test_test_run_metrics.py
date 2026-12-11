@@ -285,3 +285,43 @@ class TestSoftMemoryMetrics:
             ("tests", 4),
         ]
         assert all(phase.finished_at for phase in result.phases)
+
+
+class TestMemoryObservations:
+    @pytest.mark.parametrize("errors", [0, 1])
+    def test_own_phase_peaks_exclude_pool_and_other_runs(self, errors: int) -> None:
+        from unittest.mock import AsyncMock
+
+        from services.test_container_memory import MemoryUsage, TestContainerMemory
+
+        run = uuid.uuid4()
+        monitor = TestRunMonitor(run, AsyncMock(), lambda text: text)
+        monitor.set_phase("build")
+        for ram, swap in [(100, 50), (130, 0)]:
+            monitor._observe_memory(
+                [
+                    TestContainerMemory(
+                        "b", monitor.builder_name, "application", MemoryUsage(ram, swap)
+                    ),
+                    TestContainerMemory("p", "pool", "pool", MemoryUsage(900, 0)),
+                    TestContainerMemory(
+                        "other", "tracker-check-other-run", "application", MemoryUsage(500, 0)
+                    ),
+                ]
+            )
+        monitor.snapshot.memory_observations["build"].errors = errors
+        monitor.set_phase("builder_cleanup")
+        build = monitor.snapshot.memory_observations["build"]
+        assert build.samples == 2 and build.complete == (errors == 0)
+        assert build.ram_peak_bytes == 130 and build.swap_peak_bytes == 50
+        assert build.combined_peak_bytes == 150  # Максимум суммы, не сумма максимумов.
+        monitor.set_phase("tests")
+        monitor._observe_memory(
+            [
+                TestContainerMemory(
+                    "app", f"tracker-check-{run.hex}-run", "application", MemoryUsage(80, 10)
+                )
+            ]
+        )
+        assert monitor.snapshot.memory_observations["run"].combined_peak_bytes == 90
+        assert monitor.snapshot.memory_observations["build"] == build

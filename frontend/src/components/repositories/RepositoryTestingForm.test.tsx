@@ -77,7 +77,7 @@ test("адаптер пула включается только явным вы�
 test("оценка RAM + swap сохраняется отдельно от лимита контейнера", async ({ api }) => {
   const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
   const input = screen.getByLabelText("Оценка памяти прогона: RAM + swap, МиБ");
-  expect(input).toHaveValue(768);
+  expect(input).toHaveValue(256);
   await user.clear(input);
   await user.type(input, "512");
   await user.click(screen.getByRole("button", { name: "Сохранить" }));

@@ -34,7 +34,7 @@ class TestProfile(BaseModel):
     report_paths: list[str] = Field(default_factory=list)
     pool_adapter: Literal["shop-service", "master-api", "generic"] | None = None
     shared_services: bool = True
-    memory_reservation_mb: int = Field(default=768, ge=128, le=1048576)
+    memory_reservation_mb: int = Field(default=256, ge=128, le=1048576)
 
     @field_validator("compose_files", "report_paths")
     @classmethod
@@ -75,6 +75,7 @@ class TestProfile(BaseModel):
 class TestExecutionProfile(TestProfile):
     """Внутренний снимок запуска; настройки репозитория не изменяются."""
 
+    memory_history: dict[str, Any] = Field(default_factory=dict)
     runner_image: str | None = None
     services: list[Literal["mysql", "postgres", "redis"]] = Field(default_factory=list)
     command_request: dict[str, Any] | None = None

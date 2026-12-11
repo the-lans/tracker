@@ -29,7 +29,7 @@ from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
-from services import test_admission, test_service_pool
+from services import test_admission, test_memory_history, test_service_pool
 from services.ci_log_files import LogWriter, log_relative
 from services.ci_log_files import redact as redact
 from services.ci_turn_gate import gate_key, request_key, reservation_key
@@ -859,6 +859,14 @@ async def prepare(executor: ComposeExecutor) -> None:
         # Поток копирования должен закончить запись до удаления снимка.
         await copying
         raise
+    if executor.resource_monitor is not None and run.profile.get("memory_history"):
+        keys = await asyncio.to_thread(
+            test_memory_history.configuration_keys, run.profile, snapshot, run.check
+        )
+        executor.resource_monitor.snapshot.memory_history = {
+            **executor.resource_monitor.snapshot.memory_history,
+            "keys": keys,
+        }
     example = inside(snapshot, ".env.example")
     env_file = snapshot / ".env"
     variables = "\n".join(
@@ -1102,7 +1110,12 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                 "restart-policy=no",
             ]
         )
-        with build_cache(run=executor.run, manifest=executor.directory / "compose.json"):
+        with build_cache(run=executor.run, manifest=executor.directory / "compose.json") as cache:
+            if executor.resource_monitor is not None:
+                executor.resource_monitor.snapshot.memory_history = {
+                    **executor.resource_monitor.snapshot.memory_history,
+                    "cache": cache,
+                }
             await executor.command(executor.compose("build", "--builder", name))
     finally:
         # Не используем executor: отмена прогона не должна отменять очистку builder.
@@ -1204,6 +1217,7 @@ async def _cleanup_run(
             raise ConflictError("Сначала остановите выполняющийся прогон")
     await update_run(run_id, cleanup_status="running", cleanup_error=None)
     try:
+        await test_admission.mark_cleanup(run_id)
         if run.cleanup_error and run.cleanup_error.startswith("Не удалось сохранить отчёты"):
             reports = await save_reports(run, task, directory)
             await update_run(run_id, report_files=reports)
@@ -1446,6 +1460,30 @@ async def execute_run(run_id: uuid.UUID) -> None:
             await asyncio.sleep(min(remaining, 1))
 
 
+async def _defer_for_resources(
+    run: TestRun, reason: str | None, admission_details: dict[str, Any]
+) -> bool:
+    """Не возвращаем в очередь прогон, завершённый родительской SDK-сессией."""
+    async with async_session_factory() as db:
+        changed = await db.scalar(
+            sa.update(TestRun)
+            .where(TestRun.id == run.id, TestRun.status == run.status)
+            .values(
+                heartbeat_at=datetime.now(UTC),
+                status="queued" if run.status == "agent" else run.status,
+                resource_usage={
+                    **(run.resource_usage or {}),
+                    "wait_reason": reason,
+                    "admission": admission_details,
+                    "memory_history": run.profile.get("memory_history", {}),
+                },
+            )
+            .returning(TestRun.id)
+        )
+        await db.commit()
+    return changed is not None
+
+
 async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
     with execution_lock(run_id) as owned:
         if not owned:
@@ -1456,21 +1494,28 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
             return False
         if run.cancel_requested:
             return await _execute_owned_attempt(run_id)
+        if getattr(run, "repository_id", None):
+            history = await test_memory_history.prepare(run)
+            run.profile = {**run.profile, "memory_history": history}
+            await update_run(run_id, profile=run.profile)
+        admission_details: dict[str, Any] = {}
         ticket, reason = await test_admission.acquire(
             docker_command,
             run_id,
             {**run.profile, "_check": run.check},
             build=not bool(run.profile.get("runner_image")),
+            diagnostics=admission_details,
         )
         if ticket is None:
-            await update_run(
-                run_id,
-                heartbeat_at=datetime.now(UTC),
-                resource_usage={
-                    **(run.resource_usage or {}),
-                    "wait_reason": reason,
-                },
-            )
+            if not await _defer_for_resources(run, reason, admission_details):
+                return False
+            if reason != (run.resource_usage or {}).get("wait_reason"):
+                logger.info(
+                    "test_admission_deferred",
+                    run_id=str(run_id),
+                    reason=reason,
+                    estimates=run.profile.get("memory_history", {}).get("estimates", {}),
+                )
             from tasks.test_runs import execute_test_run
 
             execute_test_run.apply_async(args=[str(run_id)], countdown=5)
@@ -1547,6 +1592,7 @@ async def _execute_owned_attempt(
         parallel_limit=admission.get("parallel", 3) if admission else 3,
     )
 
+    monitor.snapshot.memory_history = run.profile.get("memory_history", {})
     executor.resource_monitor = monitor
 
     async def heartbeat() -> None:
@@ -1661,6 +1707,14 @@ async def _execute_owned_attempt(
         except Exception:
             logger.warning("test_metrics_sampling_failed", run_id=str(run_id))
         try:
+            await test_admission.mark_cleanup(run_id)
+        except OSError as exc:
+            logger.warning(
+                "test_admission_cleanup_mark_failed",
+                run_id=str(run_id),
+                error_type=type(exc).__name__,
+            )
+        try:
             resources = await monitor.finish(failed=status != "passed")
         except Exception:
             logger.warning("test_metrics_finalization_failed", run_id=str(run_id))
@@ -1694,6 +1748,19 @@ async def _execute_owned_attempt(
             oom=termination_reason == "oom_killed",
             command_started=command_started,
         )
+        observation = resources.memory_observations.get("run")
+        if observation:
+            observation.complete = (
+                status in {"passed", "failed"}
+                and observation.samples >= 2
+                and observation.errors == 0
+                and not resources.collection_error
+                and termination_reason != "oom_killed"
+            )
+        if termination_reason == "oom_killed":
+            for observation in resources.memory_observations.values():
+                observation.complete = False
+                observation.oom = True
         try:
             reports = await save_reports(run, task, directory, container_expected=executing)
         except (OSError, ValidationError, TimeoutError) as exc:

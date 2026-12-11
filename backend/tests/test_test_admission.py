@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,8 @@ from services import test_service_pool as pool
 from services.test_resources import MIB
 from tasks.test_runs import execute_test_run
 
-PROFILE = {"pool_adapter": "generic"}
+PROFILE = {"pool_adapter": "generic", "memory_reservation_mb": 768}
+REAL_OBSERVE_STARTUP = admission.observe_startup
 
 
 @pytest.fixture
@@ -26,6 +28,7 @@ def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
     monkeypatch.setattr("services.test_run_lock.resolve_repos_root", lambda: tmp_path)
     monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(500 * MIB, {})))
+    monkeypatch.setattr(admission, "observe_startup", lambda *_: False)
 
 
 class TestAdmission:
@@ -82,11 +85,12 @@ class TestAdmission:
         ticket, _ = await admission.acquire(
             docker, uuid.uuid4(), PROFILE, build=True, limits=admission.Policy()
         )
-        assert ticket and ticket["memory"] == 2048 * MIB
+        assert ticket and ticket["memory"] == 768 * MIB
         second, reason = await admission.acquire(
             docker, uuid.uuid4(), PROFILE, build=True, limits=admission.Policy()
         )
-        assert second is None and reason is not None and "памяти" in reason
+        assert second and reason is None
+        assert second["memory"] == 768 * MIB
 
     async def test_memory_growth(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
         run = uuid.uuid4()
@@ -145,11 +149,15 @@ class TestAdmission:
         )
         assert ticket is None and reason is not None and "сервере" in reason
 
-    async def test_deferred_worker(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("status", ["queued", "agent", "retrying"])
+    @pytest.mark.parametrize("changed", [True, False])
+    async def test_deferred_worker(
+        self, isolated: None, monkeypatch: pytest.MonkeyPatch, status: str, changed: bool
+    ) -> None:
 
         run = SimpleNamespace(
             id=uuid.uuid4(),
-            status="queued",
+            status=status,
             check="unit",
             cancel_requested=False,
             profile={},
@@ -161,14 +169,16 @@ class TestAdmission:
         context.__aenter__.return_value = db
         monkeypatch.setattr(test_runs, "async_session_factory", lambda: context)
         monkeypatch.setattr(admission, "acquire", AsyncMock(return_value=(None, "Ожидание памяти")))
-        update = AsyncMock()
-        monkeypatch.setattr(test_runs, "update_run", update)
+        defer = AsyncMock(return_value=changed)
+        monkeypatch.setattr(test_runs, "_defer_for_resources", defer)
         dispatch = Mock()
         monkeypatch.setattr(execute_test_run, "apply_async", dispatch)
-        assert await test_runs._execute_attempt(run.id) is None
-        assert update.await_args is not None
-        assert update.await_args.kwargs["resource_usage"]["wait_reason"] == "Ожидание памяти"
-        dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)
+        assert await test_runs._execute_attempt(run.id) is (None if changed else False)
+        defer.assert_awaited_once_with(run, "Ожидание памяти", {})
+        if changed:
+            dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)
+        else:
+            dispatch.assert_not_called()
 
     async def test_confirmed_cleanup(
         self, isolated: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -198,7 +208,7 @@ class TestAdmission:
 
     async def test_cold_pool(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(0, {})))
-        profile = {"pool_adapter": "shop-service"}
+        profile = {"pool_adapter": "shop-service", "memory_reservation_mb": 768}
         answers = [
             await admission.acquire(
                 AsyncMock(), uuid.uuid4(), profile, build=False, limits=admission.Policy()
@@ -286,7 +296,7 @@ class TestAdmission:
             limits=admission.Policy(),
         )
         assert ticket and reason is None
-        assert await admission.build_limit(AsyncMock(), run) == 2048 * MIB
+        assert await admission.build_limit(AsyncMock(), run) == 512 * MIB
 
     async def test_manual_rollback(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
 
@@ -307,7 +317,7 @@ class TestAdmission:
 
 class TestCombinedMemory:
     def test_no_legacy_floor(self) -> None:
-        assert admission.required_memory({}, build=False) == 768 * MIB
+        assert admission.required_memory({}, build=False) == 256 * MIB
         assert (
             admission.required_memory(
                 {"memory_reservation_mb": 1024, "shared_services": False}, build=False
@@ -352,11 +362,15 @@ class TestCombinedMemory:
         for _ in range(3):
             run = uuid.uuid4()
             ticket, _ = await admission.acquire(
-                AsyncMock(), run, {}, build=False, limits=admission.Policy()
+                AsyncMock(),
+                run,
+                {"memory_reservation_mb": 768},
+                build=False,
+                limits=admission.Policy(),
             )
             if ticket is None:
                 break
-            cap = await admission.runtime(AsyncMock(), run, {})
+            cap = await admission.runtime(AsyncMock(), run, {"memory_reservation_mb": 768})
             allocated.append(cap)
             saved = pool.read_json(pool.root() / "tickets.json")[str(run)]
             assert saved["memory"] == cap
@@ -497,3 +511,230 @@ class TestSoftAdmission:
         shared, runs = await admission.usage(AsyncMock())
         assert shared + admission.CONTROLLER_RESERVE == 550 * MIB
         assert runs == {"app": 80 * MIB}
+
+
+@pytest.fixture
+def startup(isolated: None, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(admission, "observe_startup", REAL_OBSERVE_STARTUP)
+    monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
+    return clock
+
+
+class TestGradualAdmission:
+    async def test_parallel_requests_wait_for_distinct_samples(
+        self, startup: list[float], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = uuid.uuid4()
+        first, _ = await admission.acquire(
+            AsyncMock(), run, {}, build=True, limits=admission.Policy()
+        )
+        assert first and first["memory"] == 512 * MIB
+        measured = {f"buildx_buildkit_tracker-check-{run.hex}": 400 * MIB}
+        monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(500 * MIB, measured)))
+        for _ in range(3):
+            ticket, reason = await admission.acquire(
+                AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+            )
+            assert ticket is None and reason and "первых замеров" in reason
+        saved = pool.read_json(pool.root() / "tickets.json")[str(run)]
+        assert saved["observed_samples"] == 1
+        startup[0] += 10
+        second, _ = await admission.acquire(
+            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+        )
+        assert second and second["slot"] != first["slot"]
+
+    async def test_current_growth_overrides_small_estimate(
+        self, startup: list[float], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = uuid.uuid4()
+        await admission.acquire(AsyncMock(), run, {}, build=False, limits=admission.Policy())
+        monkeypatch.setattr(
+            admission,
+            "usage",
+            AsyncMock(return_value=(500 * MIB, {f"tracker-check-{run.hex}-run": 1900 * MIB})),
+        )
+        await admission.acquire(
+            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+        )
+        startup[0] += 10
+        ticket, reason = await admission.acquire(
+            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+        )
+        assert ticket is None and reason and "памяти" in reason
+        assert str(run) in pool.read_json(pool.root() / "tickets.json")
+
+    async def test_phase_transition_releases_build_reserve(
+        self, isolated: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
+        run = uuid.uuid4()
+        profile = {
+            "memory_history": {
+                "estimates": {
+                    "build": {"memory": 1200 * MIB, "source": "history", "samples": 4},
+                    "run": {"memory": 300 * MIB, "source": "history", "samples": 4},
+                }
+            }
+        }
+        ticket, _ = await admission.acquire(
+            AsyncMock(), run, profile, build=True, limits=admission.Policy()
+        )
+        assert ticket and ticket["memory"] == 1200 * MIB
+        assert await admission.runtime(AsyncMock(), run, profile) == 300 * MIB
+        saved = pool.read_json(pool.root() / "tickets.json")[str(run)]
+        assert saved["stage"] == "run" and saved["observed_samples"] == 0
+
+    async def test_waiting_transition_does_not_hold_removed_builder(
+        self, isolated: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
+        run = uuid.uuid4()
+        await admission.acquire(AsyncMock(), run, {}, build=True, limits=admission.Policy())
+        monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(2500 * MIB, {})))
+        with pytest.raises(admission.ResourceWait):
+            await admission.runtime(AsyncMock(), run, {})
+        saved = pool.read_json(pool.root() / "tickets.json")[str(run)]
+        assert saved["memory"] == 0 and saved["stage"] == "waiting"
+
+    def test_old_tickets_keep_reservation(self) -> None:
+        ticket = {str(uuid.uuid4()): {"memory": 700 * MIB, "slot": 0}}
+        assert not REAL_OBSERVE_STARTUP(ticket, {})
+        assert admission.committed(ticket, {}) == 700 * MIB
+
+
+class TestObservedReservations:
+    def test_peak_is_kept_until_phase_changes(self) -> None:
+        run = uuid.uuid4()
+        ticket = {"memory": 256 * MIB, "admitted_at": 0, "stage": "run"}
+        tickets = {str(run): ticket}
+        REAL_OBSERVE_STARTUP(tickets, {f"tracker-check-{run.hex}-run": 700 * MIB})
+        assert (
+            admission.committed(tickets, {f"tracker-check-{run.hex}-run": 100 * MIB}) == 700 * MIB
+        )
+        admission.begin_stage(ticket, "waiting", 0)
+        assert admission.committed(tickets, {}) == 0
+
+    @pytest.mark.parametrize("kind", ["agent", "environment"])
+    def test_other_execution_modes_do_not_wait_for_application_container(self, kind: str) -> None:
+        tickets = {str(uuid.uuid4()): {"memory": 256 * MIB, "admitted_at": 0, "kind": kind}}
+        assert not REAL_OBSERVE_STARTUP(tickets, {})
+
+    def test_host_guard_includes_unmaterialized_reservations(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(admission, "host_available", lambda: 1024 * MIB)
+        tickets = {str(uuid.uuid4()): {"memory": 768 * MIB}}
+        free, host = admission.free_memory(3072 * MIB, 0, tickets, {}, 0)
+        assert host == 1024 * MIB and free == 256 * MIB
+
+
+class TestCleanupObservation:
+    async def test_short_run_with_failed_cleanup_does_not_block_free_slots(
+        self, startup: list[float], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = uuid.uuid4()
+        original, _ = await admission.acquire(
+            AsyncMock(), run, {}, build=False, limits=admission.Policy()
+        )
+        assert original
+        await admission.mark_cleanup(run)
+        await admission.mark_cleanup(run)
+        startup[0] += 10
+        another, reason = await admission.acquire(
+            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+        )
+        assert another and reason is None and another["slot"] != original["slot"]
+        held = pool.read_json(pool.root() / "tickets.json")[str(run)]
+        assert held["stage"] == "cleanup" and held["memory"] == original["memory"]
+        assert held["observed_samples"] == 0
+
+    async def test_cleanup_keeps_peak_and_reservation(
+        self, startup: list[float], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = uuid.uuid4()
+        await admission.acquire(AsyncMock(), run, {}, build=False, limits=admission.Policy())
+        tickets = pool.read_json(pool.root() / "tickets.json")
+        tickets[str(run)]["observed_peak"] = 1900 * MIB
+        pool.write_json(pool.root() / "tickets.json", tickets)
+        await admission.mark_cleanup(run)
+        another, reason = await admission.acquire(
+            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+        )
+        assert another is None and reason and "памяти" in reason
+        assert pool.read_json(pool.root() / "tickets.json")[str(run)]["observed_peak"] == 1900 * MIB
+        await admission.release(run)
+        await admission.mark_cleanup(run)
+        assert pool.read_json(pool.root() / "tickets.json") == {}
+
+
+class TestAgentHandoff:
+    async def test_handoff_refreshes_history_and_startup_without_releasing_slot(
+        self, startup: list[float], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = uuid.uuid4()
+        original, _ = await admission.acquire(
+            AsyncMock(), run, {"_agent": True}, build=False, limits=admission.Policy()
+        )
+        profile = {
+            "memory_history": {
+                "estimates": {
+                    "run": {"memory": 900 * MIB, "source": "history", "samples": 3},
+                    "build": {"memory": 1000 * MIB, "source": "history", "samples": 3},
+                }
+            }
+        }
+        handed, reason = await admission.acquire(
+            AsyncMock(), run, profile, build=True, limits=admission.Policy()
+        )
+        assert original and handed and reason is None
+        assert handed["slot"] == original["slot"] and handed["kind"] == "run"
+        assert handed["memory"] == 1000 * MIB
+        assert await admission.build_limit(AsyncMock(), run) == 1000 * MIB
+        assert await admission.runtime(AsyncMock(), run, profile) == 900 * MIB
+        other, reason = await admission.acquire(
+            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+        )
+        assert other is None and reason and "первых замеров" in reason
+
+    async def test_insufficient_memory_keeps_agent_ticket(
+        self, startup: list[float], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = uuid.uuid4()
+        original, _ = await admission.acquire(
+            AsyncMock(), run, {"_agent": True}, build=False, limits=admission.Policy()
+        )
+        monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(2300 * MIB, {})))
+        handed, reason = await admission.acquire(
+            AsyncMock(),
+            run,
+            {"memory_reservation_mb": 900},
+            build=False,
+            limits=admission.Policy(),
+        )
+        assert handed is None and reason and "памяти" in reason
+        assert pool.read_json(pool.root() / "tickets.json")[str(run)] == original
+
+    async def test_handoff_preserves_existing_slot_after_policy_reduction(
+        self, startup: list[float]
+    ) -> None:
+        run = uuid.uuid4()
+        original, _ = await admission.acquire(
+            AsyncMock(), run, {"_agent": True}, build=False, limits=admission.Policy()
+        )
+        await admission.acquire(
+            AsyncMock(), uuid.uuid4(), {"_agent": True}, build=False, limits=admission.Policy()
+        )
+        reduced = admission.Policy(memory=1024 * MIB, parallel=1)
+        handed, reason = await admission.acquire(
+            AsyncMock(), run, {"memory_reservation_mb": 900}, build=False, limits=reduced
+        )
+        assert original and handed and reason is None
+        assert handed["slot"] == original["slot"] and handed["budget"] == original["budget"]
+        assert handed["memory"] == 900 * MIB
+        third, reason = await admission.acquire(
+            AsyncMock(), uuid.uuid4(), {}, build=False, limits=reduced
+        )
+        assert third is None and reason and "слота" in reason

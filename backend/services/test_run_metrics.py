@@ -89,6 +89,14 @@ class SystemMemoryResources(MemoryTotals):
     components: dict[str, MemoryTotals] = Field(default_factory=dict)
 
 
+class MemoryObservation(MemoryTotals):
+    errors: int = 0
+    oom: bool = False
+    samples: int = 0
+    measured_at: datetime | None = None
+    complete: bool = False
+
+
 class TestRunDiagnosis(BaseModel):
     category: str
     phase: str
@@ -147,6 +155,9 @@ class PhaseResources(BaseModel):
 
 class RunResources(BaseModel):
     wait_reason: str | None = None
+    admission: dict[str, Any] = Field(default_factory=dict)
+    memory_history: dict[str, Any] = Field(default_factory=dict)
+    memory_observations: dict[str, MemoryObservation] = Field(default_factory=dict)
     system_memory: SystemMemoryResources | None = None
     phase: str = "preparation"
     phases: list[PhaseResources] = Field(default_factory=list)
@@ -210,6 +221,14 @@ class TestRunMonitor:
         if phase == self.snapshot.phase:
             return
         self._update_phase_time(close=True)
+        if self.snapshot.phase == "build" and phase == "builder_cleanup":
+            observation = self.snapshot.memory_observations.get("build")
+            if observation:
+                observation.complete = (
+                    observation.samples >= 2
+                    and observation.errors == 0
+                    and not self.snapshot.collection_error
+                )
         self.snapshot.phase = phase
         self.snapshot.phases.append(PhaseResources(phase=phase, started_at=datetime.now(UTC)))
         self._phase_started = perf_counter()
@@ -231,6 +250,9 @@ class TestRunMonitor:
         except Exception:
             # Наблюдение не меняет результат тестов и не раскрывает ответ Docker.
             self.snapshot.collection_error = "Не удалось обновить метрики контейнеров"
+            phase = "build" if self.snapshot.phase == "build" else "run"
+            observation = self.snapshot.memory_observations.setdefault(phase, MemoryObservation())
+            observation.errors += 1
 
     async def _container_ids(self) -> list[str]:
         listing = await self.command(
@@ -337,7 +359,29 @@ class TestRunMonitor:
             combined_peak_bytes=max(ram + swap, old.combined_peak_bytes if old else 0),
         )
 
+    def _observe_memory(self, memory: list[TestContainerMemory]) -> None:
+        phase = "build" if self.snapshot.phase == "build" else "run"
+        own = [
+            row
+            for row in memory
+            if (
+                row.name == self.builder_name
+                if phase == "build"
+                else row.name == f"tracker-check-{self.run_id.hex}-run"
+            )
+        ]
+        if not own:
+            return
+        previous = self.snapshot.memory_observations.get(phase)
+        self.snapshot.memory_observations[phase] = MemoryObservation(
+            **self._memory_totals(own, previous).model_dump(),
+            samples=(previous.samples if previous else 0) + 1,
+            errors=previous.errors if previous else 0,
+            measured_at=datetime.now(UTC),
+        )
+
     def _merge_system_memory(self, memory: list[TestContainerMemory]) -> None:
+        self._observe_memory(memory)
         old = self.snapshot.system_memory
         totals = self._memory_totals(memory, old)
         components = {}
@@ -347,6 +391,12 @@ class TestRunMonitor:
                 old.components.get(kind) if old else None,
             )
         tickets = read_json(root() / "tickets.json")
+        ticket = tickets.get(str(self.run_id), {})
+        self.snapshot.admission = {
+            key: ticket[key]
+            for key in ("memory", "stage", "estimates", "decision", "observed_samples")
+            if key in ticket
+        }
         available, swap = None, None
         try:
             from pathlib import Path
@@ -367,7 +417,10 @@ class TestRunMonitor:
             and totals.combined_bytes > self.budget_bytes,
             active_runs=len(tickets),
             parallel_limit=self.parallel_limit,
-            estimated_runs_bytes=sum(int(ticket["memory"]) for ticket in tickets.values()),
+            estimated_runs_bytes=sum(
+                max(int(ticket["memory"]), int(ticket.get("observed_peak", 0)))
+                for ticket in tickets.values()
+            ),
             host_available_ram_bytes=available,
             host_free_swap_bytes=swap,
             components=components,

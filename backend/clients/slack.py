@@ -316,7 +316,8 @@ class SlackClient:
                     raise SlackError(
                         "слишком много результатов поиска за один день", transient=True
                     )
-                middle = after + (end - after) // 2
+                # Округление вверх сохраняет прогресс правого окна: его after = middle - 1.
+                middle = after + timedelta(days=((end - after).days + 1) // 2)
                 earlier = await self._search_window(query=query, after=after, before=middle)
                 later = await self._search_window(
                     query=query, after=middle - timedelta(days=1), before=before

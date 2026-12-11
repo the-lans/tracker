@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import fcntl
 import shutil
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -27,6 +28,7 @@ from db.session import async_session_factory
 from services import test_service_pool as pool
 from services.test_container_memory import container_memory as read_container_memory
 from services.test_container_memory import read_test_memory
+from services.test_memory_history import BUILD_START_MB, RUN_START_MB
 from services.test_resources import MIB
 from services.test_run_lock import execution_lock
 from services.test_service_pool import Docker, pool_name, read_json, root, write_json
@@ -34,10 +36,11 @@ from services.test_service_pool import Docker, pool_name, read_json, root, write
 logger = get_logger("test_admission")
 CONTROLLER_RESERVE = 384 * MIB
 HEADROOM = 128 * MIB
-MIN_BUILD_MEMORY = 1536 * MIB
-MAX_BUILD_MEMORY = 2048 * MIB
+STARTUP_SECONDS = 10
+SAMPLE_SECONDS = 5
+STARTUP_SAMPLES = 2
 HOST_RESERVE = 256 * MIB
-DEFAULT_APPLICATION_MEMORY_MB = 768
+DEFAULT_APPLICATION_MEMORY_MB = RUN_START_MB
 DEFAULT_MEMORY_BUDGET_MB = 3072
 DEFAULT_PARALLEL_RUNS = 3
 LOCK_RETRY_SECONDS = 0.1
@@ -82,7 +85,11 @@ def committed(tickets: dict[str, Any], measured: dict[str, int]) -> int:
         ) + uuid.UUID(key).hex
         names = {name for name in measured if prefix in name}
         matched.update(names)
-        total += max(int(ticket["memory"]), sum(measured[name] for name in names))
+        total += max(
+            int(ticket["memory"]),
+            int(ticket.get("observed_peak", 0)),
+            sum(measured[name] for name in names),
+        )
     return total + sum(value for name, value in measured.items() if name not in matched)
 
 
@@ -167,10 +174,74 @@ def host_available() -> int | None:
     return max(0, values["MemAvailable"] + values.get("SwapFree", 0) - HOST_RESERVE)
 
 
+def phase_estimate(profile: dict[str, Any], *, build: bool) -> dict[str, Any]:
+    phase = "build" if build else "run"
+    learned = profile.get("memory_history", {}).get("estimates", {}).get(phase)
+    floor = (
+        BUILD_START_MB
+        if build
+        else int(profile.get("memory_reservation_mb", DEFAULT_APPLICATION_MEMORY_MB))
+    ) * MIB
+    if learned:
+        return {**learned, "memory": max(floor, int(learned["memory"]))}
+    return {
+        "memory": floor,
+        "source": "profile" if not build and "memory_reservation_mb" in profile else "default",
+        "samples": 0,
+    }
+
+
 def required_memory(profile: dict[str, Any], *, build: bool) -> int:
-    if build:
-        return MIN_BUILD_MEMORY
-    return int(profile.get("memory_reservation_mb", DEFAULT_APPLICATION_MEMORY_MB)) * MIB
+    return int(phase_estimate(profile, build=build)["memory"])
+
+
+def observe_startup(tickets: dict[str, Any], measured: dict[str, int]) -> bool:
+    """Новая фаза должна набрать два разнесённых замера перед следующим допуском."""
+    now = time.time()
+    pending = False
+    for key, ticket in tickets.items():
+        if (
+            "admitted_at" not in ticket
+            or ticket.get("stage") in {"waiting", "cleanup"}
+            or ticket.get("kind") in {"agent", "environment"}
+        ):
+            continue  # Старые tickets совместимы и сохраняют исходный резерв.
+        prefix = (
+            "tracker-testenv-" if ticket.get("kind") == "environment" else "tracker-check-"
+        ) + uuid.UUID(key).hex
+        consumed = sum(value for name, value in measured.items() if prefix in name)
+        ticket["observed_peak"] = max(ticket.get("observed_peak", 0), consumed)
+        present = any(prefix in name for name in measured)
+        if present and now - ticket.get("last_sample_at", 0) >= SAMPLE_SECONDS:
+            ticket["observed_samples"] = ticket.get("observed_samples", 0) + 1
+            ticket["last_sample_at"] = now
+        if (
+            now - ticket["admitted_at"] < STARTUP_SECONDS
+            or ticket.get("observed_samples", 0) < STARTUP_SAMPLES
+        ):
+            pending = True
+    return pending
+
+
+def begin_stage(ticket: dict[str, Any], stage: str, memory: int) -> None:
+    if ticket.get("stage") != stage:
+        ticket.update(
+            admitted_at=time.time(), observed_samples=0, last_sample_at=0, observed_peak=0
+        )
+    ticket.update(memory=memory, stage=stage)
+
+
+def free_memory(
+    budget: int, shared: int, tickets: dict[str, Any], measured: dict[str, int], startup: int
+) -> tuple[int, int | None]:
+    free = budget - CONTROLLER_RESERVE - HEADROOM - shared - committed(tickets, measured) - startup
+    host = host_available()
+    if host is not None:
+        # MemAvailable уже исключает физически занятую память. Вычитаем ещё
+        # не материализовавшиеся резервы, чтобы не выдать их нескольким запускам.
+        measured_runs = sum(measured.values())
+        free = min(free, host - max(0, committed(tickets, measured) - measured_runs) - startup)
+    return free, host
 
 
 async def acquire(
@@ -180,47 +251,77 @@ async def acquire(
     *,
     build: bool,
     limits: Policy | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     limits = limits or await policy()
+    details = diagnostics if diagnostics is not None else {}
+    details.update(
+        budget_bytes=limits.memory,
+        parallel_limit=limits.parallel,
+        estimate=phase_estimate(profile, build=build),
+    )
     async with control_lock():
         path = root() / "tickets.json"
         tickets = read_json(path)
+        details["active_runs"] = len(tickets)
         previous = tickets.get(str(run_id))
-        if previous and (
-            not profile.get("_environment")
-            or int(previous["memory"]) >= required_memory(profile, build=False)
+        handoff = bool(
+            previous
+            and previous.get("kind") == "agent"
+            and not profile.get("_agent")
+            and not profile.get("_environment")
+        )
+        if handoff and previous:
+            # Передаём уже занятый слот, сохраняя ранее разрешённый бюджет.
+            limits = Policy(
+                max(limits.memory, int(previous.get("budget", limits.memory))), limits.parallel
+            )
+            details["budget_bytes"] = limits.memory
+        if (
+            previous
+            and not handoff
+            and (
+                not profile.get("_environment")
+                or int(previous["memory"]) >= required_memory(profile, build=False)
+            )
         ):
             return previous, None
         others = {key: value for key, value in tickets.items() if key != str(run_id)}
-        if len(others) >= limits.parallel:
+        if previous is None and len(others) >= limits.parallel:
             return None, "Ожидание свободного слота тестового исполнителя"
         try:
             shared, measured = await usage(docker)
         except (RuntimeError, OSError, TimeoutError) as exc:
             logger.warning("test_memory_snapshot_deferred", error_type=type(exc).__name__)
             return None, "Повторный замер памяти тестовых контейнеров"
+        warming = observe_startup(others, measured)
+        tickets.update(others)
+        write_json(path, tickets)
+        details.update(
+            shared_bytes=shared,
+            measured_runs_bytes=sum(measured.values()),
+            committed_runs_bytes=committed(others, measured),
+        )
+        if warming:
+            return None, "Ожидание первых замеров нового контейнера"
         occupied = {ticket["slot"] for ticket in others.values()}
         slot = int(previous["slot"]) if previous else next(i for i in range(3) if i not in occupied)
         pending = {**tickets, str(run_id): {"slot": slot, "pool_roles": expected_roles(profile)}}
         startup = reserved_pool(others) if build else reserved_pool(pending)
-        free = (
-            limits.memory
-            - CONTROLLER_RESERVE
-            - HEADROOM
-            - shared
-            - committed(
-                others, {n: v for n, v in measured.items() if not (previous and run_id.hex in n)}
-            )
-            - startup
+        free, host_free = free_memory(
+            limits.memory,
+            shared,
+            others,
+            {n: v for n, v in measured.items() if not (previous and run_id.hex in n)},
+            startup,
         )
-        host_free = host_available()
-        if host_free is not None:
-            free = min(free, host_free)
+        details.update(free_bytes=free, host_available_bytes=host_free, startup_bytes=startup)
         required = required_memory(profile, build=False)
         if build:
             # Сборщик удаляется до создания сервисов: резервируем пик фаз, не сумму.
             future = reserved_pool(pending) - reserved_pool(others)
             required = max(required_memory(profile, build=True), required + future)
+        details["required_bytes"] = required
         if required > limits.memory - CONTROLLER_RESERVE - HEADROOM:
             return (
                 None,
@@ -233,11 +334,29 @@ async def acquire(
         ticket = {
             "slot": slot,
             "budget": limits.memory,
-            "memory": min(MAX_BUILD_MEMORY, free) if build else required,
+            "memory": required,
+            "admitted_at": time.time(),
+            "observed_samples": 0,
+            "last_sample_at": 0,
+            "estimates": {
+                phase: phase_estimate(profile, build=phase == "build") for phase in ("build", "run")
+            },
+            "decision": {
+                "free_bytes": free,
+                "shared_bytes": shared,
+                "host_available_bytes": host_free,
+                "startup_bytes": startup,
+            },
             "stage": "build" if build else "run",
             "parallel": limits.parallel,
             "pool_roles": expected_roles(profile),
-            "kind": "environment" if profile.get("_environment") else "run",
+            "kind": (
+                "environment"
+                if profile.get("_environment")
+                else "agent"
+                if profile.get("_agent")
+                else "run"
+            ),
         }
         tickets[str(run_id)] = ticket
         write_json(path, tickets)
@@ -258,19 +377,20 @@ async def runtime(docker: Docker, run_id: uuid.UUID, profile: dict[str, Any]) ->
         # Не считаем собственное приложение второй раз при переходе фазы.
         prefix = "tracker-check-" + run_id.hex
         other_measured = {n: v for n, v in measured.items() if prefix not in n}
-        other = committed(other_tickets, other_measured)
-        free = (
-            admitted_budget
-            - CONTROLLER_RESERVE
-            - HEADROOM
-            - shared
-            - other
-            - reserved_pool(tickets)
+        required = int(
+            ticket.get("estimates", {})
+            .get("run", {})
+            .get("memory", required_memory(profile, build=False))
         )
-        required = required_memory(profile, build=False)
+        # Builder уже удалён. При ожидании не держим резерв несуществующей сборки.
+        begin_stage(ticket, "waiting", 0)
+        free, _ = free_memory(
+            admitted_budget, shared, other_tickets, other_measured, reserved_pool(tickets)
+        )
         if free < required:
+            write_json(path, tickets)
             raise ResourceWait("Ожидание памяти для запуска приложения после подготовки")
-        ticket.update(memory=required, stage="run")
+        begin_stage(ticket, "run", required)
         write_json(path, tickets)
         return required
 
@@ -283,21 +403,33 @@ async def build_limit(docker: Docker, run_id: uuid.UUID) -> int:
         admitted_budget = max(limits.memory, int(tickets[str(run_id)].get("budget", limits.memory)))
         shared, measured = await safe_usage(docker)
         other_tickets = {k: t for k, t in tickets.items() if k != str(run_id)}
-        other = committed(other_tickets, {n: v for n, v in measured.items() if run_id.hex not in n})
-        available = (
-            admitted_budget
-            - CONTROLLER_RESERVE
-            - HEADROOM
-            - shared
-            - other
-            - reserved_pool(other_tickets)
+        available, _ = free_memory(
+            admitted_budget,
+            shared,
+            other_tickets,
+            {n: v for n, v in measured.items() if run_id.hex not in n},
+            reserved_pool(other_tickets),
         )
-        if available < MIN_BUILD_MEMORY:
+        ticket = tickets[str(run_id)]
+        memory = int(
+            ticket.get("estimates", {}).get("build", {}).get("memory", BUILD_START_MB * MIB)
+        )
+        if available < memory:
             raise ResourceWait("Ожидание памяти для сборки тестового образа")
-        memory = min(MAX_BUILD_MEMORY, available)
-        tickets[str(run_id)]["memory"] = memory
+        begin_stage(ticket, "build", memory)
         write_json(path, tickets)
         return memory
+
+
+async def mark_cleanup(run_id: uuid.UUID) -> None:
+    """Завершаем барьер старта, сохраняя слот, резерв и пик до подтверждения очистки."""
+    async with control_lock():
+        path = root() / "tickets.json"
+        tickets = read_json(path)
+        ticket = tickets.get(str(run_id))
+        if ticket is not None:
+            ticket["stage"] = "cleanup"
+            write_json(path, tickets)
 
 
 async def release(run_id: uuid.UUID) -> None:
