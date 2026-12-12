@@ -21,14 +21,27 @@ describe("task state notifications", () => {
     expect(toast).toHaveBeenCalledTimes(1);
     expect(document.title).toContain(task.code);
     expect(document.title).not.toContain("🔴");
-    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon-unread.svg");
+    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon-unread.png");
     rerender({ value: { ...task, status } });
     expect(toast).toHaveBeenCalledTimes(1);
     visibility.mockReturnValue("visible");
     act(() => window.dispatchEvent(new Event("focus")));
+    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon-unread.png");
+    act(() => document.dispatchEvent(new Event("pointerdown")));
     expect(document.title).toBe("Tracker");
     expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon.svg");
     unmount();
+  });
+
+  it("создаёт favicon при его отсутствии и удаляет при выходе", () => {
+    const task = makeTask({ status: TaskStatus.IN_PROGRESS });
+    const { rerender, unmount } = renderHook(({ value }) => useTaskStateNotification(value), { initialProps: { value: task } });
+    rerender({ value: { ...task, status: TaskStatus.PAUSED } });
+    const icon = document.querySelector('link[rel="icon"]');
+    expect(icon?.getAttribute("href")).toBe("/favicon-unread.png");
+    expect(icon?.getAttribute("type")).toBe("image/png");
+    unmount();
+    expect(document.querySelector('link[rel="icon"]')).toBeNull();
   });
 
   it("в активной карточке сохраняет точку до взаимодействия", () => {
@@ -45,6 +58,28 @@ describe("task state notifications", () => {
     expect(document.title).toBe("Tracker");
   });
 
+  it.each(["pointerdown", "keydown"])("снимает точку по %s до обновления фокуса в WebKit", (event) => {
+    document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="/favicon.svg">');
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    const task = makeTask({ status: TaskStatus.IN_PROGRESS });
+    const { rerender } = renderHook(({ value }) => useTaskStateNotification(value), { initialProps: { value: task } });
+    rerender({ value: { ...task, status: TaskStatus.PAUSED } });
+    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon-unread.png");
+    act(() => document.dispatchEvent(new Event(event)));
+    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon.svg");
+  });
+
+  it.each(["pointerdown", "keydown"])("не снимает точку по %s в скрытой вкладке", (event) => {
+    document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="/favicon.svg">');
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const task = makeTask({ status: TaskStatus.IN_PROGRESS });
+    const { rerender } = renderHook(({ value }) => useTaskStateNotification(value), { initialProps: { value: task } });
+    rerender({ value: { ...task, status: TaskStatus.PAUSED } });
+    act(() => document.dispatchEvent(new Event(event)));
+    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon-unread.png");
+  });
+
   it("снимает индикатор при выходе из карточки", () => {
     document.title = "Tracker";
     document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="/favicon.svg">');
@@ -59,11 +94,11 @@ describe("task state notifications", () => {
     expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon.svg");
   });
 
-  it("не уведомляет при открытии другой задачи и обычном запуске", () => {
+  it("уведомляет при запуске, но не при открытии другой задачи", () => {
     const task = makeTask({ status: TaskStatus.PAUSED });
     const { rerender } = renderHook(({ value }) => useTaskStateNotification(value), { initialProps: { value: task } });
     rerender({ value: { ...task, status: TaskStatus.IN_PROGRESS } });
     rerender({ value: { ...task, id: "other", status: TaskStatus.FAILED } });
-    expect(toast).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 });

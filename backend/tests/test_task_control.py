@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -203,4 +203,54 @@ class TestBridgeReconnect:
 
         await request_bridge_reconnect(redis_client, task_id)
 
+        assert await read_task_control(redis_client, task_id) is TaskControlCommand.STOP
+
+
+class TestCommandPriority:
+    async def test_pause_after_interrupt(self, redis_client: Redis) -> None:
+        task_id = uuid.uuid4()
+        await request_task_control(redis_client, task_id, TaskControlCommand.INTERRUPT)
+        await request_task_control(redis_client, task_id, TaskControlCommand.PAUSE)
+        assert await read_task_control(redis_client, task_id) is TaskControlCommand.INTERRUPT
+
+    @pytest.mark.parametrize(
+        "weaker",
+        [TaskControlCommand.PAUSE, TaskControlCommand.INTERRUPT, TaskControlCommand.RESUME],
+    )
+    async def test_completion_priority(
+        self, redis_client: Redis, weaker: TaskControlCommand
+    ) -> None:
+        task_id = uuid.uuid4()
+        await request_task_control(redis_client, task_id, TaskControlCommand.STOP)
+        await request_task_control(redis_client, task_id, weaker)
+        assert await read_task_control(redis_client, task_id) is TaskControlCommand.STOP
+
+    async def test_interleaved_interrupt(self, redis_client: Redis) -> None:
+        task_id = uuid.uuid4()
+        read_done, release = asyncio.Event(), asyncio.Event()
+
+        class DelayedRead:
+            def __getattr__(self, name: str) -> object:
+                return getattr(redis_client, name)
+
+            async def get(self, name: str) -> bytes | str | None:
+                value = await redis_client.get(name)
+                read_done.set()
+                await release.wait()
+                return value
+
+        interrupt = asyncio.create_task(
+            request_task_control(
+                cast("Redis", DelayedRead()), task_id, TaskControlCommand.INTERRUPT
+            )
+        )
+        reader = asyncio.create_task(read_done.wait())
+        try:
+            await asyncio.wait({interrupt, reader}, return_when=asyncio.FIRST_COMPLETED)
+            await request_task_control(redis_client, task_id, TaskControlCommand.STOP)
+        finally:
+            release.set()
+            await interrupt
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
         assert await read_task_control(redis_client, task_id) is TaskControlCommand.STOP

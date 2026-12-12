@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, vi } from "vitest";
 import { TaskControlButtons } from "@/components/tasks/TaskControlButtons";
 import { ManualRequestStatus, TaskStatus, type Task } from "@/lib/types";
@@ -13,6 +13,7 @@ const Button = {
   PAUSE: "Приостановить",
   RESUME: "Продолжить",
   STOP: "Остановить",
+  DONE: "Готово",
   CLEAR_CONTEXT: "Очистить контекст",
   CLEANUP: "Очистить репозитории",
   DUPLICATE: "Дублировать",
@@ -32,13 +33,13 @@ describe("TaskControlButtons", () => {
   describe("набор кнопок по статусу", () => {
     test.for([
       { status: TaskStatus.NEW, expected: [Button.START] },
-      { status: TaskStatus.REFINING, expected: [Button.START] },
+      { status: TaskStatus.REFINING, expected: [Button.START, Button.DONE] },
       { status: TaskStatus.DEFINED, expected: [Button.START] },
       { status: TaskStatus.READY, expected: [Button.START] },
       { status: TaskStatus.NIGHT_WORKER, expected: [Button.START] },
       { status: TaskStatus.QUEUED, expected: [Button.CANCEL] },
       { status: TaskStatus.IN_PROGRESS, expected: [Button.PAUSE, Button.STOP] },
-      { status: TaskStatus.PAUSED, expected: [Button.RESUME, Button.STOP] },
+      { status: TaskStatus.PAUSED, expected: [Button.RESUME, Button.DONE] },
       { status: TaskStatus.PLAN_REVIEW, expected: [] },
       { status: TaskStatus.AWAITING_INPUT, expected: [] },
       { status: TaskStatus.REBASE_CONFLICT, expected: [] },
@@ -48,10 +49,10 @@ describe("TaskControlButtons", () => {
         expected: [Button.CLEAR_CONTEXT, Button.CLEANUP],
       },
       { status: TaskStatus.DONE, expected: [Button.CLEANUP, Button.DUPLICATE] },
-    ])("$status", ({ status, expected }) => {
+    ])("$status", async ({ status, expected }) => {
       renderButtons({ status });
 
-      expect(visibleButtons()).toEqual(expected);
+      await waitFor(() => expect(visibleButtons()).toEqual(expected));
     });
 
     test.for([
@@ -98,6 +99,7 @@ describe("TaskControlButtons", () => {
       const { user } = renderButtons({ status });
 
       await user.click(await screen.findByRole("button", { name: "Остановить промт" }));
+      await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Остановить" }));
 
       expect(api.mutations().map((request) => request.path)).toEqual([
         "/tasks/t1/manual-queue/mq1/stop",
@@ -114,7 +116,7 @@ describe("TaskControlButtons", () => {
     ])("$status: «$button» → POST /$action", async ({ status, button, action }, { api }) => {
       const { user } = renderButtons({ status });
 
-      await user.click(screen.getByRole("button", { name: button }));
+      await user.click(await screen.findByRole("button", { name: button }));
 
       expect(api.mutations()).toEqual([
         { method: "POST", path: `/tasks/t1/${action}`, body: undefined },
@@ -125,7 +127,7 @@ describe("TaskControlButtons", () => {
   describe("действие с подтверждением", () => {
     const CONFIRMED_ACTIONS = [
       { status: TaskStatus.IN_PROGRESS, button: Button.STOP, confirm: "Остановить", action: "stop" },
-      { status: TaskStatus.PAUSED, button: Button.STOP, confirm: "Остановить", action: "stop" },
+      { status: TaskStatus.PAUSED, button: Button.DONE, confirm: "Готово", action: "complete" },
       { status: TaskStatus.AWAITING_LIMIT, button: Button.STOP, confirm: "Остановить", action: "stop" },
       {
         status: TaskStatus.FAILED,
@@ -152,7 +154,7 @@ describe("TaskControlButtons", () => {
       async ({ status, button, confirm, action }, { api }) => {
         const { user } = renderButtons({ status });
 
-        await user.click(screen.getByRole("button", { name: button }));
+        await user.click(await screen.findByRole("button", { name: button }));
         expect(api.mutations()).toEqual([]);
 
         await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: confirm }));
@@ -168,7 +170,7 @@ describe("TaskControlButtons", () => {
       async ({ status, button }, { api }) => {
         const { user } = renderButtons({ status });
 
-        await user.click(screen.getByRole("button", { name: button }));
+        await user.click(await screen.findByRole("button", { name: button }));
         await user.click(screen.getByRole("button", { name: "Отмена" }));
 
         expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -185,7 +187,7 @@ describe("TaskControlButtons", () => {
     ])("$status: успех «$button» подтверждается уведомлением", async ({ status, button, text }, { toasts }) => {
       const { user } = renderButtons({ status, limit_wait_from_status: TaskStatus.IN_PROGRESS });
 
-      await user.click(screen.getByRole("button", { name: button }));
+      await user.click(await screen.findByRole("button", { name: button }));
 
       await expect.poll(() => toasts.success.mock.calls).toEqual([[text]]);
     });
@@ -247,7 +249,7 @@ describe("TaskControlButtons", () => {
       expect(screen.queryByText(HINT)).not.toBeInTheDocument();
     });
 
-    test("остановка ожидания чата завершает задачу", async () => {
+    test("остановка ожидания чата не завершает задачу", async () => {
       const { user } = renderButtons({
         status: TaskStatus.AWAITING_LIMIT,
         limit_wait_from_status: TaskStatus.REFINING,
@@ -256,7 +258,7 @@ describe("TaskControlButtons", () => {
       await user.click(screen.getByRole("button", { name: Button.STOP }));
 
       expect(screen.getByRole("dialog")).toHaveTextContent(
-        "Задача перейдёт в статус «Готово».",
+        "Задача не будет завершена.",
       );
     });
   });

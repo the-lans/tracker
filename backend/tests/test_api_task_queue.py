@@ -543,6 +543,28 @@ class TestLimitWaitControl:
             limit_wait_order_index=None if from_status is TaskStatus.REFINING else 2,
         )
 
+    @pytest.mark.parametrize("from_status", [TaskStatus.IN_PROGRESS, TaskStatus.REFINING])
+    async def test_interrupt_preserves_execution_mode(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+        monkeypatch: pytest.MonkeyPatch,
+        from_status: TaskStatus,
+    ) -> None:
+        calls: list[str] = []
+        monkeypatch.setattr("api.tasks.lifecycle.restore_paused_task.delay", calls.append)
+        task = await self._waiting(db_session, current_user, from_status)
+        response = await authed_client.post(f"/tasks/{task.id}/stop")
+        assert response.status_code == 202, response.text
+        await db_session.refresh(task)
+        assert task.status is (
+            TaskStatus.REFINING if from_status is TaskStatus.REFINING else TaskStatus.PAUSED
+        )
+        assert task.finished_at is None
+        assert task.limit_wait_until is None
+        assert calls == ([] if from_status is TaskStatus.REFINING else [str(task.id)])
+
     @pytest.mark.parametrize(
         ("from_status", "status", "restart"),
         [
@@ -550,7 +572,7 @@ class TestLimitWaitControl:
             pytest.param(TaskStatus.REFINING, TaskStatus.DONE, None, id="из чата"),
         ],
     )
-    async def test_stop(
+    async def test_complete(
         self,
         authed_client: AsyncClient,
         db_session: AsyncSession,
@@ -562,13 +584,14 @@ class TestLimitWaitControl:
     ) -> None:
         task = await self._waiting(db_session, current_user, from_status)
 
-        response = await authed_client.post(f"/tasks/{task.id}/stop")
+        response = await authed_client.post(f"/tasks/{task.id}/complete")
 
-        assert response.status_code == 202, response.text
+        assert response.status_code == 409, response.text
         await db_session.refresh(task)
-        assert (task.status, task.last_failed_order_index) == (status, restart)
-        assert (task.limit_wait_from_status, task.limit_wait_until) == (None, None)
-        assert len(wakes) == 1
+        assert task.status is TaskStatus.AWAITING_LIMIT
+        assert task.limit_wait_from_status is from_status
+        assert task.limit_wait_until is not None
+        assert wakes == []
 
     @pytest.mark.parametrize(
         ("from_status", "code", "expected_from"),

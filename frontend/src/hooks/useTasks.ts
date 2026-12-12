@@ -469,12 +469,15 @@ export function useDeleteTaskNode(taskId: string) {
 
 /** Раздел 14.2: пауза/продолжение/остановка исполняет воркер — статус
  * обновится с его переходом, поэтому здесь только инвалидация. */
-function useTaskControl(taskId: string, action: "pause" | "resume" | "stop") {
+function useTaskControl(taskId: string, action: "pause" | "resume" | "stop" | "complete") {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => api.post<void>(`/tasks/${taskId}/${action}`),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: taskKeys.detail(taskId) });
+      if (action === "stop") {
+        void queryClient.invalidateQueries({ queryKey: taskKeys.manualQueue(taskId) });
+      }
     },
   });
 }
@@ -485,6 +488,10 @@ export function usePauseTask(taskId: string) {
 
 export function useResumeTask(taskId: string) {
   return useTaskControl(taskId, "resume");
+}
+
+export function useCompleteTask(taskId: string) {
+  return useTaskControl(taskId, "complete");
 }
 
 export function useStopTask(taskId: string) {

@@ -153,6 +153,7 @@ from services.task_workspace import (
     task_root,
 )
 from services.test_agent import build_test_tools
+from services.test_runs import cancel_task_runs
 from services.twg import session_environment
 from tasks.async_runner import run_with_fresh_pool
 from tasks.celery_app import celery_app, wake_task_dispatcher
@@ -164,6 +165,7 @@ if TYPE_CHECKING:
 logger = get_logger("tasks.session_worker")
 
 _CONTINUATION_COUNTDOWN_SECONDS = 1
+_PAUSED_RECOVERY_DELAY_SECONDS = 2
 # Как часто отложенный на время обновления таск проверяет флаг обслуживания.
 MAINTENANCE_RETRY_SECONDS = 30
 # `failed` — «Перезапустить с текущей ноды» (раздел 14.2).
@@ -724,10 +726,12 @@ class _SessionControl:
             return CheckpointDecision.FAIL
         if command is TaskControlCommand.STOP:
             return CheckpointDecision.STOP
-        if command is TaskControlCommand.PAUSE and await consume_task_control(
+        if (
+            command is TaskControlCommand.PAUSE or command is TaskControlCommand.INTERRUPT
+        ) and await consume_task_control(
             self.redis_client,
             self.task.id,
-            TaskControlCommand.PAUSE,
+            command,
         ):
             return await self._stay_paused()
         return CheckpointDecision.CONTINUE
@@ -834,6 +838,7 @@ async def _fail_task(db_session: AsyncSession, task: Task, *, failed_order_index
 
 async def _finish_stopped_task(db_session: AsyncSession, task: Task) -> None:
     """Ручная остановка завершает задачу без выполнения оставшихся нод."""
+    await cancel_task_runs(db_session, task.id)
     await db_session.refresh(task)
     await transition_task_status(
         db_session=db_session,
@@ -940,10 +945,23 @@ async def _wait_for_limit(
     if command is TaskControlCommand.STOP:
         await _finish_stopped_task(db_session, task)
         return
+    if command is TaskControlCommand.INTERRUPT and await consume_task_control(
+        redis_client, task.id, command
+    ):
+        if task.status is not TaskStatus.PAUSED:
+            await transition_task_status(
+                db_session=db_session,
+                task_id=task.id,
+                from_status=task.status,
+                to_status=TaskStatus.PAUSED,
+            )
+        # Владелец освободит сессию при выходе; восстановление удержит паузу.
+        restore_paused_task.apply_async(
+            args=[str(task.id)], countdown=_PAUSED_RECOVERY_DELAY_SECONDS
+        )
+        return
     paused = command is TaskControlCommand.PAUSE and await consume_task_control(
-        redis_client,
-        task.id,
-        TaskControlCommand.PAUSE,
+        redis_client, task.id, command
     )
     if await enter_limit_wait(
         db_session,
@@ -1358,13 +1376,51 @@ async def _summarize_parent_in_fork(
         await _disconnect_quietly(fork)
 
 
-async def _obtain_parent_summary(
+async def _wait_for_parent_resume(
     db_session: AsyncSession,
     *,
     task: Task,
     redis_client: Redis,
+    on_paused_ready: Callable[[], Awaitable[None]] | None = None,
+) -> bool:
+    """
+    Пауза до получения контекста: не запускает ни SDK, ни пайплайн.
+    """
+    await consume_task_control(redis_client, task.id, TaskControlCommand.INTERRUPT)
+    if task.status is not TaskStatus.PAUSED:
+        await transition_task_status(
+            db_session=db_session,
+            task_id=task.id,
+            from_status=task.status,
+            to_status=TaskStatus.PAUSED,
+        )
+    if on_paused_ready is not None:
+        await on_paused_ready()
+    while True:
+        await require_session_owner()
+        command = await read_task_control(redis_client, task.id)
+        if command is TaskControlCommand.STOP:
+            return False
+        if command is TaskControlCommand.RESUME and not await maintenance_active(redis_client):
+            await transition_task_status(
+                db_session=db_session,
+                task_id=task.id,
+                from_status=TaskStatus.PAUSED,
+                to_status=TaskStatus.IN_PROGRESS,
+            )
+            await consume_task_control(redis_client, task.id, command)
+            return True
+        await wait_for_task_signal(redis_client, task.id, timeout=_PAUSE_POLL_SECONDS)
+
+
+async def _obtain_parent_summary(
+    *,
+    db_session: AsyncSession,
+    task: Task,
+    redis_client: Redis,
     repos_root: Path,
     lane: _LlmLane,
+    on_paused_ready: Callable[[], Awaitable[None]] | None = None,
 ) -> TaskParentSummary | None:
     """
     Раздел 3.1 `use_parent_summary`: пересказ родителя до старта своей
@@ -1375,14 +1431,31 @@ async def _obtain_parent_summary(
         return summary
 
     async def stop_requested() -> bool:
-        return await read_task_control(redis_client, task.id) is TaskControlCommand.STOP
+        nonlocal on_paused_ready
+        command = await read_task_control(redis_client, task.id)
+        if command is TaskControlCommand.STOP:
+            return True
+        if command is TaskControlCommand.INTERRUPT or task.status is TaskStatus.PAUSED:
+            ready = on_paused_ready
+            on_paused_ready = None
+            return not await _wait_for_parent_resume(
+                db_session,
+                task=task,
+                redis_client=redis_client,
+                on_paused_ready=ready,
+            )
+        return False
 
+    if await stop_requested():
+        return None
     if not await wait_for_parent_summary(
         db_session,
         summary=summary,
         redis_client=redis_client,
         is_stop_requested=stop_requested,
     ):
+        return None
+    if await stop_requested():
         return None
     if summary.status is not ParentSummaryStatus.PENDING:
         return summary
@@ -1525,16 +1598,18 @@ async def _run_claimed_task(
     if needs_parent_summary(task):
         try:
             parent_summary = await _obtain_parent_summary(
-                db_session,
+                db_session=db_session,
                 task=task,
                 redis_client=redis_client,
                 repos_root=repos_root,
                 lane=lane,
+                on_paused_ready=on_paused_ready,
             )
         except LlmLimitWaitError as wait:
             # Пересказ в ответвлении сессии родителя повторится после сброса.
             await _wait_for_limit(db_session, task=task, wait=wait, redis_client=redis_client)
             return
+        resume_paused = resume_paused and task.status is TaskStatus.PAUSED
         if parent_summary is None:
             logger.info("task_stopped_while_waiting_parent_summary", task_id=str(task.id))
             await _finish_stopped_task(db_session, task)
@@ -1699,6 +1774,25 @@ async def _serving_injections(
                 await db_session.rollback()
 
 
+async def _pipeline_control_checkpoint(
+    db_session: AsyncSession,
+    *,
+    control: _SessionControl,
+    completed: bool,
+) -> tuple[TaskControlCommand | None, bool]:
+    rebase_resolved = True
+    if completed:
+        rebase_resolved = await control.resolve_rebase_conflict_if_any(
+            resume_status=TaskStatus.IN_PROGRESS,
+        )
+        if rebase_resolved:
+            # Закрытие приёма берёт ту же блокировку, что API остановки.
+            await close_manual_requests(db_session, control.task.id)
+            await control.process_manual_queue()
+    command = await read_task_control(control.redis_client, control.task.id)
+    return command, rebase_resolved
+
+
 async def _run_connected_session(
     db_session: AsyncSession,
     *,
@@ -1741,34 +1835,53 @@ async def _run_connected_session(
     # продолжение после `clear_context`), — до первой же ноды.
     if not await control.resolve_rebase_conflict_if_any(resume_status=TaskStatus.IN_PROGRESS):
         return None, False
-    outcome = await run_pipeline(
-        db_session,
-        task=task,
-        claude_session=session,
-        repos_path=control.workspace,
-        start_after_order_index=start_after_order_index,
-        active_node_context=control.active_node_context,
-        checkpoint=control.checkpoint,
-        pause_after_node=control.pause_after_node,
-        stop_guard=StopGuard(redis_client=control.redis_client, task_id=task.id),
-        recover_session=control.recover_session,
-        limit_gate=control.limit_gate,
-        first_attempt=control.first_attempt,
-    )
-    if not outcome.completed:
-        return outcome, True
-    # Пайплайн пройден, но сессия ещё жива: конфликт ребейза и запросы,
-    # поставленные во время последней ноды, — до пуша. Пауза/остановка после
-    # последней ноды проверяется до закрытия приёма команд и пуша.
-    rebase_resolved = await control.resolve_rebase_conflict_if_any(
-        resume_status=TaskStatus.IN_PROGRESS,
-    )
-    if rebase_resolved:
-        await close_manual_requests(db_session, task.id)
-        if await read_task_control(control.redis_client, task.id) is TaskControlCommand.STOP:
-            return PipelineRunOutcome(completed=False, stopped=True), True
-        await control.process_manual_queue()
-    return outcome, rebase_resolved
+    while True:
+        outcome = await run_pipeline(
+            db_session=db_session,
+            task=task,
+            claude_session=session,
+            repos_path=control.workspace,
+            start_after_order_index=start_after_order_index,
+            active_node_context=control.active_node_context,
+            checkpoint=control.checkpoint,
+            pause_after_node=control.pause_after_node,
+            stop_guard=StopGuard(redis_client=control.redis_client, task_id=task.id),
+            recover_session=control.recover_session,
+            limit_gate=control.limit_gate,
+            first_attempt=control.first_attempt,
+        )
+        while True:
+            command, rebase_resolved = await _pipeline_control_checkpoint(
+                db_session,
+                control=control,
+                completed=outcome.completed,
+            )
+            if command is TaskControlCommand.STOP:
+                return PipelineRunOutcome(completed=False, stopped=True), True
+            if command is not TaskControlCommand.INTERRUPT and not outcome.stopped:
+                return outcome, rebase_resolved
+            if command is TaskControlCommand.INTERRUPT:
+                await consume_task_control(control.redis_client, task.id, command)
+            task.manual_requests_closed = False
+            await db_session.commit()
+            decision = await control._stay_paused()
+            if decision is not CheckpointDecision.CONTINUE:
+                return PipelineRunOutcome(
+                    completed=False,
+                    stopped=decision is CheckpointDecision.STOP,
+                    failed_order_index=await first_unfinished_order_index(db_session, task.id),
+                ), True
+            # После продолжения завершённого пайплайна снова закрываем приём
+            # и проверяем команды; прерванную ноду запускаем заново отдельно.
+            if outcome.completed or outcome.context_cleared_at_order_index is not None:
+                if outcome.context_cleared_at_order_index is not None:
+                    command = await read_task_control(control.redis_client, task.id)
+                    if command not in (TaskControlCommand.STOP, TaskControlCommand.INTERRUPT):
+                        return outcome, rebase_resolved
+                continue
+            if outcome.failed_order_index is not None:
+                start_after_order_index = outcome.failed_order_index - 1
+            break
 
 
 async def _settle_pipeline_run(

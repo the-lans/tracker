@@ -42,6 +42,7 @@ from services.notifications import NotificationEvent, notify_task_event
 from services.plan_execution import PLAN_COMPLETE
 from services.task_status import (
     LIMIT_WAIT_RETURN_STATUSES,
+    cancel_queued_task_requests,
     first_unfinished_order_index,
     transition_task_status,
 )
@@ -280,18 +281,24 @@ async def leave_limit_wait(db_session: AsyncSession, *, task: Task) -> LimitResu
     return LimitResume(status=from_status, order_index=order_index, attempt=attempt)
 
 
-async def stop_limit_wait(db_session: AsyncSession, *, task: Task) -> Task:
+async def stop_limit_wait(db_session: AsyncSession, *, task: Task, complete: bool = True) -> Task:
     """
-    «Остановить» в ожидании: завершить задачу и снять параметры ожидания.
+    Снять ожидание: остановка оставляет паузу, явное завершение переводит в done.
     """
     from_status = task.limit_wait_from_status
+    chat_wait = from_status is TaskStatus.REFINING and not complete
+    if chat_wait:
+        await cancel_queued_task_requests(db_session, task.id)
+    target = (
+        TaskStatus.DONE if complete else (TaskStatus.REFINING if chat_wait else TaskStatus.PAUSED)
+    )
     stopped = await transition_task_status(
         db_session=db_session,
         task_id=task.id,
         from_status=TaskStatus.AWAITING_LIMIT,
-        to_status=TaskStatus.DONE,
+        to_status=target,
         extra_values=_CLEARED_WAIT,
-        stopped_by_user=True,
+        stopped_by_user=complete,
     )
     logger.info("task_limit_wait_stopped", task_id=str(task.id), from_status=from_status)
     return stopped
