@@ -298,8 +298,10 @@ async def _ensure_done_invariant(db_session: AsyncSession, task_id: uuid.UUID) -
         )
 
 
-async def _cancel_queued_on_stop(db_session: AsyncSession, task_id: uuid.UUID) -> None:
-    """Отменить ещё не начатые запросы в той же транзакции, что остановка."""
+async def cancel_queued_task_requests(db_session: AsyncSession, task_id: uuid.UUID) -> None:
+    """
+    Отменить ещё не начатые запросы в той же транзакции, что остановка.
+    """
     cancelled_nodes = await cancel_queued_requests(
         db_session,
         task_id=task_id,
@@ -392,7 +394,7 @@ async def transition_task_status(
                 "(compare-and-swap, раздел 17.4)",
             )
         if stopped_by_user:
-            await _cancel_queued_on_stop(db_session, task_id)
+            await cancel_queued_task_requests(db_session, task_id)
             await db_session.execute(
                 sa.update(TestRun)
                 .where(

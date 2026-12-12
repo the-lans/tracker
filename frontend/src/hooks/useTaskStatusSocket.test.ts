@@ -13,6 +13,7 @@ const RECONNECT_DELAY_MS = 3000;
 const REFRESHED_KEYS = [
   ["tasks", "list", "all"],
   ["tasks", "t1", "node-logs"],
+  ["tasks", "t1", "manual-queue"],
   ["tasks", "t1", "artifacts"],
   ["tasks", "t1", "repositories"],
   ["tasks", "awaiting-count"],

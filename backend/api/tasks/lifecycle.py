@@ -24,7 +24,11 @@ from services.errors import ConflictError, ValidationError
 from services.integrity import ensure_pipeline_attachable
 from services.limit_wait import pause_limit_wait, stop_limit_wait
 from services.maintenance import work_admission
-from services.manual_admission import lock_manual_task
+from services.manual_admission import (
+    ensure_manual_requests_drained,
+    has_active_manual_request,
+    lock_manual_task,
+)
 from services.redis_connection import redis_connection
 from services.refining_chat import CHAT_BUSY_MESSAGE
 from services.remote_control import start_bridge_reconnect
@@ -34,11 +38,16 @@ from services.task_control import TaskControlCommand, request_task_control
 from services.task_launch import ensure_task_launchable
 from services.task_nodes import bind_pipeline_to_task
 from services.task_queue import cancel_target_status, change_task_status_manually
-from services.task_status import PRE_LAUNCH_STATUSES, reset_task_run, transition_task_status
+from services.task_status import (
+    PRE_LAUNCH_STATUSES,
+    can_restore_paused_session,
+    reset_task_run,
+    transition_task_status,
+)
 from services.task_workspace import resolve_repos_root
 from services.test_runs import cancel_task_runs
 from tasks.celery_app import wake_task_dispatcher
-from tasks.session_worker import continue_failed_task, run_task_session
+from tasks.session_worker import continue_failed_task, restore_paused_task, run_task_session
 
 router = APIRouter(prefix=TASKS_PREFIX, tags=TASKS_TAGS)
 
@@ -256,26 +265,46 @@ async def stop_task(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> None:
     """
-    Раздел 14.2 «Остановить»: текущее обращение прерывается, задача переходит
-    в `done`. Ждущую лимита задачу останавливает API — воркера у неё нет.
+    Прервать текущую ноду и оставить задачу на паузе, без пуша и завершения.
     """
     task = await get_task_or_404(db_session, task_id, current_user)
-    require_status(
-        task,
-        frozenset({TaskStatus.IN_PROGRESS, TaskStatus.PAUSED, TaskStatus.AWAITING_LIMIT}),
-        "Остановить можно только выполняющуюся или приостановленную задачу",
-    )
-    await cancel_task_runs(db_session, task.id)
+    allowed = frozenset({TaskStatus.IN_PROGRESS, TaskStatus.AWAITING_LIMIT})
+    require_status(task, allowed, "Остановить можно только выполняющуюся задачу")
+    # cancel_task_runs фиксирует свою транзакцию: блокировка решения — после него.
+    await cancel_task_runs(db_session, task_id)
+    task = await lock_manual_task(db_session, task_id)
+    require_status(task, allowed, "Задача уже завершает выполнение")
+    if task.manual_requests_closed and not await has_active_manual_request(db_session, task_id):
+        raise ConflictError("Задача уже завершает выполнение")
     if task.status is TaskStatus.AWAITING_LIMIT:
-        await stop_limit_wait(db_session, task=task)
+        stopped = await stop_limit_wait(db_session, task=task, complete=False)
+        if stopped.status is TaskStatus.PAUSED:
+            restore_paused_task.delay(str(task_id))
+        return
+    await _send_task_control(task_id, TaskControlCommand.INTERRUPT)
+
+
+@router.post("/{task_id}/complete", status_code=202)
+async def complete_task(
+    task_id: uuid.UUID,
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> None:
+    """
+    Явное завершение доступно только до запуска либо на свободной паузе.
+    """
+    await get_task_or_404(db_session, task_id, current_user)
+    task = await lock_manual_task(db_session, task_id)
+    await ensure_manual_requests_drained(db_session, task_id)
+    if task.status in PRE_LAUNCH_STATUSES:
+        async with redis_connection() as redis_client:
+            await change_task_status_manually(
+                db_session, redis_client, task=task, to_status=TaskStatus.DONE
+            )
         wake_task_dispatcher()
         return
-    task = await lock_manual_task(db_session, task_id)
-    require_status(
-        task,
-        frozenset({TaskStatus.IN_PROGRESS, TaskStatus.PAUSED}),
-        "Задача уже завершает выполнение",
-    )
+    if not await can_restore_paused_session(db_session, task):
+        raise ConflictError("Сначала остановите текущее выполнение задачи")
     if task.manual_requests_closed:
         raise ConflictError("Задача уже завершает выполнение")
     await _send_task_control(task_id, TaskControlCommand.STOP)

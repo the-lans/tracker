@@ -1,163 +1,93 @@
 import { act, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, vi } from "vitest";
-import {
-  STOP_TASK_ARMING_MS,
-  TaskStopButton,
-} from "@/components/tasks/TaskStopButton";
-import { ManualRequestStatus, ManualRequestType } from "@/lib/types";
+import { describe, expect } from "vitest";
+import { TaskStopButton } from "./TaskStopButton";
+import { ManualRequestStatus } from "@/lib/types";
 import { makeManualRequest } from "@/test/factories";
 import { test } from "@/test/fixtures";
 import { renderWithProviders } from "@/test/renderWithProviders";
 
-const RUNNING = makeManualRequest({
-  id: "mq1",
-  status: ManualRequestStatus.PROCESSING,
-});
-const QUEUED_COMMAND = makeManualRequest({
-  id: "mq2",
-  command_name: "review",
-  command_revision: 2,
-  request_type: ManualRequestType.LIBRARY_PROMPT,
-});
-
-function renderButton(canStopTask = true) {
-  return renderWithProviders(
-    <TaskStopButton taskId="t1" canStopTask={canStopTask} />,
-  );
-}
-
-const isDanger = (button: HTMLElement) =>
-  button.className.includes("bg-danger-tint");
-
 describe("TaskStopButton", () => {
-  describe("статус, где задачу завершить нельзя", () => {
-    test("есть запрос — только остановка запроса", async ({ api }) => {
-      api.respond("GET /tasks/t1/manual-queue", [RUNNING]);
-      renderButton(false);
-
-      expect(
-        await screen.findByRole("button", { name: "Остановить промт" }),
-      ).toBeInTheDocument();
-    });
-
-    test("запросов нет — кнопки нет, красной тоже", async ({ api }) => {
-      renderButton(false);
-
-      await expect
-        .poll(() =>
-          api.requests.some(
-            (request) => request.path === "/tasks/t1/manual-queue",
-          ),
-        )
-        .toBe(true);
-      expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    });
+  test.for([false, true])("%s: сначала остановка, затем отдельное завершение", async (manual, { api }) => {
+    if (manual) api.respond("GET /tasks/t1/manual-queue", [makeManualRequest({ status: ManualRequestStatus.PROCESSING })]);
+    const { user, rerender } = renderWithProviders(<TaskStopButton taskId="t1" canStopTask />);
+    const stop = await screen.findByRole("button", { name: "Остановить" });
+    expect(stop.className).toContain("bg-danger-tint");
+    api.respond("GET /tasks/t1/manual-queue", []);
+    await user.click(stop);
+    expect(api.mutations()).toEqual([]);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Остановить" }));
+    expect(api.mutations().map(r => r.path)).toEqual(["/tasks/t1/stop"]);
+    expect(screen.queryByRole("button", { name: "Готово" })).not.toBeInTheDocument();
+    api.respond("GET /tasks/t1/manual-queue", []);
+    rerender(<TaskStopButton taskId="t1" canStopTask paused />);
+    // Без активного запроса на паузе завершение требует отдельного подтверждения.
+    const done = await screen.findByRole("button", { name: "Готово" });
+    expect(done.className).toContain("bg-success-tint");
+    await user.click(done);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Готово" }));
+    expect(api.mutations().map(r => r.path)).toEqual(["/tasks/t1/stop", "/tasks/t1/complete"]);
   });
 
-  test("без запросов — красная кнопка завершает задачу после подтверждения", async ({
-    api,
-  }) => {
-    const { user } = renderButton();
-
-    const button = await screen.findByRole("button", { name: "Остановить" });
-    expect(isDanger(button)).toBe(true);
-    expect(button).toHaveAttribute("title", "Остановить задачу целиком");
-    await user.click(button);
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "Остановить",
-      }),
-    );
-
-    expect(api.mutations().map((request) => request.path)).toEqual([
-      "/tasks/t1/stop",
-    ]);
+  test("свободный промпт до пайплайна: после остановки появляется отдельное завершение", async ({ api }) => {
+    api.respond("GET /tasks/t1/manual-queue", [makeManualRequest({ status: ManualRequestStatus.PROCESSING })]);
+    const { user } = renderWithProviders(<TaskStopButton taskId="t1" canStopTask={false} canCompleteTask />);
+    const stop = await screen.findByRole("button", { name: "Остановить промт" });
+    api.respond("GET /tasks/t1/manual-queue", []);
+    await user.click(stop);
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Остановить" }));
+    expect(api.mutations().map(r => r.path)).toEqual(["/tasks/t1/manual-queue/mq1/stop"]);
+    await user.click(await screen.findByRole("button", { name: "Готово" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Готово" }));
+    expect(api.mutations().map(r => r.path)).toEqual(["/tasks/t1/manual-queue/mq1/stop", "/tasks/t1/complete"]);
   });
 
-  test("выполняющийся промт — обычная кнопка останавливает только его", async ({
-    api,
-  }) => {
-    api.respond("GET /tasks/t1/manual-queue", [RUNNING]);
-    const { user } = renderButton();
+  test("на паузе свободный промт останавливается без завершения задачи", async ({ api }) => {
+    api.respond("GET /tasks/t1/manual-queue", [makeManualRequest({ status: ManualRequestStatus.PROCESSING })]);
+    const { user } = renderWithProviders(<TaskStopButton taskId="t1" canStopTask paused />);
+    await user.click(await screen.findByRole("button", { name: "Остановить" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Остановить" }));
+    expect(api.mutations().map(r => r.path)).toEqual(["/tasks/t1/manual-queue/mq1/stop"]);
+  });
 
-    const button = await screen.findByRole("button", {
-      name: "Остановить промт",
-    });
-    expect(isDanger(button)).toBe(false);
-    await user.click(button);
+  test("не показывает завершение до загрузки очереди", async ({ api }) => {
+    let resolveQueue: (value: ReturnType<typeof makeManualRequest>[]) => void = () => {};
+    api.respond("GET /tasks/t1/manual-queue", () => new Promise<ReturnType<typeof makeManualRequest>[]>(resolve => { resolveQueue = resolve; }));
+    renderWithProviders(<TaskStopButton taskId="t1" canStopTask paused />);
+    await expect.poll(() => api.requests.length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Готово" })).not.toBeInTheDocument();
+    await act(async () => resolveQueue([makeManualRequest({ status: ManualRequestStatus.PROCESSING })]));
+    expect(await screen.findByRole("button", { name: "Остановить" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Готово" })).not.toBeInTheDocument();
+  });
 
-    expect(api.mutations().map((request) => request.path)).toEqual([
-      "/tasks/t1/manual-queue/mq1/stop",
-    ]);
+  test("открытое подтверждение остановки не меняется на завершение", async ({ api }) => {
+    const { user, rerender } = renderWithProviders(<TaskStopButton taskId="t1" canStopTask />);
+    await user.click(await screen.findByRole("button", { name: "Остановить" }));
+    rerender(<TaskStopButton taskId="t1" canStopTask paused />);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByRole("button", { name: "Готово" })).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Остановить" }));
+    expect(api.mutations()).toEqual([]);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "Готово" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Готово" }));
+    expect(api.mutations().map(r => r.path)).toEqual(["/tasks/t1/complete"]);
   });
 
-  test("ожидающая команда — «Отменить /команда»", async ({ api }) => {
-    api.respond("GET /tasks/t1/manual-queue", [QUEUED_COMMAND]);
-    renderButton();
-
-    expect(
-      await screen.findByRole("button", { name: "Отменить /review" }),
-    ).toBeInTheDocument();
+  test("завершение свободного чата доступно и после повторного открытия", async () => {
+    const view = renderWithProviders(<TaskStopButton taskId="t1" canStopTask={false} canCompleteTask />);
+    expect(await screen.findByRole("button", { name: "Готово" })).toBeInTheDocument();
+    view.unmount();
+    renderWithProviders(<TaskStopButton taskId="t1" canStopTask={false} canCompleteTask />);
+    expect(await screen.findByRole("button", { name: "Готово" })).toBeInTheDocument();
   });
 
-  test("ожидающий свободный промт кнопки не меняет", async ({ api }) => {
-    api.respond("GET /tasks/t1/manual-queue", [makeManualRequest()]);
-    renderButton();
-
-    expect(
-      isDanger(await screen.findByRole("button", { name: "Остановить" })),
-    ).toBe(true);
-  });
-
-  test("ошибка остановки запроса показывается пользователю", async ({
-    api,
-    toasts,
-  }) => {
-    api.respond("GET /tasks/t1/manual-queue", [RUNNING]);
-    api.respond("POST /tasks/t1/manual-queue/mq1/stop", {
-      error: { status: 409, message: "Запрос уже завершён" },
-    });
-    const { user } = renderButton();
-
-    await user.click(
-      await screen.findByRole("button", { name: "Остановить промт" }),
-    );
-
-    await expect
-      .poll(() => toasts.error)
-      .toHaveBeenCalledWith("Запрос уже завершён");
-  });
-
-  describe("по одному и пауза", () => {
-    beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
-    afterEach(() => vi.useRealTimers());
-
-    test("сначала выполняющийся, затем очередь, потом красная кнопка с паузой", async ({
-      api,
-    }) => {
-      api.respond("GET /tasks/t1/manual-queue", [QUEUED_COMMAND, RUNNING]);
-      const { user } = renderButton();
-
-      await user.click(
-        await screen.findByRole("button", { name: "Остановить промт" }),
-      );
-      // Остановленный запрос ещё в списке, но второй раз его не останавливают.
-      await user.click(
-        await screen.findByRole("button", { name: "Отменить /review" }),
-      );
-      expect(api.mutations().map((request) => request.path)).toEqual([
-        "/tasks/t1/manual-queue/mq1/stop",
-        "/tasks/t1/manual-queue/mq2/stop",
-      ]);
-
-      const red = await screen.findByRole("button", { name: "Остановить" });
-      expect(isDanger(red)).toBe(true);
-      expect(red).toBeDisabled();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(STOP_TASK_ARMING_MS + 50);
-      });
-      expect(screen.getByRole("button", { name: "Остановить" })).toBeEnabled();
-    });
+  test("ошибка остановки не превращает кнопку в завершение", async ({ api, toasts }) => {
+    api.respond("POST /tasks/t1/stop", { error: { status: 409, message: "Задача уже завершает выполнение" } });
+    const { user } = renderWithProviders(<TaskStopButton taskId="t1" canStopTask />);
+    await user.click(await screen.findByRole("button", { name: "Остановить" }));
+    await user.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Остановить" }));
+    await expect.poll(() => toasts.error).toHaveBeenCalledWith("Задача уже завершает выполнение");
+    expect(screen.queryByRole("button", { name: "Готово" })).not.toBeInTheDocument();
   });
 });
