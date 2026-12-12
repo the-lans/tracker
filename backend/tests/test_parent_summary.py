@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -241,6 +242,71 @@ class TestBusyParent:
 
         assert worker_env.options[0].fork_session is True
         assert _SUMMARY in worker_env.client.queries[0]
+
+    @pytest.mark.parametrize("resume", [False, True])
+    @pytest.mark.parametrize("restore", [False, True])
+    async def test_interrupt_before_context(
+        self,
+        *,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        resume: bool,
+        restore: bool,
+    ) -> None:
+        user = await make_user(db_session)
+        parent = await _make_parent(
+            db_session, user, status=TaskStatus.PAUSED, session_id="sess-parent"
+        )
+        child = await _make_child(db_session, user, parent)
+        parent_client = FakeClaudeAgentClient(messages_per_query=[_answer(_SUMMARY)])
+        worker_env.client = FakeClaudeAgentClient(
+            messages_per_query=[_answer("Принято"), [make_result_message()]]
+        )
+        paused: list[TaskStatus] = []
+
+        async def interrupt(*args: Any, **kwargs: Any) -> bool:
+            await request_task_control(redis_client, child.id, TaskControlCommand.INTERRUPT)
+            return True
+
+        async def decide(*args: Any, **kwargs: Any) -> bool:
+            await db_session.refresh(child)
+            paused.append(child.status)
+            assert child.status is TaskStatus.PAUSED
+            assert child.finished_at is None
+            assert worker_env.client.connected is False
+            if resume:
+                await process_manual_queue_once(
+                    db_session,
+                    task=parent,
+                    claude_session=ClaudeCodeSession(client=parent_client),
+                    repos_path=worker_env.repos_root,
+                    redis_client=redis_client,
+                )
+            await request_task_control(
+                redis_client,
+                child.id,
+                TaskControlCommand.RESUME if resume else TaskControlCommand.STOP,
+            )
+            return True
+
+        async def stop_previous(*args: Any, **kwargs: Any) -> None:
+            pass
+
+        monkeypatch.setattr("services.parent_summary.wait_for_task_signal", interrupt)
+        monkeypatch.setattr(session_worker, "wait_for_task_signal", decide)
+        monkeypatch.setattr(session_worker, "stop_task_session_containers", stop_previous)
+        if restore:
+            child.status = TaskStatus.PAUSED
+            await db_session.commit()
+            await asyncio.wait_for(session_worker._restore_paused_task(child.id), timeout=15)
+        else:
+            await asyncio.wait_for(_run_child(child), timeout=15)
+        await db_session.refresh(child)
+        assert paused == [TaskStatus.PAUSED]
+        assert child.status is TaskStatus.DONE
+        assert len(worker_env.client.queries) == (2 if resume else 0)
 
     async def test_stop_while_waiting_completes_child(
         self,

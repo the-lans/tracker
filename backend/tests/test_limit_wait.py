@@ -191,6 +191,36 @@ class TestLeaveLimitWait:
 
 
 class TestStopLimitWait:
+    async def test_interrupt_leaves_paused_not_done(self, db_session: AsyncSession) -> None:
+        task = await _waiting(db_session, TaskStatus.IN_PROGRESS, order_index=3)
+        stopped = await stop_limit_wait(db_session, task=task, complete=False)
+        assert stopped.status is TaskStatus.PAUSED
+        assert stopped.finished_at is None
+        assert stopped.limit_wait_from_status is None
+        assert stopped.limit_wait_until is None
+
+    async def test_chat_interrupt(
+        self,
+        db_session: AsyncSession,
+    ) -> None:
+        task = await _waiting(db_session, TaskStatus.REFINING, order_index=None)
+        request = TaskManualRequestQueue(
+            task_id=task.id,
+            request_type=ManualRequestType.FREEFORM_PROMPT,
+            raw_prompt_text="Не запускать пайплайн",
+            requested_by=task.created_by,
+            status=ManualRequestStatus.QUEUED,
+            requested_at=_NOW,
+        )
+        db_session.add(request)
+        await db_session.flush()
+        stopped = await stop_limit_wait(db_session, task=task, complete=False)
+        await db_session.refresh(request)
+        assert stopped.status is TaskStatus.REFINING
+        assert stopped.finished_at is None
+        assert stopped.limit_wait_until is None
+        assert request.status is ManualRequestStatus.CANCELLED
+
     async def test_stop_cancels_queued_request(self, db_session: AsyncSession) -> None:
         task = await _waiting(db_session, TaskStatus.IN_PROGRESS)
         request = TaskManualRequestQueue(

@@ -45,6 +45,24 @@ async def close_manual_requests(session: AsyncSession, task_id: uuid.UUID) -> No
     await session.commit()
 
 
+async def has_active_manual_request(session: AsyncSession, task_id: uuid.UUID) -> bool:
+    return bool(
+        await session.scalar(
+            sa.select(
+                sa.exists().where(
+                    TaskManualRequestQueue.task_id == task_id,
+                    TaskManualRequestQueue.status.in_(
+                        (
+                            ManualRequestStatus.PROCESSING,
+                            ManualRequestStatus.INJECTED,
+                        )
+                    ),
+                )
+            )
+        )
+    )
+
+
 async def ensure_manual_requests_drained(session: AsyncSession, task_id: uuid.UUID) -> None:
     unfinished = await session.scalar(
         sa.select(TaskManualRequestQueue.id)

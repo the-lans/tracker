@@ -83,6 +83,7 @@ class TaskControlCommand(StrEnum):
     PAUSE = "pause"
     RESUME = "resume"
     STOP = "stop"
+    INTERRUPT = "interrupt"
 
 
 def _control_key(task_id: uuid.UUID) -> str:
@@ -97,19 +98,42 @@ def _bridge_reconnect_key(task_id: uuid.UUID) -> str:
     return f"task:{task_id}:reconnect"
 
 
+# Решение о приоритете и запись — одна операция, включая параллельные API-запросы.
+_REQUEST_SCRIPT = """
+local current = redis.call('get', KEYS[1])
+local command = ARGV[1]
+local stop = ARGV[3]
+local interrupt = ARGV[4]
+local pause = ARGV[5]
+if current == stop and command ~= stop then
+    return 0
+end
+if current == interrupt and command == pause then
+    return 0
+end
+redis.call('set', KEYS[1], command, 'EX', ARGV[2])
+return 1
+"""
+
+
 async def request_task_control(
     redis_client: Redis,
     task_id: uuid.UUID,
     command: TaskControlCommand,
 ) -> None:
-    """Остановка сильнее паузы: уже запрошенный `stop` не перезаписывается
-    поздним нажатием «Приостановить»."""
-    if command is TaskControlCommand.PAUSE:
-        current = await read_task_control(redis_client, task_id)
-        if current is TaskControlCommand.STOP:
-            logger.info("task_control_pause_ignored_after_stop", task_id=str(task_id))
-            return
-    await redis_client.set(_control_key(task_id), command.value, ex=_COMMAND_TTL_SECONDS)
+    accepted = await redis_client.eval(
+        _REQUEST_SCRIPT,
+        1,
+        _control_key(task_id),
+        command.value,
+        _COMMAND_TTL_SECONDS,
+        TaskControlCommand.STOP.value,
+        TaskControlCommand.INTERRUPT.value,
+        TaskControlCommand.PAUSE.value,
+    )
+    if not accepted:
+        logger.info("task_control_ignored", task_id=str(task_id), command=command.value)
+        return
     logger.info("task_control_requested", task_id=str(task_id), command=command.value)
     await publish_task_signal(redis_client, task_id)
 

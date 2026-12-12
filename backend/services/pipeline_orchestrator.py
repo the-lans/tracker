@@ -133,7 +133,7 @@ class StopGuard:
 
     async def is_stop_requested(self) -> bool:
         command = await read_task_control(self.redis_client, self.task_id)
-        return command is TaskControlCommand.STOP
+        return command in (TaskControlCommand.STOP, TaskControlCommand.INTERRUPT)
 
 
 async def run_node_execution(

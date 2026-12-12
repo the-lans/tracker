@@ -118,7 +118,8 @@ export function TaskControlButtons({ task }: { task: Task }) {
           <ButtonLabel>Продолжить</ButtonLabel>
         </button>
       )}
-      {(canStop || canStopRequests) && <TaskStopButton taskId={task.id} canStopTask={canStop} />}
+      {(canStop || canStopRequests) && <TaskStopButton key={task.id} taskId={task.id} canStopTask={canStop}
+        canCompleteTask={canStop || (preLaunch && !task.chat_active)} paused={task.status === TaskStatus.PAUSED} />}
 
       <TaskLifecycleActions task={task} />
       {launchWaitUntil && (

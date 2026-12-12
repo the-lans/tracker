@@ -59,7 +59,7 @@ from prompts.agent import (
     PLAN_ACCEPTED_MESSAGE,
     PLAN_REVISE_DENIED,
 )
-from services import gitlab_sync
+from services import gitlab_sync, pipeline_orchestrator
 from services import task_status as task_status_module
 from services.account_router import TaskAccountRouter
 from services.claude_config import DEFAULT_HISTORY_RETENTION_DAYS
@@ -287,9 +287,13 @@ async def test_worker_skips_task_already_claimed_by_another_worker(
     assert worker_env.client.connected is False
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
 async def test_clear_context_hands_session_over_to_continuation_task(
     db_session: AsyncSession,
     worker_env: WorkerEnv,
+    redis_client: Redis,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: bool,
 ) -> None:
     task = await _make_task(db_session, status=TaskStatus.QUEUED)
     await _add_node(db_session, task, order_index=0)
@@ -297,7 +301,25 @@ async def test_clear_context_hands_session_over_to_continuation_task(
     await _add_node(db_session, task, order_index=2)
     worker_env.client = FakeClaudeAgentClient(messages_per_query=_results(1))
 
+    if interrupt:
+        original_clear = pipeline_orchestrator._clear_session_context
+
+        async def clear_then_stop(*args: Any, **kwargs: Any) -> None:
+            await original_clear(*args, **kwargs)
+            await request_task_control(redis_client, task.id, TaskControlCommand.INTERRUPT)
+
+        async def resume(observed: list[TaskStatus]) -> None:
+            await db_session.refresh(task)
+            observed.append(task.status)
+            await request_task_control(redis_client, task.id, TaskControlCommand.RESUME)
+
+        monkeypatch.setattr(pipeline_orchestrator, "_clear_session_context", clear_then_stop)
+        observed = _patch_pause_wait(monkeypatch, resume)
+
     await _run_worker(task)
+
+    if interrupt:
+        assert observed == [TaskStatus.PAUSED]
 
     assert worker_env.enqueued == [
         ([str(task.id)], {"start_after_order_index": 1, "continuation": True}),
@@ -2582,9 +2604,10 @@ class TestLimitWait:
         ("command", "status", "from_status"),
         [
             (TaskControlCommand.STOP, TaskStatus.DONE, None),
+            (TaskControlCommand.INTERRUPT, TaskStatus.PAUSED, None),
             (TaskControlCommand.PAUSE, TaskStatus.AWAITING_LIMIT, TaskStatus.PAUSED),
         ],
-        ids=["stop", "pause"],
+        ids=["complete", "interrupt", "pause"],
     )
     async def test_pending_command(
         self,
@@ -2596,6 +2619,10 @@ class TestLimitWait:
         status: TaskStatus,
         from_status: TaskStatus | None,
     ) -> None:
+        restorations: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            session_worker.restore_paused_task, "apply_async", lambda **kw: restorations.append(kw)
+        )
         task, _ = await self._waiting_task(db_session, worker_env)
 
         async def ask_on_gate() -> datetime | None:
@@ -2612,6 +2639,11 @@ class TestLimitWait:
         await db_session.refresh(task)
         assert (task.status, task.limit_wait_from_status) == (status, from_status)
         assert task.last_failed_order_index is None
+        assert restorations == (
+            [{"args": [str(task.id)], "countdown": 2}]
+            if command is TaskControlCommand.INTERRUPT
+            else []
+        )
 
     async def test_paused_wait_resumes_on_pause(
         self,
@@ -3224,3 +3256,67 @@ class TestDeployPause:
         assert worker_env.client.queries == ["шаг 0", "шаг 1"]
         await db_session.refresh(task)
         assert task.status == TaskStatus.DONE
+
+
+class TestInterruptedPipeline:
+    @pytest.mark.parametrize("resume", [False, True], ids=["complete", "resume_same_node"])
+    @pytest.mark.parametrize("phase", ["pipeline", "free_prompt", "last_prompt"])
+    async def test_pause_and_finish(
+        self,
+        *,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        resume: bool,
+        phase: str,
+    ) -> None:
+        task = await _make_task(db_session, status=TaskStatus.QUEUED)
+        await _add_node(db_session, task, order_index=0)
+        if phase != "last_prompt":
+            await _add_node(db_session, task, order_index=1)
+        manual = phase != "pipeline"
+        pending: list[asyncio.Future[None]] = []
+
+        async def press_stop() -> None:
+            await asyncio.sleep(0.1)
+            await request_task_control(redis_client, task.id, TaskControlCommand.INTERRUPT)
+            worker_env.client.message_delay_seconds = 0
+
+        async def on_query() -> None:
+            if manual and len(worker_env.client.queries) == 1:
+                await _enqueue_freeform(db_session, task, "ручной промт")
+            if len(worker_env.client.queries) == (2 if manual else 1):
+                worker_env.client.message_delay_seconds = 30
+                pending.append(asyncio.ensure_future(press_stop()))
+
+        async def while_paused(observed: list[TaskStatus]) -> None:
+            await db_session.refresh(task)
+            observed.append(task.status)
+            assert task.finished_at is None
+            assert task.manual_requests_closed is False
+            assert not pushed
+            command = TaskControlCommand.RESUME if resume else TaskControlCommand.STOP
+            await request_task_control(redis_client, task.id, command)
+
+        pushed: list[bool] = []
+
+        async def record_push(*args: Any, **kwargs: Any) -> None:
+            pushed.append(True)
+
+        monkeypatch.setattr(session_worker, "push_task_workspace", record_push)
+        observed = _patch_pause_wait(monkeypatch, while_paused)
+        worker_env.client = FakeClaudeAgentClient(messages_per_query=_results(4), on_query=on_query)
+        await asyncio.wait_for(_run_worker(task), timeout=15)
+        await asyncio.gather(*pending)
+        await db_session.refresh(task)
+        assert observed == [TaskStatus.PAUSED]
+        assert task.status is TaskStatus.DONE
+        assert worker_env.client.interrupted is True
+        expected = ["шаг 0", "ручной промт"] if manual else ["шаг 0"]
+        if resume:
+            expected += (
+                ([] if phase == "last_prompt" else ["шаг 1"]) if manual else ["шаг 0", "шаг 1"]
+            )
+        assert worker_env.client.queries == expected
+        assert pushed == ([True] if resume else [])

@@ -751,8 +751,8 @@ async def test_restart_task_rejects_task_not_failed(
     [
         ("pause", TaskStatus.IN_PROGRESS, TaskControlCommand.PAUSE),
         ("resume", TaskStatus.PAUSED, TaskControlCommand.RESUME),
-        ("stop", TaskStatus.IN_PROGRESS, TaskControlCommand.STOP),
-        ("stop", TaskStatus.PAUSED, TaskControlCommand.STOP),
+        ("stop", TaskStatus.IN_PROGRESS, TaskControlCommand.INTERRUPT),
+        ("complete", TaskStatus.PAUSED, TaskControlCommand.STOP),
     ],
 )
 async def test_task_control_actions_hand_command_to_worker(
@@ -786,6 +786,10 @@ async def test_task_control_actions_hand_command_to_worker(
         ("pause", TaskStatus.PAUSED),
         ("resume", TaskStatus.IN_PROGRESS),
         ("stop", TaskStatus.QUEUED),
+        ("stop", TaskStatus.PAUSED),
+        ("complete", TaskStatus.DONE),
+        ("complete", TaskStatus.IN_PROGRESS),
+        ("complete", TaskStatus.AWAITING_LIMIT),
         ("stop", TaskStatus.DONE),
     ],
 )
@@ -805,6 +809,29 @@ async def test_task_control_actions_reject_wrong_status(
 
 
 class TestStopFinalization:
+    async def test_stop_allowed_for_last_manual_request(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        redis_client: Redis,
+    ) -> None:
+        body = await _create_task_in_status(authed_client, db_session, TaskStatus.IN_PROGRESS)
+        task_id = uuid.UUID(body["id"])
+        response = await authed_client.post(
+            f"/tasks/{task_id}/freeform", json={"raw_prompt_text": "Последний запрос"}
+        )
+        request = await db_session.get(TaskManualRequestQueue, uuid.UUID(response.json()["id"]))
+        task = await db_session.get(Task, task_id)
+        assert request is not None and task is not None
+        request.status = ManualRequestStatus.PROCESSING
+        task.manual_requests_closed = True
+        await db_session.flush()
+        response = await authed_client.post(f"/tasks/{task_id}/stop")
+        assert response.status_code == 202, response.text
+        assert await read_task_control(redis_client, task_id) is TaskControlCommand.INTERRUPT
+        await db_session.refresh(task)
+        assert task.status is TaskStatus.IN_PROGRESS
+
     async def test_stop_rejected_after_finalization_started(
         self,
         authed_client: AsyncClient,
@@ -2371,3 +2398,45 @@ class TestContinueAfterFailure:
         assert calls == [(str(task.id), expected)]
         await db_session.refresh(task)
         assert task.status is TaskStatus.FAILED
+
+
+class TestManualCompletion:
+    @pytest.mark.parametrize("chat_active", [False, True])
+    async def test_refining_busy_guard(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        chat_active: bool,
+    ) -> None:
+        body = await _create_task_in_status(authed_client, db_session, TaskStatus.REFINING)
+        task = await db_session.get(Task, uuid.UUID(body["id"]))
+        assert task is not None
+        task.chat_active = chat_active
+        await db_session.flush()
+        response = await authed_client.post(f"/tasks/{body['id']}/complete")
+        assert response.status_code == (409 if chat_active else 202), response.text
+        await db_session.refresh(task)
+        assert task.status is (TaskStatus.REFINING if chat_active else TaskStatus.DONE)
+
+    @pytest.mark.parametrize(
+        "request_status", [ManualRequestStatus.PROCESSING, ManualRequestStatus.QUEUED]
+    )
+    async def test_pending_request_rejected(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        request_status: ManualRequestStatus,
+    ) -> None:
+        body = await _create_task_in_status(authed_client, db_session, TaskStatus.PAUSED)
+        task_id = uuid.UUID(body["id"])
+        response = await authed_client.post(
+            f"/tasks/{task_id}/freeform", json={"raw_prompt_text": "Работа ещё не завершена"}
+        )
+        request = await db_session.get(TaskManualRequestQueue, uuid.UUID(response.json()["id"]))
+        assert request is not None
+        request.status = request_status
+        await db_session.flush()
+        response = await authed_client.post(f"/tasks/{task_id}/complete")
+        assert response.status_code == 409, response.text
+        assert await read_task_control(redis_client, task_id) is None

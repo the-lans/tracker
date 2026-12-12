@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { TASK_STATUS_META } from "@/components/tasks/taskStatusMeta";
 import { type Task, TaskStatus } from "@/lib/types";
 
 const messages: Partial<Record<TaskStatus, string>> = {
@@ -17,23 +18,29 @@ export function useTaskStateNotification(task: Task | undefined) {
   const previous = useRef<{ id: string; status: TaskStatus } | undefined>(undefined);
   useEffect(() => {
     const title = document.title;
-    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-    const href = icon?.getAttribute("href");
+    const existing = document.querySelector<HTMLLinkElement>('link[rel~="icon"]');
+    const icon = existing ?? document.createElement("link");
+    const original = icon.cloneNode(true) as HTMLLinkElement;
+    if (!existing) {
+      icon.rel = "icon";
+      document.head.append(icon);
+    }
     const clear = () => {
       document.title = title;
-      if (icon && href !== null && href !== undefined) icon.setAttribute("href", href);
+      for (const name of ["href", "type", "sizes"]) {
+        const value = original.getAttribute(name);
+        if (value === null) icon.removeAttribute(name);
+        else icon.setAttribute(name, value);
+      }
     };
     const acknowledge = () => {
-      if (document.visibilityState === "visible" && document.hasFocus()) clear();
+      if (document.visibilityState === "visible") clear();
     };
-    document.addEventListener("visibilitychange", acknowledge);
-    window.addEventListener("focus", acknowledge);
     document.addEventListener("pointerdown", acknowledge);
     document.addEventListener("keydown", acknowledge);
     return () => {
       clear();
-      document.removeEventListener("visibilitychange", acknowledge);
-      window.removeEventListener("focus", acknowledge);
+      if (!existing) icon.remove();
       document.removeEventListener("pointerdown", acknowledge);
       document.removeEventListener("keydown", acknowledge);
     };
@@ -44,10 +51,18 @@ export function useTaskStateNotification(task: Task | undefined) {
     const old = previous.current;
     previous.current = { id: task.id, status: task.status };
     if (!old || old.id !== task.id || old.status === task.status) return;
-    const message = messages[task.status];
-    if (!message) return;
-    toast(message, { description: `${task.code}: ${task.title}`, id: `task-state-${task.id}` });
+    const message = messages[task.status] ?? `Статус задачи: ${TASK_STATUS_META[task.status].label}`;
+    toast(message, {
+      description: `${task.code}: ${task.title}`,
+      classNames: { description: "line-clamp-2 break-words" },
+      id: `task-state-${task.id}`,
+    });
     document.title = `${task.code} — ${message}`;
-    document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.setAttribute("href", "/favicon-unread.svg");
+    const icon = document.querySelector<HTMLLinkElement>('link[rel~="icon"]');
+    if (icon) {
+      icon.type = "image/png";
+      icon.sizes = "32x32";
+      icon.href = "/favicon-unread.png";
+    }
   }, [task]);
 }

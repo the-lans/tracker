@@ -46,6 +46,8 @@ function applyEvent(queryClient: QueryClient, taskId: string, payload: TaskSocke
   queryClient.setQueryData<Task | undefined>(["tasks", "detail", taskId], (prev) =>
     prev ? { ...prev, status: payload.status } : prev,
   );
+  // После остановки запроса кнопка «Готово» не ждёт следующего опроса очереди.
+  void queryClient.invalidateQueries({ queryKey: ["tasks", taskId, "manual-queue"] });
   void queryClient.invalidateQueries({ queryKey: ["tasks", "list"] });
   // Раздел 18.3: счётчик «ждут решения» меняется вместе со статусом, не дожидаясь опроса.
   void queryClient.invalidateQueries({ queryKey: ["tasks", "awaiting-count"] });
