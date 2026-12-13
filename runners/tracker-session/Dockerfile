@@ -5,7 +5,7 @@
 # Go, uv и golangci-lint берутся из официальных образов: версии закреплены
 # тегами, dependabot (docker) обновляет их вместе с базовым образом.
 FROM python:3.14-slim AS test-python
-FROM golang:1.27.4-bookworm AS go
+FROM golang:1.27.5-bookworm AS go
 RUN GOBIN=/tools go install github.com/t-yuki/gocover-cobertura@aaee18c8195c3f2d90e5ef80ca918d265463842a
 FROM golangci/golangci-lint:v2.16.0 AS golangci-lint
 FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
