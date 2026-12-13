@@ -12,6 +12,10 @@ from services.test_service_pool import IMAGES, LABEL, Docker, pool_name
 class MemoryUsage:
     ram_bytes: int
     swap_bytes: int
+    oom_kills: int | None = None
+    cpu_periods: int | None = None
+    cpu_throttled_periods: int | None = None
+    cpu_throttled_usec: int | None = None
 
     @property
     def total_bytes(self) -> int:
@@ -27,16 +31,30 @@ class TestContainerMemory:
 
 
 async def read_test_memory(docker: Docker) -> list[TestContainerMemory]:
+    # Один список вместо шести последовательных Docker CLI на каждый замер.
+    output = await docker(
+        "ps",
+        "--no-trunc",
+        "--format",
+        '{"id":{{json .ID}},"name":{{json .Names}},'
+        f'"pool":{{{{json (.Label "{LABEL}")}}}},'
+        '"run":{{json (.Label "tracker.test_run")}},'
+        '"environment":{{json (.Label "tracker.test-environment")}},'
+        '"agent":{{json (.Label "tracker.test_agent")}},'
+        '"service":{{json (.Label "com.docker.compose.service")}}}',
+    )
     identifiers = []
-    for selector in (
-        f"label={LABEL}={pool_name()}",
-        "label=tracker.test_run",
-        "label=tracker.test-environment=1",
-        "label=tracker.test_agent",
-        "label=com.docker.compose.service=test-worker",
-        "name=^/buildx_buildkit_tracker-check-",
-    ):
-        identifiers.extend((await docker("ps", "-q", "--filter", selector)).split())
+    for line in output.splitlines():
+        row = json.loads(line)
+        if (
+            row["pool"] == pool_name()
+            or row["run"]
+            or row["environment"] == "1"
+            or row["agent"]
+            or row["service"] == "test-worker"
+            or row["name"].startswith("buildx_buildkit_tracker-check-")
+        ):
+            identifiers.append(row["id"])
     if not identifiers:
         return []
     output = await docker(
@@ -85,7 +103,21 @@ for id do
         if [ -f "$directory/memory.swap.current" ]; then
             swap=$(cat "$directory/memory.swap.current") || continue
         fi
-        printf '%s %s %s\n' "$id" "$ram" "$swap"
+        counters="- - -"
+        if [ -f "$directory/cpu.stat" ]; then
+            counters=$(awk '
+                $1 == "nr_periods" {p=$2}
+                $1 == "nr_throttled" {n=$2}
+                $1 == "throttled_usec" {t=$2}
+                END {if (p != "" && n != "" && t != "") print p, n, t; else print "- - -"}
+            ' "$directory/cpu.stat")
+        fi
+        oom=-
+        if [ -f "$directory/memory.events" ]; then
+            oom=$(awk '$1 == "oom_kill" {print $2}' "$directory/memory.events")
+            [ -n "$oom" ] || oom=-
+        fi
+        printf '%s %s %s %s %s\n' "$id" "$ram" "$swap" "$counters" "$oom"
     else
         counter="$directory/memory.memsw.usage_in_bytes"
         [ -f "$counter" ] || counter="$directory/memory.usage_in_bytes"
@@ -126,10 +158,22 @@ done
     result: dict[str, MemoryUsage] = {}
     for row in output.splitlines():
         parts = row.split()
-        if len(parts) != 3:
+        if len(parts) not in (3, 6, 7):
             raise RuntimeError("Docker вернул некорректный счётчик памяти")
-        key, ram, swap = parts
+        key, ram, swap = parts[:3]
         if key not in ids or not ram.isdecimal() or not swap.isdecimal():
             raise RuntimeError("Не удалось определить RAM и swap тестового контейнера")
-        result[key] = MemoryUsage(ram_bytes=int(ram), swap_bytes=int(swap))
+        counters: list[int | None] = [None, None, None]
+        if len(parts) >= 6:
+            if any(value != "-" and not value.isdecimal() for value in parts[3:]):
+                raise RuntimeError("Некорректный счётчик CPU")
+            counters = [int(value) if value != "-" else None for value in parts[3:6]]
+        result[key] = MemoryUsage(
+            ram_bytes=int(ram),
+            swap_bytes=int(swap),
+            oom_kills=int(parts[6]) if len(parts) == 7 and parts[6] != "-" else None,
+            cpu_periods=counters[0],
+            cpu_throttled_periods=counters[1],
+            cpu_throttled_usec=counters[2],
+        )
     return result

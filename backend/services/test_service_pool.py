@@ -35,6 +35,7 @@ PERSISTENT_SERVICES = ("postgres", "mysql", "redis-0", "redis-1", "redis-2")
 POOL_READY_TIMEOUT_SECONDS = 300
 
 LABEL = "tracker.test_pool"
+MAX_DJANGO_WORKERS = 32
 IMAGES = {"postgres": "postgres:16-alpine", "mysql": "mysql:8.0", "redis": "redis:7-alpine"}
 MEMORY = {"postgres": "384m", "mysql": "1g", "redis": "128m"}
 
@@ -152,8 +153,8 @@ async def _ensure_service(*, docker: Docker, key: str, name: str, auth: dict[str
             MEMORY[role],
             "--memory-swap",
             MEMORY[role],
-            "--cpus",
-            "0.5",
+            "--cpu-shares",
+            "1024",
             "--pids-limit",
             "128",
             "--restart",
@@ -212,6 +213,21 @@ async def _ensure_service(*, docker: Docker, key: str, name: str, auth: dict[str
         config = info["HostConfig"]
         if config.get("Memory") != total or config.get("MemorySwap") != total:
             await docker("update", "--memory", str(total), "--memory-swap", str(total), container)
+    if info is not None:
+        host = info.get("HostConfig", {})
+        if (
+            (host.get("NanoCpus", 0) and host.get("CpuQuota", 0) != -1)
+            or host.get("CpuQuota", 0) > 0
+            or host.get("CpusetCpus")
+        ):
+            await docker(
+                "update",
+                "--cpus=0",
+                "--cpu-quota=-1",
+                "--cpuset-cpus=",
+                "--cpu-shares=1024",
+                container,
+            )
     await _wait_ready(docker=docker, key=key, role=role, container=container, auth=auth)
     with state_lock():
         ready = read_json(root() / "ready.json")
@@ -312,14 +328,16 @@ def lease_path(run_id: uuid.UUID) -> Path:
 
 
 async def provision(
-    docker: Docker, run_id: uuid.UUID, slot: int, roles: list[str]
+    docker: Docker, run_id: uuid.UUID, slot: int, roles: list[str], *, django_workers: int = 0
 ) -> dict[str, str]:
+    if not 0 <= django_workers <= MAX_DJANGO_WORKERS:
+        raise ValidationError("Для общего пула требуется от 0 до 32 pytest-воркеров")
     async with resource_lock(f"run-{run_id}"):
-        return await _provision(docker, run_id, slot, roles)
+        return await _provision(docker, run_id, slot, roles, django_workers=django_workers)
 
 
 async def _provision(
-    docker: Docker, run_id: uuid.UUID, slot: int, roles: list[str]
+    docker: Docker, run_id: uuid.UUID, slot: int, roles: list[str], *, django_workers: int
 ) -> dict[str, str]:
     path = lease_path(run_id)
     if path.exists():
@@ -327,7 +345,16 @@ async def _provision(
     name = database_names(run_id)[0]
     password = secrets.token_hex(TOKEN_BYTES)
     keys = [f"redis-{slot}" if role == "redis" else role for role in roles]
-    state = {"roles": roles, "slot": slot, "password": password, "service_keys": keys}
+    databases = list(database_names(run_id))
+    for worker in range(django_workers):
+        databases.append(f"test_{name}_gw{worker}")
+    state = {
+        "roles": roles,
+        "slot": slot,
+        "password": password,
+        "service_keys": keys,
+        "databases": databases,
+    }
     # Журнал записывается ДО первого CREATE: сбой между командами тоже восстанавливается.
     write_json(path, state)
     await ensure_services(docker, keys)
@@ -336,7 +363,7 @@ async def _provision(
         host = f"{pool_name()}-{role}"
         if role == "postgres":
             await sql(docker, role, f"CREATE ROLE {name} LOGIN PASSWORD '{password}'")
-            for db in database_names(run_id):
+            for db in databases:
                 await sql(docker, role, f"CREATE DATABASE {db} OWNER {name}")
                 await sql(docker, role, f"REVOKE CONNECT ON DATABASE {db} FROM PUBLIC")
             values.update(
@@ -349,7 +376,7 @@ async def _provision(
             )
         elif role == "mysql":
             await sql(docker, role, f"CREATE USER '{name}'@'%' IDENTIFIED BY '{password}'")
-            for db in database_names(run_id):
+            for db in databases:
                 await sql(docker, role, f"CREATE DATABASE `{db}` CHARACTER SET utf8mb4")
                 # '_' и '%' в имени grant иначе являются wildcard.
                 escaped = db.replace("_", "\\_")
@@ -445,7 +472,7 @@ async def _cleanup(docker: Docker, run_id: uuid.UUID) -> None:
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                 f"WHERE usename='{name}' AND pid <> pg_backend_pid()",
             )
-            for db in database_names(run_id):
+            for db in state.get("databases", database_names(run_id)):
                 await sql(docker, role, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
                 if (
                     await sql(docker, role, f"SELECT datname FROM pg_database WHERE datname='{db}'")
@@ -471,7 +498,7 @@ async def _cleanup(docker: Docker, run_id: uuid.UUID) -> None:
                         await sql(docker, role, "KILL " + connection)
                     except RuntimeError:
                         pass  # соединение могло закрыться самостоятельно
-            for db in database_names(run_id):
+            for db in state.get("databases", database_names(run_id)):
                 await sql(docker, role, f"DROP DATABASE IF EXISTS `{db}`")
                 if (
                     await sql(

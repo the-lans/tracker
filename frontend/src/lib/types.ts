@@ -1155,6 +1155,7 @@ export interface TestProfile {
   commands: Record<string, string>;
   environment: Record<string, string>;
   timeout_seconds: number;
+  preparation_timeout_seconds?: number | null;
   report_paths: string[];
 }
 
@@ -1173,6 +1174,9 @@ export interface ContainerResources {
   combined_peak_bytes?: number | null;
   cpu_percent: number | null;
   cpu_peak_percent: number | null;
+  cpu_periods?: number | null;
+  cpu_throttled_periods?: number | null;
+  cpu_throttled_usec?: number | null;
   cpu_limit: number | null;
   pids: number | null;
   pids_limit: number | null;
@@ -1212,6 +1216,10 @@ export interface TestRunDiagnosis {
 }
 
 export interface RunResources {
+  executor?: { container_id: string; oom_kills_start: number | null; oom_kills: number | null; oom_during_attempt: boolean | null } | null;
+  pytest_failures?: { nodeid: string; when: string; traceback: string }[];
+  pytest_failure_count?: number;
+  report_diagnostics?: string[];
   system_memory?: SystemMemoryResources | null;
   phase?: string | null;
   phases?: { phase: string; started_at: string; finished_at: string | null; duration_seconds: number }[];

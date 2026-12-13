@@ -75,3 +75,10 @@ class TestConfig:
             "verify_s3_backup": {"queue": "backups"},
         }
         assert worker_view["prefetch"] == 1
+
+
+def test_stale_recovery_does_not_wait_in_test_queue(worker_view: dict[str, Any]) -> None:
+    # Без отдельного маршрута периодика попадает в стандартную очередь celery,
+    # которую обслуживает служебный worker, а не занятый test-worker -Q tests.
+    route = worker_view["routes"].get("recover_stale_test_runs", {})
+    assert route.get("queue", "celery") == "celery"

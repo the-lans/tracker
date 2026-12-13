@@ -81,6 +81,7 @@ from services.system_settings import get_llm_week_threshold
 from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import task_repos_path
 from services.test_command_checks import CommandCheckRequest, create_command_run
+from services.test_profile_types import TestExecutionProfile
 from services.test_resources import MIB, TestResourceBudget
 from services.test_run_lock import execution_lock
 from services.test_run_output import (
@@ -759,7 +760,8 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
                 on_rate_limit=rate_limit,
             )
             async with asyncio.timeout(
-                run.profile["timeout_seconds"] * (MAX_INFRA_RETRIES + 1)
+                TestExecutionProfile.model_validate(run.profile).total_timeout_seconds
+                * (MAX_INFRA_RETRIES + 1)
                 + INFRA_RETRY_DELAY_SECONDS * MAX_INFRA_RETRIES
                 + CI_AGENT_SHUTDOWN_TIMEOUT_SECONDS
             ):

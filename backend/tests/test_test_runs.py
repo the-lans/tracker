@@ -1703,3 +1703,61 @@ class TestAdmissionDeferralRace:
         assert run.resource_usage and run.resource_usage["wait_reason"] == "Ожидание памяти"
         assert run.finished_at is None
         dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)
+
+
+@pytest.mark.parametrize("stage", ["preparation", "tests", "passed"])
+async def test_preparation_and_command_have_separate_cancellable_timeouts(
+    stage: str,
+    configured_task: tuple[Task, Repository],
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task, repository = configured_task
+    run = await test_runs.create_run(
+        db=db_session,
+        task=task,
+        repository_id=repository.id,
+        check="unit",
+        source="manual",
+        idempotency_key=uuid.uuid4(),
+    )
+    run.profile = {**run.profile, "timeout_seconds": 20, "preparation_timeout_seconds": 10}
+    await db_session.commit()
+    monkeypatch.setattr(
+        test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+    )
+    monkeypatch.setattr(test_runs, "run_directory", lambda *_: tmp_path)
+    budgets: list[float | None] = []
+    actual_timeout = asyncio.timeout
+
+    def timeout(seconds: float | None) -> asyncio.Timeout:
+        if seconds in (10, 20):
+            budgets.append(seconds)
+            return actual_timeout(0.02)
+        return actual_timeout(seconds)
+
+    monkeypatch.setattr(asyncio, "timeout", timeout)
+
+    async def prepare(executor: Any) -> None:
+        if stage == "preparation":
+            await asyncio.sleep(0.1)
+
+    async def command(*args: Any, **kwargs: Any) -> str:
+        if stage == "tests":
+            await asyncio.sleep(0.1)
+        return ""
+
+    cleanup = AsyncMock()
+    monkeypatch.setattr(test_runs, "prepare", prepare)
+    monkeypatch.setattr(test_runs.ComposeExecutor, "command", command)
+    monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
+    monkeypatch.setattr(test_runs, "save_reports", AsyncMock(return_value=[]))
+    monkeypatch.setattr(test_runs, "docker_command", AsyncMock(return_value=""))
+    await test_runs._execute_owned_attempt(run.id)
+    await db_session.refresh(run)
+    assert budgets == ([10] if stage == "preparation" else [10, 20])
+    assert run.status == ("passed" if stage == "passed" else "timed_out")
+    if stage != "passed":
+        assert ("Подготовка" if stage == "preparation" else "Команда") in (run.error or "")
+    cleanup.assert_awaited_once()

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import socket
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -36,6 +37,7 @@ _PEAK_FIELDS = ("memory_peak_bytes", "swap_peak_bytes", "combined_peak_bytes", "
 _INSPECT_FORMAT = (
     '{"id":{{json .Id}},"name":{{json .Name}},'
     '"service":{{json (index .Config.Labels "com.docker.compose.service")}},'
+    f'"pool":{{{{json (index .Config.Labels "{LABEL}")}}}},'
     '"state":{{json .State}},"memory_limit":{{.HostConfig.Memory}},'
     '"nano_cpus":{{.HostConfig.NanoCpus}},"cpu_quota":{{.HostConfig.CpuQuota}},'
     '"cpu_period":{{.HostConfig.CpuPeriod}},"pids_limit":{{json .HostConfig.PidsLimit}}}'
@@ -59,6 +61,9 @@ class ContainerResources(BaseModel):
     cpu_percent: float | None = None
     cpu_peak_percent: float | None = None
     cpu_limit: float | None = None
+    cpu_periods: int | None = None
+    cpu_throttled_periods: int | None = None
+    cpu_throttled_usec: int | None = None
     pids: int | None = None
     pids_limit: int | None = None
     exit_code: int | None = None
@@ -153,7 +158,28 @@ class PhaseResources(BaseModel):
     duration_seconds: float = 0
 
 
+class ExecutorResources(BaseModel):
+    container_id: str
+    oom_kills_start: int | None = None
+    oom_kills: int | None = None
+    oom_during_attempt: bool | None = None
+
+    def observe(self, count: int | None) -> None:
+        self.oom_kills = count
+        self.oom_during_attempt = (
+            count > self.oom_kills_start
+            if count is not None
+            and self.oom_kills_start is not None
+            and count >= self.oom_kills_start
+            else None
+        )
+
+
 class RunResources(BaseModel):
+    executor: ExecutorResources | None = None
+    pytest_failures: list[dict[str, str]] = Field(default_factory=list)
+    pytest_failure_count: int = 0
+    report_diagnostics: list[str] = Field(default_factory=list)
     wait_reason: str | None = None
     admission: dict[str, Any] = Field(default_factory=dict)
     memory_history: dict[str, Any] = Field(default_factory=dict)
@@ -280,6 +306,8 @@ class TestRunMonitor:
     async def _sample(self) -> None:
         identifiers = await self._container_ids()
         if not identifiers:
+            initial_memory = await read_test_memory(self.command)
+            self._merge_system_memory(initial_memory)
             for resource in self.snapshot.containers:
                 self._mark_removed(resource)
             if self.snapshot.containers:
@@ -333,6 +361,9 @@ class TestRunMonitor:
                 resource.memory_bytes = resource.memory_peak_bytes = sample.ram_bytes
                 resource.swap_bytes = resource.swap_peak_bytes = sample.swap_bytes
                 resource.combined_bytes = resource.combined_peak_bytes = sample.total_bytes
+                resource.cpu_periods = sample.cpu_periods
+                resource.cpu_throttled_periods = sample.cpu_throttled_periods
+                resource.cpu_throttled_usec = sample.cpu_throttled_usec
             if resource.error:
                 resource.error = self.redact(resource.error)[:MAX_LOG_CHARS]
             if resource.name == self.builder_name:
@@ -382,6 +413,22 @@ class TestRunMonitor:
 
     def _merge_system_memory(self, memory: list[TestContainerMemory]) -> None:
         self._observe_memory(memory)
+        worker = next(
+            (
+                row
+                for row in memory
+                if row.kind == "worker" and row.id.startswith(socket.gethostname())
+            ),
+            None,
+        )
+        if worker is not None:
+            evidence = self.snapshot.executor
+            if evidence is None or evidence.container_id != worker.id:
+                evidence = ExecutorResources(
+                    container_id=worker.id, oom_kills_start=worker.memory.oom_kills
+                )
+                self.snapshot.executor = evidence
+            evidence.observe(worker.memory.oom_kills)
         old = self.snapshot.system_memory
         totals = self._memory_totals(memory, old)
         components = {}
@@ -434,6 +481,9 @@ class TestRunMonitor:
             ]
             setattr(resource, field, max(values) if values else None)
         if old:
+            for field in ("cpu_periods", "cpu_throttled_periods", "cpu_throttled_usec"):
+                if getattr(resource, field) is None:
+                    setattr(resource, field, getattr(old, field))
             resource.logs = old.logs
             resource.oom_killed |= old.oom_killed
 
@@ -454,13 +504,24 @@ class TestRunMonitor:
         cpu = _number(stats.get("CPUPerc", ""))
         quota = row.get("cpu_quota", 0)
         period = row.get("cpu_period", 0)
-        cpu_limit = row.get("nano_cpus", 0) / NANO_CPUS_PER_CORE or (
-            quota / period if quota > 0 and period > 0 else None
+        cpu_limit = (
+            None
+            if quota == -1
+            else row.get("nano_cpus", 0) / NANO_CPUS_PER_CORE
+            or (quota / period if quota > 0 and period > 0 else None)
         )
+        name = row["name"].lstrip("/")
+        service = row.get("service") or "Подготовка"
+        prefix = pool_name() + "-"
+        if row.get("pool") == pool_name() and name.startswith(prefix):
+            role = name.removeprefix(prefix)
+            service = {"postgres": "PostgreSQL", "mysql": "MySQL"}.get(
+                role, "Redis" if role.startswith("redis-") else "Общий сервис"
+            )
         return ContainerResources(
             id=row["id"],
-            name=row["name"].lstrip("/"),
-            service=row.get("service") or "Подготовка",
+            name=name,
+            service=service,
             measured_at=now,
             status=state.get("Status", "unknown"),
             memory_bytes=memory,

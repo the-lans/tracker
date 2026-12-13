@@ -75,7 +75,8 @@ class TestDirectEnvironment:
         assert "max-file=1" in run
         assert "compress=false" in run
         assert "--rm" not in run
-        assert "--memory" in run and "--cpus" in run
+        assert "--memory" in run and "--cpu-shares" in run
+        assert "--cpus" not in run
         assert not {"-p", "--publish", "-v", "--volume", "--privileged"}.intersection(run)
         assert "mysql:8.0" in run
         assert not any("postgres:" in part or "redis:" in part for part in run)

@@ -26,7 +26,7 @@ class TestResourceBudget:
         budget = Budget(memory=1024 * MIB, cpus=1, pids=128)
         limit_test_services(services, budget)
         assert sum(s["mem_limit"] for s in services.values()) <= budget.memory
-        assert sum(s["cpus"] for s in services.values()) <= budget.cpus
+        assert all("cpus" not in service for service in services.values())
         for service in services.values():
             assert service["scale"] == 1
             assert service["memswap_limit"] >= service["mem_limit"]
@@ -58,12 +58,11 @@ class TestResourceBudget:
         service = services["app"]
         assert service["mem_limit"] == service["mem_reservation"] == 64 * MIB
         assert service["memswap_limit"] == 1024 * MIB
-        assert service["cpus"] == 0.05
+        assert "cpus" not in service and service["cpu_shares"] == 1024
         assert service["pids_limit"] == 16
         assert "cpu_quota" not in service and "cpu_period" not in service
         assert service["deploy"]["resources"]["reservations"] == {
             "memory": str(64 * MIB),
-            "cpus": "0.05",
         }
 
     @pytest.mark.parametrize(
@@ -120,7 +119,8 @@ class TestResourceBudget:
             await test_runs.build_test_images(executor)
         create, build = commands
         assert not any(arg.startswith(("memory=", "memory-swap=")) for arg in create)
-        assert "cpu-quota=100000" in create
+        assert "cpu-shares=1024" in create
+        assert not any(arg.startswith(("cpu-quota=", "cpu-period=")) for arg in create)
         assert "default-load=true" in create
         assert "--builder" in build
         cleanup.assert_awaited_once_with(
@@ -128,12 +128,13 @@ class TestResourceBudget:
         )
         assert "max-parallelism = 1" in (tmp_path / "buildkit.toml").read_text()
 
-    def test_smaller_legacy_cpu_quota_is_kept(
+    def test_legacy_cpu_quota_is_removed(
         self,
     ) -> None:
         services: dict[str, Any] = {"app": {"cpu_quota": 25000, "cpu_period": 100000}}
         limit_test_services(services, Budget(1024 * MIB, 1, 128))
-        assert services["app"]["cpus"] == 0.25
+        assert "cpus" not in services["app"]
+        assert "cpu_quota" not in services["app"]
 
     @pytest.mark.parametrize("build_failed", [False, True])
     async def test_cleanup_failure(
@@ -181,14 +182,14 @@ class TestRoleBudgets:
             "db": 256,
             "cache": 64,
         }
-        assert sum(v["cpus"] for v in services.values()) == 1
-        assert services["master_db"]["cpus"] == 0.25
+        assert all("cpus" not in service for service in services.values())
+        assert services["master_db"]["cpu_shares"] == 1024
 
     def test_lint_has_cpu_budget_without_memory_limit(self) -> None:
         services: dict[str, Any] = {"app": {}}
         limit_test_services(services, Budget(2048 * MIB, 1, 128), main_service="app")
         assert "mem_limit" not in services["app"]
-        assert services["app"]["cpus"] == 1
+        assert services["app"]["cpu_shares"] == 1024
 
     def test_smaller_dependency_cap(self) -> None:
         services: dict[str, Any] = {"app": {}, "db": {"image": "postgres:16", "mem_limit": "128m"}}
@@ -317,7 +318,7 @@ class TestBuiltDatabaseBudget:
         mysql = result["services"]["master_db"]
         assert mysql["image"] == f"{test_runs.project_name(run_id)}-master_db:latest"
         assert mysql["mem_limit"] == 512 * MIB
-        assert mysql["cpus"] == pytest.approx(4 / 13)
+        assert "cpus" not in mysql and mysql["cpu_shares"] == 1024
 
 
 class TestUnusedComposeResources:
@@ -410,17 +411,29 @@ class TestBuilderDiagnosticOrder:
 
 
 @pytest.mark.parametrize(
-    "adapter,custom", [(None, False), ("shop-service", True), ("shop-service", False)]
+    "adapter,custom,legacy",
+    [
+        (None, False, False),
+        ("shop-service", True, False),
+        ("shop-service", False, False),
+        (None, False, True),
+        (None, True, True),
+    ],
 )
 async def test_pool_adapter_preserves_unknown_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adapter: str | None, custom: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adapter: str | None, custom: bool, legacy: bool
 ) -> None:
     from services import test_admission as admission
     from services import test_service_pool as pool
 
+    monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path))
     repository = tmp_path / "repository"
     (repository / ".git").mkdir(parents=True)
     (repository / "compose.yml").write_text("services: {}")
+    if legacy:
+        settings = repository / "app/shop_service/settings.py"
+        settings.parent.mkdir(parents=True)
+        settings.touch()
     directory = tmp_path / "runs" / "run"
     directory.mkdir(parents=True)
     run = TestRun(
@@ -451,9 +464,10 @@ async def test_pool_adapter_preserves_unknown_contract(
     monkeypatch.setattr(pool, "provision", provision)
     monkeypatch.setattr(pool, "attach_network", AsyncMock())
     monkeypatch.setattr(admission, "runtime", AsyncMock(return_value=2048 * MIB))
+    monkeypatch.setattr(admission, "reserve_pool", AsyncMock(return_value=2048 * MIB))
     await test_runs.prepare(executor)
     result = json.loads((directory / "compose.json").read_text())
-    if adapter is None or custom:
+    if (adapter is None and not legacy) or custom:
         provision.assert_not_awaited()
         assert "db" in result["services"]
         if custom:
@@ -461,6 +475,8 @@ async def test_pool_adapter_preserves_unknown_contract(
     else:
         provision.assert_awaited_once()
         assert "db" not in result["services"]
+        assert run.profile["pool_adapter"] == "shop-service"
+        assert result["services"]["app"]["environment"]["PYTEST_WORKERS"] == "1"
 
 
 class TestCombinedLimits:
@@ -529,5 +545,5 @@ class TestApplicationMemoryPolicy:
             )
             assert "memory" not in app["deploy"]["resources"]["limits"]
             assert "memory" not in app["deploy"]["resources"]["reservations"]
-            assert app["cpus"] == 0.1 and app["pids_limit"] == 32
+            assert "cpus" not in app and app["pids_limit"] == 32
             assert app["read_only"] and app["security_opt"] == ["no-new-privileges:true"]

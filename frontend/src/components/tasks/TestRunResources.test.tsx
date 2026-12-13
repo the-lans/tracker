@@ -56,3 +56,41 @@ test("сбой очистки после успешной сборки пока�
   expect(screen.getByText(/Сборка завершена; сбой очистки сборщика BuildKit/)).toBeVisible();
   expect(screen.queryByText(/Сборка не завершена/)).not.toBeInTheDocument();
 });
+
+test("показывает накопительные счётчики ограничения CPU", async ({ api }) => {
+  const sample = { ...resources, containers: resources.containers.map((row) => ({
+    ...row, cpu_periods: 100, cpu_throttled_periods: 25, cpu_throttled_usec: 2_500_000,
+  })) };
+  api.respond("GET /tasks/task/test-runs/run", { resource_usage: sample });
+  const { user } = renderWithProviders(<TestRunResources resources={sample} taskId="task" runId="run" />);
+  await user.click(screen.getByText("Ресурсы контейнеров", { selector: "summary" }));
+  expect(screen.getByText(/Ограничение CPU: 2.5 с · 25 \/ 100 периодов/)).toBeVisible();
+});
+
+test("диагностика исполнителя и ранняя ошибка теста компактны и изначально свёрнуты", async ({ api }) => {
+  const sample: RunResources = { ...resources,
+    executor: { container_id: "worker", oom_kills_start: 2, oom_kills: 3, oom_during_attempt: true },
+    pytest_failure_count: 1,
+    pytest_failures: [{ nodeid: "test_probe.py::test_error", when: "call", traceback: "длинная ошибка ".repeat(500) }],
+    report_diagnostics: ["Отчёт coverage.xml недоступен: контейнер удалён"],
+  };
+  api.respond("GET /tasks/task/test-runs/run", { resource_usage: sample });
+  const { user, container } = renderWithProviders(<TestRunResources resources={sample} taskId="task" runId="run" />);
+  await user.click(screen.getByText("Ресурсы контейнеров", { selector: "summary" }));
+  expect(screen.getByText(/В контейнере исполнителя зарегистрирован OOM/)).toBeVisible();
+  expect(screen.getByText(/Падений pytest: 1/)).toBeVisible();
+  expect(screen.getByText(/Отчёт coverage.xml недоступен/)).toBeVisible();
+  const failure = screen.getByText(/test_probe.py::test_error/, { selector: "summary span" });
+  expect(failure.textContent!.length).toBeLessThan(400);
+  expect(container.querySelector("pre")).not.toBeInTheDocument();
+});
+
+test("исторический OOM исполнителя не показывается как новое падение", async ({ api }) => {
+  const sample: RunResources = { ...resources,
+    executor: { container_id: "worker", oom_kills_start: 2, oom_kills: 2, oom_during_attempt: false },
+  };
+  api.respond("GET /tasks/task/test-runs/run", { resource_usage: sample });
+  const { user } = renderWithProviders(<TestRunResources resources={sample} taskId="task" runId="run" />);
+  await user.click(screen.getByText("Ресурсы контейнеров", { selector: "summary" }));
+  expect(screen.queryByText(/В контейнере исполнителя зарегистрирован OOM/)).not.toBeInTheDocument();
+});

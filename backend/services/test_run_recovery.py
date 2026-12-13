@@ -22,9 +22,45 @@ _DOCKER_CONNECTION_ERRORS = (
 )
 
 
-def transient_infrastructure_error(error: BaseException, *, exit_code: int | None = None) -> bool:
+def transient_infrastructure_error(
+    error: BaseException, *, exit_code: int | None = None, phase: str | None = None
+) -> bool:
     if isinstance(error, OSError):
         return error.errno in _TRANSIENT_ERRNOS
+    message = str(error).lower()
+    if phase == "build" and exit_code == 1:
+        registry = any(
+            part in message
+            for part in (
+                "failed to fetch anonymous token",
+                "failed to authorize",
+                "failed to resolve source metadata",
+                "failed to do request",
+            )
+        )
+        network = any(
+            part in message
+            for part in (
+                "tls handshake timeout",
+                "i/o timeout",
+                "connection reset by peer",
+                "temporary failure in name resolution",
+                "network is unreachable",
+            )
+        )
+        denied = any(
+            part in message
+            for part in (
+                "401",
+                "403",
+                "unauthorized",
+                "forbidden",
+                "not found",
+                "dockerfile parse error",
+            )
+        )
+        if "failed to solve" in message and registry and network and not denied:
+            return True
     # Текст упавшего теста не является доказательством сбоя Docker.
     return exit_code == 125 and any(
         part in str(error).lower() for part in _DOCKER_CONNECTION_ERRORS

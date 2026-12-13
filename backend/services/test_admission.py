@@ -363,6 +363,16 @@ async def acquire(
         return ticket, None
 
 
+async def reserve_pool(docker: Docker, run_id: uuid.UUID, roles: list[str]) -> int:
+    """Распознанный старый профиль тоже резервирует старт пула до CREATE."""
+    async with control_lock():
+        path = root() / "tickets.json"
+        tickets = read_json(path)
+        tickets[str(run_id)]["pool_roles"] = roles
+        write_json(path, tickets)
+    return await runtime(docker, run_id, {})
+
+
 async def runtime(docker: Docker, run_id: uuid.UUID, profile: dict[str, Any]) -> int:
     """Проверка допуска фазы run; оценка не становится лимитом Docker."""
     limits = await policy()

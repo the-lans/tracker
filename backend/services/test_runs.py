@@ -48,9 +48,10 @@ from services.task_workspace import prepare_task_workspace, resolve_repos_root, 
 from services.test_build_cache import build_cache
 from services.test_build_context import prepare_local_base_images
 from services.test_command_checks import session_check_config
+from services.test_profile import detect_pool_adapter
 from services.test_profile_types import TestExecutionProfile
+from services.test_pytest_diagnostics import FailureStream, reporter_command, reporter_volume
 from services.test_resources import (
-    CPU_PERIOD,
     TestResourceBudget,
     limit_test_services,
     memory_bytes,
@@ -173,6 +174,9 @@ ACTIVE_STATUSES = ("queued", "awaiting_limit", "agent", "preparing", "running", 
 MAX_LOG_BYTES = 1_000_000
 RUN_DIRECTORY = ".tracker-test-runs"
 STALE_SECONDS = 120
+RECOVERY_BATCH_SIZE = 100
+RECOVERY_MAX_BATCHES = 10
+EXECUTING_STATUSES = ("agent", "preparing", "running")
 POLL_SECONDS = 1
 LOG_CHUNK_BYTES = 8192
 LOG_DRAIN_TIMEOUT_SECONDS = 5
@@ -341,6 +345,8 @@ class ComposeExecutor:
         self.archive_failed = False
         self.archive_created = False
         self.resource_monitor: TestRunMonitor | None = None
+        self.pytest_failures = FailureStream()
+        self.pytest_reporter = False
 
         self.environment = {
             key: value for key, value in os.environ.items() if key in DOCKER_ENVIRONMENT_FIELDS
@@ -349,6 +355,7 @@ class ComposeExecutor:
         self.environment.pop("COMPOSE_FILE", None)
         self.environment.pop("COMPOSE_PROJECT_NAME", None)
         self.environment["COMPOSE_PARALLEL_LIMIT"] = "1"
+        self.environment["COMPOSE_BAKE"] = "false"
 
     @property
     def log_artifact(self) -> str | None:
@@ -410,8 +417,19 @@ class ComposeExecutor:
                     raise
             else:
                 text = redact(text, self.run.profile.get("environment", {}))
+            previous_failures = self.pytest_failures.count
+            self.pytest_failures.feed(text)
+            if self.resource_monitor is not None:
+                self.resource_monitor.snapshot.pytest_failures = list(self.pytest_failures.failures)
+                self.resource_monitor.snapshot.pytest_failure_count = self.pytest_failures.count
             self.logs = (self.logs + text)[-MAX_LOG_BYTES:]
-            await update_run(self.run.id, logs=self.logs)
+            values: dict[str, Any] = {"logs": self.logs}
+            if (
+                self.resource_monitor is not None
+                and self.pytest_failures.count != previous_failures
+            ):
+                values["resource_usage"] = self.resource_monitor.snapshot.model_dump(mode="json")
+            await update_run(self.run.id, **values)
 
         async def read() -> None:
             try:
@@ -531,6 +549,7 @@ class ComposeExecutor:
 class ComposeFailed(Exception):
     def __init__(self, exit_code: int, output: str):
         self.exit_code = exit_code
+        self.phase: str | None = None
         super().__init__(f"Код возврата {exit_code}. {output}")
 
 
@@ -859,6 +878,11 @@ async def prepare(executor: ComposeExecutor) -> None:
         # Поток копирования должен закончить запись до удаления снимка.
         await copying
         raise
+    if profile.shared_services and profile.pool_adapter is None and not profile.runner_image:
+        profile.pool_adapter = detect_pool_adapter(snapshot)
+        if profile.pool_adapter is not None:
+            run.profile = {**run.profile, "pool_adapter": profile.pool_adapter}
+            await update_run(run.id, profile=run.profile)
     if executor.resource_monitor is not None and run.profile.get("memory_history"):
         keys = await asyncio.to_thread(
             test_memory_history.configuration_keys, run.profile, snapshot, run.check
@@ -919,6 +943,17 @@ async def prepare(executor: ComposeExecutor) -> None:
         profile.service,
         start_dependencies=profile.start_dependencies.get(run.check, run.check != "lint"),
     )
+    app_environment = config["services"][profile.service].setdefault("environment", {})
+    if profile.pool_adapter in {"shop-service", "master-api"}:
+        app_environment.setdefault("PYTEST_WORKERS", profile.environment.get("PYTEST_WORKERS", "1"))
+    workers = str(
+        profile.environment.get("PYTEST_WORKERS", app_environment.get("PYTEST_WORKERS", "0"))
+    )
+    django_workers = (
+        int(workers)
+        if workers.isdecimal() and int(workers) <= test_service_pool.MAX_DJANGO_WORKERS
+        else None
+    )
     pooled_roles: list[str] = []
     if profile.shared_services and (profile.pool_adapter or profile.runner_image) and ticket:
         candidates = {
@@ -952,12 +987,21 @@ async def prepare(executor: ComposeExecutor) -> None:
         custom_connection = bool(
             connection_keys & {"DATABASE_URL", "SQLALCHEMY_DATABASE_URI", "DB_URL"}
         )
-        if candidates and len(supported) == len(candidates) and not custom_connection:
+        django_supported = profile.pool_adapter != "shop-service" or django_workers is not None
+        if (
+            candidates
+            and len(supported) == len(candidates)
+            and not custom_connection
+            and django_supported
+        ):
             pooled_roles = sorted(set(supported.values()))
             config["services"] = {profile.service: config["services"][profile.service]}
             config["services"][profile.service]["depends_on"] = {}
             config = prune_unused_resources(config)
         elif candidates:
+            logger.info(
+                "test_pool_fallback", run_id=str(run.id), reason="Несовместимый Compose или DSN"
+            )
             # Не меняем семантику нестандартных СУБД/образов: отдельное окружение.
             run.profile = {
                 **run.profile,
@@ -1003,6 +1047,13 @@ async def prepare(executor: ComposeExecutor) -> None:
                 for key, value in run.profile.get("environment", {}).items()
             },
         }
+    if profile.pool_adapter in {"shop-service", "master-api"} and run.check != "lint":
+        volume = await reporter_volume(executor.directory, resolve_repos_root())
+        app = config["services"][profile.service]
+        if any(value.get("target") == "/opt/tracker-pytest" for value in app.get("volumes", [])):
+            raise ValidationError("Путь /opt/tracker-pytest зарезервирован для диагностики")
+        app.setdefault("volumes", []).append(volume)
+        executor.pytest_reporter = True
     await prepare_local_base_images(config, executor.directory, docker_command, executor.command)
     manifest = executor.directory / "compose.json"
     manifest.touch(mode=0o600)
@@ -1017,13 +1068,30 @@ async def prepare(executor: ComposeExecutor) -> None:
             if service.pop("build", None):
                 service["pull_policy"] = "never"
         manifest.write_text(json.dumps(config))
+    reserved_memory = None
     if pooled_roles:
         assert ticket is not None
+        reserved_memory = await test_admission.reserve_pool(docker_command, run.id, pooled_roles)
         values = await test_service_pool.provision(
-            docker_command, run.id, ticket["slot"], pooled_roles
+            docker_command,
+            run.id,
+            ticket["slot"],
+            pooled_roles,
+            **(
+                {"django_workers": django_workers or 0}
+                if profile.pool_adapter == "shop-service"
+                else {}
+            ),
         )
         if "postgres" in pooled_roles and profile.pool_adapter == "shop-service":
-            values["PYTEST_ADDOPTS"] = profile.environment.get("PYTEST_ADDOPTS", "") + " --reuse-db"
+            values["PYTEST_ADDOPTS"] = (
+                str(
+                    profile.environment.get(
+                        "PYTEST_ADDOPTS", app_environment.get("PYTEST_ADDOPTS") or ""
+                    )
+                )
+                + " --reuse-db"
+            )
         run.profile = {**run.profile, "environment": {**profile.environment, **values}}
         await update_run(run.id, profile=run.profile)
         network = project_name(run.id) + "-services"
@@ -1038,7 +1106,11 @@ async def prepare(executor: ComposeExecutor) -> None:
             }
         )
     if ticket:
-        available = await test_admission.runtime(docker_command, run.id, run.profile)
+        available = (
+            reserved_memory
+            if reserved_memory is not None
+            else await test_admission.runtime(docker_command, run.id, run.profile)
+        )
         # Оценка используется только для допуска, память приложения не ограничивается.
         for key, service in config["services"].items():
             service.pop("mem_limit", None)
@@ -1074,13 +1146,9 @@ async def prepare(executor: ComposeExecutor) -> None:
 
 
 async def build_test_images(executor: ComposeExecutor) -> None:
-    """
-    BuildKit получает тот же бюджет; обычный Compose build не ограничивает сборку.
-    """
-    budget = TestResourceBudget.from_environment()
+    """Допуск сборки по памяти, без индивидуальной CPU/RAM-квоты BuildKit."""
     if executor.admission:
-        memory = await test_admission.build_limit(docker_command, executor.run.id)
-        budget = TestResourceBudget(memory=memory, cpus=budget.cpus, pids=budget.pids)
+        await test_admission.build_limit(docker_command, executor.run.id)
     if executor.resource_monitor is not None:
         executor.resource_monitor.set_phase("build")
     name = project_name(executor.run.id)
@@ -1101,9 +1169,7 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                 "--buildkitd-config",
                 str(config),
                 "--driver-opt",
-                f"cpu-period={CPU_PERIOD}",
-                "--driver-opt",
-                f"cpu-quota={int(budget.cpus * CPU_PERIOD)}",
+                "cpu-shares=1024",
                 "--driver-opt",
                 "default-load=true",
                 "--driver-opt",
@@ -1116,7 +1182,11 @@ async def build_test_images(executor: ComposeExecutor) -> None:
                     **executor.resource_monitor.snapshot.memory_history,
                     "cache": cache,
                 }
-            await executor.command(executor.compose("build", "--builder", name))
+            try:
+                await executor.command(executor.compose("build", "--builder", name))
+            except ComposeFailed as exc:
+                exc.phase = "build"
+                raise
     finally:
         # Не используем executor: отмена прогона не должна отменять очистку builder.
         pending_error = sys.exception()
@@ -1215,12 +1285,27 @@ async def _cleanup_run(
         directory = run_directory(task, run.id)
         if run.status in ACTIVE_STATUSES and run.termination_reason != "resource_wait":
             raise ConflictError("Сначала остановите выполняющийся прогон")
+    reports_pending = bool(
+        run.cleanup_error and run.cleanup_error.startswith("Не удалось сохранить отчёты")
+    )
     await update_run(run_id, cleanup_status="running", cleanup_error=None)
     try:
         await test_admission.mark_cleanup(run_id)
-        if run.cleanup_error and run.cleanup_error.startswith("Не удалось сохранить отчёты"):
-            reports = await save_reports(run, task, directory)
+        if reports_pending:
+            report_diagnostics: list[str] = []
+            reports = await save_reports(
+                run, task, directory, container_expected=False, diagnostics=report_diagnostics
+            )
+            if report_diagnostics:
+                await update_run(
+                    run_id,
+                    resource_usage={
+                        **(run.resource_usage or {}),
+                        "report_diagnostics": report_diagnostics,
+                    },
+                )
             await update_run(run_id, report_files=reports)
+            reports_pending = False
         name = project_name(run_id)
         selector = f"label=com.docker.compose.project={name}"
         # Ресурсы ищутся по проекту даже при сбое до записи compose.json.
@@ -1335,9 +1420,9 @@ async def _cleanup_run(
             run_id,
             cleanup_status="failed",
             cleanup_error=(
-                run.cleanup_error
-                if run.cleanup_error and run.cleanup_error.startswith("Не удалось сохранить отчёты")
-                else str(exc)
+                "Не удалось сохранить отчёты. Повторите очистку."
+                if reports_pending
+                else redact(str(exc), run.profile.get("environment", {}))
             ),
         )
         raise
@@ -1349,6 +1434,7 @@ async def save_reports(
     directory: Path,
     *,
     container_expected: bool = True,
+    diagnostics: list[str] | None = None,
 ) -> list[str]:
     reports: list[str] = []
     artifacts = task_artifacts_dir(task.code) / "test-runs" / str(run.id)
@@ -1356,6 +1442,9 @@ async def save_reports(
         source = inside(directory / "source", relative)
         destination = inside(artifacts, relative)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        if not container_expected and destination.is_file():
+            reports.append(f"test-runs/{run.id}/{relative}")
+            continue
         if source.is_file():
             await asyncio.to_thread(shutil.copy2, source, destination)
         else:
@@ -1376,6 +1465,8 @@ async def save_reports(
                 if not container_expected and (
                     "no such object" in message or "no such container" in message
                 ):
+                    if diagnostics is not None:
+                        diagnostics.append(f"Отчёт {relative} недоступен: контейнер удалён")
                     continue
                 raise OSError(f"Не удалось выгрузить отчёт {relative}: {exc}") from exc
         reports.append(f"test-runs/{run.id}/{relative}")
@@ -1609,15 +1700,21 @@ async def _execute_owned_attempt(
     executing = False
     status, exit_code, error = "ci_error", None, None
     termination_reason = None
+    timeout_stage = "preparation"
     try:
-        async with asyncio.timeout(run.profile["timeout_seconds"]):
+        profile = TestExecutionProfile.model_validate(run.profile)
+        async with asyncio.timeout(profile.preparation_timeout_seconds or profile.timeout_seconds):
             if await cancelled(run_id):
                 raise RunCancelled
             await prepare(executor)
+        timeout_stage = "tests"
+        async with asyncio.timeout(profile.timeout_seconds):
             await update_run(run_id, status="running")
             executing = True
             monitor.set_phase("tests")
             command = run.profile["commands"][run.check]
+            if executor.pytest_reporter:
+                command = reporter_command(command)
             await executor.command(
                 executor.compose(
                     "run",
@@ -1640,7 +1737,12 @@ async def _execute_owned_attempt(
         status = "cancelled"
         termination_reason = "user_cancelled"
     except TimeoutError:
-        status, error = "timed_out", "Проверка превысила таймаут"
+        status = "timed_out"
+        error = (
+            "Команда проверки превысила таймаут выполнения"
+            if timeout_stage == "tests"
+            else "Подготовка тестового окружения превысила таймаут"
+        )
         termination_reason = "timeout"
     except ComposeFailed as exc:
         status = failed_run_status(
@@ -1649,7 +1751,7 @@ async def _execute_owned_attempt(
             failure_exit_codes=run.profile.get("failure_exit_codes", {}).get(run.check),
         )
         exit_code = exc.exit_code
-        transient = transient_infrastructure_error(exc, exit_code=exc.exit_code)
+        transient = transient_infrastructure_error(exc, exit_code=exc.exit_code, phase=exc.phase)
         if exc.exit_code < 0 or exc.exit_code >= 128:
             termination_reason = (
                 "signal"
@@ -1838,6 +1940,88 @@ async def _execute_owned_attempt(
     return True
 
 
+async def recover_lost_run(run_id: uuid.UUID, threshold: datetime) -> None:
+    from tasks.test_runs import cleanup_test_run
+
+    with execution_lock(run_id) as owned:
+        if not owned:
+            return
+        from services.test_container_memory import container_memory
+        from services.test_run_metrics import ExecutorResources
+
+        async with async_session_factory() as db:
+            row = (
+                await db.execute(
+                    sa.select(TestRun.resource_usage, TestRun.status, TestRun.heartbeat_at).where(
+                        TestRun.id == run_id
+                    )
+                )
+            ).one_or_none()
+        if row is None or row.status not in EXECUTING_STATUSES:
+            return
+        if row.heartbeat_at is not None and row.heartbeat_at >= threshold:
+            return
+        usage = dict(row.resource_usage or {})
+        evidence = usage.get("executor")
+        error = "Воркер прогона потерял связь"
+        if evidence:
+            try:
+                worker = ExecutorResources.model_validate(evidence)
+                async with asyncio.timeout(10):
+                    readings = await container_memory(docker_command, [worker.container_id])
+                worker.observe(readings[worker.container_id].oom_kills)
+                usage["executor"] = worker.model_dump()
+                if worker.oom_during_attempt:
+                    error += "; во время попытки в контейнере исполнителя зарегистрирован OOM"
+            except (RuntimeError, OSError, TimeoutError, ValueError, KeyError):
+                pass  # Без доказательства сохраняем worker_lost, а не утверждаем OOM.
+        async with async_session_factory() as db:
+            changed = await db.execute(
+                sa.update(TestRun)
+                .where(
+                    TestRun.id == run_id,
+                    TestRun.status.in_(EXECUTING_STATUSES),
+                    sa.or_(TestRun.heartbeat_at < threshold, TestRun.heartbeat_at.is_(None)),
+                )
+                .values(
+                    status="ci_error",
+                    error=error,
+                    resource_usage=usage,
+                    termination_reason="worker_lost",
+                    finished_at=datetime.now(UTC),
+                )
+                .returning(TestRun.id)
+            )
+            stale = changed.scalar_one_or_none()
+            await db.commit()
+        if stale is not None:
+            cleanup_test_run.delay(str(run_id))
+
+
+async def recover_stale_runs() -> None:
+    """Лёгкий проход: без полного обхода Docker и завершённых прогонов."""
+    threshold = datetime.now(UTC) - timedelta(seconds=STALE_SECONDS)
+    cursor: uuid.UUID | None = None
+    # Ограничены размер пачки и объём одного прохода; следующий проход
+    # снова выберет оставшиеся устаревшие записи.
+    for _ in range(RECOVERY_MAX_BATCHES):
+        async with async_session_factory() as db:
+            query = sa.select(TestRun.id).where(
+                TestRun.status.in_(EXECUTING_STATUSES),
+                sa.or_(TestRun.heartbeat_at < threshold, TestRun.heartbeat_at.is_(None)),
+            )
+            if cursor is not None:
+                query = query.where(TestRun.id > cursor)
+            runs = list(
+                (await db.scalars(query.order_by(TestRun.id).limit(RECOVERY_BATCH_SIZE))).all()
+            )
+        for run_id in runs:
+            await recover_lost_run(run_id, threshold)
+        if len(runs) < RECOVERY_BATCH_SIZE:
+            break
+        cursor = runs[-1]
+
+
 async def recover_runs() -> None:
     """
     Повторная доставка очереди и уборка прогонов, переживших свой воркер.
@@ -1941,31 +2125,7 @@ async def recover_runs() -> None:
         elif run.status in ACTIVE_STATUSES:
             if run.heartbeat_at is not None and run.heartbeat_at >= threshold:
                 continue
-            with execution_lock(run.id) as owned:
-                if not owned:
-                    continue
-                async with async_session_factory() as db:
-                    changed = await db.execute(
-                        sa.update(TestRun)
-                        .where(
-                            TestRun.id == run.id,
-                            TestRun.status.in_(ACTIVE_STATUSES),
-                            sa.or_(
-                                TestRun.heartbeat_at < threshold, TestRun.heartbeat_at.is_(None)
-                            ),
-                        )
-                        .values(
-                            status="ci_error",
-                            error="Воркер прогона потерял связь",
-                            termination_reason="worker_lost",
-                            finished_at=datetime.now(UTC),
-                        )
-                        .returning(TestRun.id)
-                    )
-                    stale = changed.scalar_one_or_none()
-                    await db.commit()
-                if stale is not None:
-                    cleanup_test_run.delay(str(run.id))
+            await recover_lost_run(run.id, threshold)
         elif run.profile.get("infrastructure_retry_pending") and run.cleanup_status == "done":
             if await schedule_infrastructure_retry(run.id):
                 execute_test_run.apply_async(

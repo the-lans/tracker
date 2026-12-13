@@ -90,7 +90,9 @@ class TestLivePool:
             values = list(
                 await asyncio.gather(
                     *(
-                        pool.provision(docker, run, slot, ["postgres", "mysql", "redis"])
+                        pool.provision(
+                            docker, run, slot, ["postgres", "mysql", "redis"], django_workers=2
+                        )
                         for slot, run in enumerate(runs)
                     )
                 )
@@ -133,8 +135,16 @@ class TestLivePool:
                 await pool.redis(docker, "SET", db + "_same-key", str(index), slot=index)
 
             await asyncio.gather(*(exercise(i) for i in range(3)))
-            # Повторный прогрев постоянного пула не стирает данные активных прогонов.
+            # Старые CPU-квоты снимаются без смены контейнера и потери данных.
+            before = await docker("inspect", "--format", "{{.Id}}", name + "-mysql")
+            await docker("update", "--cpus=0.125", name + "-mysql")
             await pool.ensure_persistent_services(docker)
+            assert await docker("inspect", "--format", "{{.Id}}", name + "-mysql") == before
+            for role in ("postgres", "mysql", "redis-0", "redis-1", "redis-2"):
+                maximum = await docker("exec", name + "-" + role, "cat", "/sys/fs/cgroup/cpu.max")
+                assert maximum.startswith("max ")
+            for run in runs:
+                assert len(pool.read_json(pool.lease_path(run))["databases"]) == 5
             # PostgreSQL не даёт роли первого прогона подключиться к базе второго.
             with pytest.raises(RuntimeError):
                 await docker(
@@ -332,9 +342,12 @@ class TestLivePool:
         commands = (
             'export PGPASSWORD="$POSTGRES_PASSWORD"; '
             'psql -h "$POSTGRES_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
-            '-v ON_ERROR_STOP=1 -c "CREATE TABLE sample (n int); SELECT pg_sleep(45);"'
+            '-v ON_ERROR_STOP=1 -c "CREATE TABLE sample (n int);"; '
+            "while [ ! -f /workspace/repository/.release-test ]; do sleep 0.2; done"
         )
         try:
+            # На рабочем сервере пул прогревается до приёма очереди tests.
+            await pool.ensure_services(docker, ["postgres"])
             async with factory() as db:
                 task = await make_task(db)
                 repo = Repository(name="pool-smoke", git_url="https://example.invalid/smoke.git")
@@ -380,6 +393,9 @@ class TestLivePool:
                 if all(f"tracker-check-{run_id.hex}-run" in names for run_id in ids):
                     overlapped = True
                     for run_id in ids:
+                        # Все три реально запущены: отпускаем их явным барьером,
+                        # а не надеемся на фиксированную длительность pg_sleep.
+                        (test_runs.run_directory(task, run_id) / "source" / ".release-test").touch()
                         info = json.loads(
                             await docker("inspect", f"tracker-check-{run_id.hex}-run")
                         )[0]
@@ -403,6 +419,22 @@ class TestLivePool:
                 assert all(row.status == "passed" for row in rows), [
                     (row.status, row.error) for row in rows
                 ]
+                (tmp_path / "executor-metrics.json").write_text(
+                    json.dumps(
+                        [
+                            {
+                                "id": str(row.id),
+                                "status": row.status,
+                                "cleanup": row.cleanup_status,
+                                "started_at": str(row.started_at),
+                                "finished_at": str(row.finished_at),
+                                "resources": row.resource_usage,
+                            }
+                            for row in rows
+                        ],
+                        ensure_ascii=False,
+                    )
+                )
                 assert all(row.cleanup_status == "done" for row in rows), [
                     (row.cleanup_status, row.cleanup_error) for row in rows
                 ]
@@ -554,9 +586,8 @@ class TestLivePool:
                     logs.append((out + err).decode())
                 # Каждый экспорт — новое поколение: старые blobs не накапливаются.
 
-                cache_path = Path(
-                    build["cache_to"][0].split("dest=", 1)[1].split(",", 1)[0]
-                ).with_suffix("")
+                cache_path = Path(build["cache_to"][0].split("dest=", 1)[1].split(",", 1)[0])
+                cache_path = cache_path.with_name(cache_path.name.split(".")[0])
                 blobs = {entry.name for entry in (cache_path / "blobs/sha256").iterdir()}
                 pending = re.findall(
                     r"sha256:([a-f0-9]{64})", (cache_path / "index.json").read_text()
@@ -645,6 +676,11 @@ class TestHostMemoryReader:
                 await docker("exec", name, "sh", "-c", "true")
             measured = await admission.container_memory(docker, [identity])
             assert 0 < measured[identity] <= 32 * 1024 * 1024
+            from services.test_container_memory import container_memory
+
+            counters = (await container_memory(docker, [identity]))[identity]
+            assert counters.cpu_periods is not None
+            assert counters.cpu_throttled_usec is not None
             await docker("rm", "-f", name)
             assert await admission.container_memory(docker, [identity]) == {}
         finally:
@@ -759,3 +795,102 @@ class TestLiveGradualAdmission:
                     await docker("rm", "-f", name)
                 await admission.release(run)
         assert pool.read_json(pool.root() / "tickets.json") == {}
+
+
+class TestParallelBuildCache:
+    async def test_real_cache_is_read_by_parallel_builders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from services import test_build_cache as cache
+
+        monkeypatch.setattr(cache, "resolve_repos_root", lambda: tmp_path)
+        context = tmp_path / "context"
+        context.mkdir()
+        (context / "Dockerfile").write_text(
+            "FROM scratch\nCOPY dependency /prepared\nCOPY code /code\n"
+        )
+        (context / "dependency").write_text("подготовленный слой")
+        (context / "code").write_text("проверка")
+        repo = uuid.uuid4()
+        prefix = "tracker-perf-cache-" + uuid.uuid4().hex[:10]
+        builders: list[str] = []
+        images: list[str] = []
+
+        async def build(index: int) -> str:
+            name = prefix + str(index)
+            builders.append(name)
+            images.append(name + ":latest")
+            manifest = tmp_path / f"{name}.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "services": {
+                            "app": {
+                                "image": name + ":latest",
+                                "build": {"context": str(context)},
+                            }
+                        }
+                    }
+                )
+            )
+            run = Run(id=uuid.uuid4(), task_id=uuid.uuid4(), repository_id=repo)
+            with cache.build_cache(run=run, manifest=manifest) as state:
+                assert state == ("cold" if index == 0 else "available")
+                # Та же версия Compose 2.33, что в образе исполнителя, вместо
+                # установленного на Mac Compose 5 с другой политикой Bake.
+                script = (
+                    f"trap 'docker buildx rm --force {name} >/dev/null 2>&1' EXIT; "
+                    f"docker buildx create --name {name} --driver docker-container "
+                    "--driver-opt cpu-shares=1024 --driver-opt default-load=true && "
+                    f'docker compose --progress=plain -p {name} -f "$1" build --builder {name}'
+                )
+                process = await asyncio.create_subprocess_exec(
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--name",
+                    name + "-cli",
+                    "--network",
+                    "none",
+                    "-v",
+                    "/var/run/docker.sock:/var/run/docker.sock",
+                    "-v",
+                    f"{tmp_path}:{tmp_path}",
+                    "-e",
+                    "COMPOSE_BAKE=false",
+                    "docker:27.5.1-cli",
+                    "sh",
+                    "-c",
+                    script,
+                    "probe",
+                    str(manifest),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                try:
+                    async with asyncio.timeout(180):
+                        output, _ = await process.communicate()
+                finally:
+                    if process.returncode is None:
+                        process.kill()
+                        await process.wait()
+                assert process.returncode == 0, output.decode()[-1500:]
+                return output.decode()
+
+        try:
+            await build(0)
+            results = await asyncio.gather(build(1), build(2))
+            assert all("importing cache manifest" in text and "CACHED" in text for text in results)
+            assert cache.cache_state(repo) == "available"
+            assert not list(tmp_path.rglob("*.next"))
+        finally:
+            for name in builders:
+                for container_name in (name + "-cli", "buildx_buildkit_" + name + "0"):
+                    if await docker("ps", "-aq", "--filter", f"name=^{container_name}$"):
+                        await docker("rm", "-f", "-v", container_name)
+                volume = "buildx_buildkit_" + name + "0_state"
+                if await docker("volume", "ls", "-q", "--filter", f"name=^{volume}$"):
+                    await docker("volume", "rm", volume)
+            for image in images:
+                if await docker("image", "ls", "-q", image):
+                    await docker("image", "rm", image)

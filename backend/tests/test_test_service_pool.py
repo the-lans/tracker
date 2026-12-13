@@ -196,3 +196,24 @@ class TestPoolConcurrency:
         assert sum(c[0] == "run" and pool.pool_name() + "-postgres" in c for c in commands) == 1
         assert sum(c[:2] == ("network", "create") for c in commands) == 1
         assert pool.read_json(pool.root() / "ready.json") == {"postgres": True, "redis-1": True}
+
+
+async def test_django_worker_databases_are_owned_and_cleaned(
+    isolated: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = uuid.uuid4()
+    sql = AsyncMock(return_value="")
+    monkeypatch.setattr(pool, "sql", sql)
+    await pool.provision(AsyncMock(), run, 0, ["postgres", "mysql"], django_workers=2)
+    databases = pool.read_json(pool.lease_path(run))["databases"]
+    assert len(databases) == 5
+    assert f"test_{pool.database_names(run)[0]}_gw0" in databases
+    assert f"test_{pool.database_names(run)[0]}_gw1" in databases
+    assert not any("CREATEDB" in c.args[2] for c in sql.await_args_list)
+    sql.reset_mock()
+    await pool.cleanup(AsyncMock(), run)
+    statements = [c.args[2] for c in sql.await_args_list]
+    for db in databases:
+        assert f"DROP DATABASE IF EXISTS {db} WITH (FORCE)" in statements
+        assert f"DROP DATABASE IF EXISTS `{db}`" in statements
+    assert not pool.lease_path(run).exists()
