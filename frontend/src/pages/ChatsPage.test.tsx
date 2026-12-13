@@ -250,6 +250,8 @@ test("показывает реакции Slack под сообщением, с�
 });
 
 test("ручка учитывает удержание конца переписки, а не только полноэкранный режим", async ({ api }) => {
+  // Проверяем незакреплённую компоновку независимо от viewport по умолчанию в jsdom.
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }));
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/messages/page", messagePage([]));
