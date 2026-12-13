@@ -23,7 +23,7 @@
 | Отзыв сообщения | `cancel_injection`, с учётом `capabilities.retract` |
 
 У маршрута с `provider=openai` используется Codex Python SDK
-(`openai-codex==0.174.0`) и его App Server. Для остальных провайдеров сохраняется
+(`openai-codex==0.175.0`) и его App Server. Для остальных провайдеров сохраняется
 Claude Agent SDK. SDK и CLI Codex закреплены одной версией в backend и образе
 `tracker-session`. Псевдотерминал для управления сессией не используется.
 
