@@ -52,23 +52,23 @@ check` / `npm ls`, чтобы поймать конфликт версий до 
 | Компонент | Версия |
 |---|---|
 | Python | 3.12* |
-| FastAPI (async) | 0.165.1 |
+| FastAPI (async) | 0.166.0 |
 | OpenTelemetry API | 1.46.1* (контракт логирования FastAPI; 1.46.0 несовместима) |
-| Uvicorn[standard] | 0.55.0* (ASGI-сервер, не назван в ТЗ напрямую) |
-| SQLAlchemy (async) | 2.1.9 |
+| Uvicorn[standard] | 0.56.0* (ASGI-сервер, не назван в ТЗ напрямую) |
+| SQLAlchemy (async) | 2.1.10 |
 | asyncpg | 0.32.0* (асинхронный драйвер Postgres для SQLAlchemy async) |
 | Alembic | 1.20.1 |
 | Celery | 5.7.0 |
 | redis-py | 8.2.0 |
 | structlog | 26.1.0 |
-| claude-agent-sdk | 0.2.189 |
-| openai-codex / CLI | 0.174.0 |
+| claude-agent-sdk | 0.2.190 |
+| openai-codex / CLI | 0.175.0 |
 | asyncssh | 2.24.2* (SFTP-шлюз, раздел 19.6) |
 | httpx | 0.29.0* (клиенты GitLab и Jira, тесты API) |
-| cryptography | 51.0.0* (шифрование секретов и токена сессии, раздел 19.4) |
-| google-auth | 2.63.2* (проверка Google id_token, раздел 19.1) |
+| cryptography | 51.0.1* (шифрование секретов и токена сессии, раздел 19.4) |
+| google-auth | 2.63.4* (проверка Google id_token, раздел 19.1) |
 | pywebpush | 2.5.0* (Web Push, раздел 18.1) |
-| boto3 | 1.44.18* (выгрузка резервных копий в S3, раздел 20.4) |
+| boto3 | 1.44.22* (выгрузка резервных копий в S3, раздел 20.4) |
 | PostgreSQL | 15+ |
 | pytest / pytest-asyncio / pytest-cov | 9.2.0 / 1.5.0* / 7.1.0* |
 | pip-audit | 2.10.1* (`make audit`, `security.yml`) |

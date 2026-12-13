@@ -362,16 +362,21 @@ class TestSessionImage:
         assert f"author={GIT_IDENTITY_NAME} <{GIT_IDENTITY_EMAIL}>" in output
 
 
-def test_session_image_cli_matches_worker_sdk() -> None:
+@pytest.mark.parametrize(
+    "package,argument",
+    [
+        ("claude-agent-sdk", "CLAUDE_AGENT_SDK_VERSION"),
+        ("openai-codex", "CODEX_SDK_VERSION"),
+    ],
+)
+def test_session_image_cli_matches_worker_sdk(package: str, argument: str) -> None:
     pyproject = tomllib.loads((_BACKEND_DIR / "pyproject.toml").read_text())
     pinned = next(
         dependency.split("==", 1)[1]
         for dependency in pyproject["project"]["dependencies"]
-        if dependency.startswith("claude-agent-sdk==")
+        if dependency.startswith(f"{package}==")
     )
-    match = re.search(
-        r"^ARG CLAUDE_AGENT_SDK_VERSION=(\S+)$", _SESSION_DOCKERFILE.read_text(), re.MULTILINE
-    )
+    match = re.search(rf"^ARG {argument}=(\S+)$", _SESSION_DOCKERFILE.read_text(), re.MULTILINE)
 
     assert match is not None
     assert match.group(1) == pinned
