@@ -4,7 +4,7 @@
 
 Управляемые `run_check`/`run_command` обслуживает `test-worker`, по умолчанию
 с тремя процессами. Лимит контейнера воркера — 640 МиБ
-(`TEST_WORKER_MEMORY_LIMIT=640m`); отдельный `TEST_WORKER_MEMORY_SWAP_LIMIT=-1`
+(`TEST_WORKER_MEMORY_LIMIT=640m`); числовой `memswap_limit: -1` в Compose
 разрешает доступный хосту swap. Значение Docker задаёт сумму RAM + swap; `-1`
 не создаёт swap на хосте. Это отдельная политика контейнера. Допуск учитывает фактическую RAM + swap исполнителя,
 но резервирует для него не менее 384 МиБ.
