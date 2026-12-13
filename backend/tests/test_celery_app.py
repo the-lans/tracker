@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from tests.test_seed_periodic_tasks import _load_seed_module
 
@@ -75,3 +76,20 @@ class TestConfig:
             "verify_s3_backup": {"queue": "backups"},
         }
         assert worker_view["prefetch"] == 1
+
+
+def test_stale_recovery_does_not_wait_in_test_queue(worker_view: dict[str, Any]) -> None:
+    # Без отдельного маршрута периодика попадает в стандартную очередь celery,
+    # которую обслуживает служебный worker, а не занятый test-worker -Q tests.
+    route = worker_view["routes"].get("recover_stale_test_runs", {})
+    assert route.get("queue", "celery") == "celery"
+
+
+def test_worker_unlimited_swap_is_a_compose_number() -> None:
+    # Compose из docker:27.5.1-cli отклоняет строку "-1" после интерполяции:
+    # invalid size: '-1'. Числовой YAML -1 поддерживается и сохраняет unlimited swap.
+    compose = yaml.safe_load((_BACKEND_DIR.parent / "docker-compose.yml").read_text())
+    worker = compose["services"]["test-worker"]
+    assert type(worker["memswap_limit"]) is int
+    assert worker["memswap_limit"] == -1
+    assert worker["mem_limit"] == "${TEST_WORKER_MEMORY_LIMIT:-640m}"

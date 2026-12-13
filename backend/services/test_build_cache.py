@@ -29,12 +29,12 @@ DEFAULT_RETENTION_HOURS = 24
 
 
 @contextmanager
-def _cache_lock(task_id: uuid.UUID) -> Iterator[bool]:
+def _cache_lock(task_id: uuid.UUID, *, shared: bool = False) -> Iterator[bool]:
     root = resolve_repos_root() / LOCK_DIRECTORY
     root.mkdir(parents=True, exist_ok=True)
     with (root / f"{task_id}.lock").open("a") as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
             yield False
             return
@@ -55,7 +55,16 @@ def _valid_index(path: Path) -> bool:
 def cache_state(repository_id: uuid.UUID) -> str:
     """Наличие пригодного локального кэша, а не гарантия попадания слоёв."""
     directory = resolve_repos_root() / CACHE_DIRECTORY / str(repository_id) / str(repository_id)
-    return "available" if any(_valid_index(path) for path in directory.glob("*")) else "cold"
+    return (
+        "available"
+        if any(
+            _valid_index(path)
+            for path in directory.glob("*")
+            if len(path.name.removesuffix(".previous")) == 64
+            and all(c in "0123456789abcdef" for c in path.name.removesuffix(".previous"))
+        )
+        else "cold"
+    )
 
 
 def _configure_cache(*, run: TestRun, manifest: Path, root: Path) -> list[tuple[Path, Path]]:
@@ -69,15 +78,12 @@ def _configure_cache(*, run: TestRun, manifest: Path, root: Path) -> list[tuple[
         key = hashlib.sha256(name.encode()).hexdigest()
         path = root / str(run.repository_id) / key
         previous = path.with_name(path.name + ".previous")
-        if previous.exists() and not _valid_index(path):
-            if path.exists():
-                shutil.rmtree(path)
-            previous.rename(path)
-        path.mkdir(parents=True, exist_ok=True)
-        if _valid_index(path):
-            build["cache_from"] = [f"type=local,src={path}"]
-        staging = path.with_name(path.name + ".next")
+        source = path if _valid_index(path) else previous
+        if _valid_index(source):
+            build["cache_from"] = [f"type=local,src={source}"]
+        staging = path.with_name(path.name + f".{run.id}.next")
         if staging.exists():
+            # Повтор после аварии удаляет только staging того же прогона.
             shutil.rmtree(staging)
         build["cache_to"] = [f"type=local,dest={staging},mode=max,ignore-error=true"]
         exports.append((path, staging))
@@ -91,59 +97,80 @@ def _configure_cache(*, run: TestRun, manifest: Path, root: Path) -> list[tuple[
     return exports
 
 
+def _publish_cache(exports: list[tuple[Path, Path]]) -> None:
+    for path, staging in exports:
+        if not _valid_index(staging):
+            continue
+        previous = path.with_name(path.name + ".previous")
+        try:
+            # Завершаем восстановление прерванной публикации под EX, не у читателей.
+            if previous.exists() and not _valid_index(path):
+                if path.exists():
+                    shutil.rmtree(path)
+                previous.rename(path)
+            if previous.exists():
+                shutil.rmtree(previous)
+            if path.exists():
+                path.rename(previous)
+            staging.rename(path)
+            if previous.exists():
+                shutil.rmtree(previous)
+        except OSError:
+            if not path.exists() and previous.exists():
+                previous.rename(path)
+            logger.warning("test_build_cache_export_failed")
+
+
 @contextmanager
 def build_cache(*, run: TestRun, manifest: Path) -> Iterator[str]:
-    """
-    Не ждём занятой записи: параллельный прогон соберётся без общего кэша.
-    """
+    """Общие читатели, отдельный staging и короткая исключительная публикация."""
     root = resolve_repos_root() / CACHE_DIRECTORY / str(run.repository_id)
     marker: Path | None = None
     exports: list[tuple[Path, Path]] = []
-    with ExitStack() as stack:
-        try:
-            # Локальный backend принимает CSV; не передаём ему некорректный путь.
-            if "," in str(root):
-                raise ValueError("Путь к кэшу содержит разделитель CSV")
-            owned = stack.enter_context(_cache_lock(run.repository_id))
-            if owned:
-                root.mkdir(parents=True, exist_ok=True)
-                marker = root / LAST_USED_FILE
-                marker.touch()
-                exports = _configure_cache(run=run, manifest=manifest, root=root)
-        except (OSError, ValueError, KeyError) as exc:
-            logger.warning("test_build_cache_unavailable", task_id=str(run.task_id), error=str(exc))
-        try:
+    try:
+        with ExitStack() as stack:
+            try:
+                if "," in str(root):
+                    raise ValueError("Путь к кэшу содержит разделитель CSV")
+                owned = stack.enter_context(_cache_lock(run.repository_id, shared=True))
+                if owned:
+                    root.mkdir(parents=True, exist_ok=True)
+                    marker = root / LAST_USED_FILE
+                    marker.touch()
+                    exports = _configure_cache(run=run, manifest=manifest, root=root)
+            except (OSError, ValueError, KeyError) as exc:
+                logger.warning(
+                    "test_build_cache_unavailable", task_id=str(run.task_id), error=str(exc)
+                )
             yield (
                 "available"
-                if any(_valid_index(path) for path, _ in exports)
+                if any(
+                    _valid_index(path) or _valid_index(path.with_name(path.name + ".previous"))
+                    for path, _ in exports
+                )
                 else "cold"
                 if exports
                 else "unavailable"
             )
-            for path, staging in exports:
-                if _valid_index(staging):
-                    previous = path.with_name(path.name + ".previous")
-                    try:
-                        if previous.exists():
-                            shutil.rmtree(previous)
-                        if path.exists():
-                            path.rename(previous)
-                        staging.rename(path)
-                        if previous.exists():
-                            shutil.rmtree(previous)
-                    except OSError:
-                        if not path.exists() and previous.exists():
-                            previous.rename(path)
-                        logger.warning("test_build_cache_export_failed", task_id=str(run.task_id))
-        finally:
-            for _, staging in exports:
-                if staging.exists():
-                    shutil.rmtree(staging)
-            if marker is not None:
-                try:
-                    marker.touch()
-                except OSError:
-                    logger.warning("test_build_cache_touch_failed", task_id=str(run.task_id))
+        # Пока хотя бы один читатель использует старые blobs, ничего не заменяем.
+        if exports:
+            try:
+                with _cache_lock(run.repository_id) as owned:
+                    if owned:
+                        _publish_cache(exports)
+            except OSError:
+                logger.warning(
+                    "test_build_cache_export_failed", repository_id=str(run.repository_id)
+                )
+    finally:
+        for _, staging in exports:
+            if staging.exists():
+                shutil.rmtree(staging)
+        if marker is not None:
+            try:
+                marker.touch()
+            except OSError:
+                logger.warning("test_build_cache_touch_failed", task_id=str(run.task_id))
 
 
 async def cleanup_build_cache(db: AsyncSession, *, now: datetime | None = None) -> None:

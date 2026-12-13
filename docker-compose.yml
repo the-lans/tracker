@@ -247,7 +247,8 @@ services:
     <<: *worker
     # Ограничиваем и подготовку снимков в Python, не только дочерние контейнеры.
     mem_limit: ${TEST_WORKER_MEMORY_LIMIT:-640m}
-    memswap_limit: ${TEST_WORKER_MEMORY_LIMIT:-640m}
+    # Число: старый Compose не принимает интерполированную строку "-1".
+    memswap_limit: -1
     cpus: ${TEST_WORKER_CPUS:-0.25}
     pids_limit: 256
     environment: &no_slack_env

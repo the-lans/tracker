@@ -325,3 +325,74 @@ class TestMemoryObservations:
         )
         assert monitor.snapshot.memory_observations["run"].combined_peak_bytes == 90
         assert monitor.snapshot.memory_observations["build"] == build
+
+
+async def test_cpu_throttling_is_stored_in_resource_snapshot() -> None:
+    from services.test_container_memory import MemoryUsage, TestContainerMemory
+
+    row = container()
+
+    async def docker(*args: str) -> str:
+        return ""
+
+    monitor = TestRunMonitor(uuid.uuid4(), docker, lambda text: text)
+    sample = MemoryUsage(
+        100, 200, cpu_periods=1000, cpu_throttled_periods=400, cpu_throttled_usec=900000
+    )
+    monitor._merge_snapshot(
+        [row], {}, [TestContainerMemory(row["id"], "mysql", "application", sample)]
+    )
+    result = monitor.snapshot.containers[0]
+    assert result.cpu_periods == 1000
+    assert result.cpu_throttled_periods == 400
+    assert result.cpu_throttled_usec == 900000
+
+
+def test_legacy_nano_cpu_metadata_does_not_restore_removed_quota() -> None:
+    from datetime import UTC, datetime
+
+    row = {**container(), "cpu_quota": -1}
+    result = TestRunMonitor._container(row, {}, datetime.now(UTC))
+    assert result.cpu_limit is None
+
+
+def test_stopped_container_keeps_last_cpu_counters() -> None:
+    from datetime import UTC, datetime
+
+    running = TestRunMonitor._container(container(), {}, datetime.now(UTC))
+    running.cpu_periods, running.cpu_throttled_periods, running.cpu_throttled_usec = 100, 25, 100000
+    stopped = TestRunMonitor._container(container(running=False), {}, datetime.now(UTC))
+    TestRunMonitor._carry_evidence(stopped, running)
+    assert (stopped.cpu_periods, stopped.cpu_throttled_periods, stopped.cpu_throttled_usec) == (
+        100,
+        25,
+        100000,
+    )
+
+
+@pytest.mark.parametrize(
+    "role,label", [("postgres", "PostgreSQL"), ("mysql", "MySQL"), ("redis-1", "Redis")]
+)
+def test_shared_database_has_component_name(
+    role: str, label: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    monkeypatch.setenv("TRACKER_TEST_POOL_NAME", "tracker-metrics-test")
+    row = {
+        **container(),
+        "name": f"/tracker-metrics-test-{role}",
+        "pool": "tracker-metrics-test",
+        "service": None,
+    }
+    result = TestRunMonitor._container(row, {}, datetime.now(UTC))
+    assert result.service == label
+
+
+def test_component_name_requires_own_pool_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    monkeypatch.setenv("TRACKER_TEST_POOL_NAME", "tracker-metrics-test")
+    row = {**container(), "name": "/tracker-metrics-test-mysql", "pool": "other", "service": None}
+    result = TestRunMonitor._container(row, {}, datetime.now(UTC))
+    assert result.service == "Подготовка"

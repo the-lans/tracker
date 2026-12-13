@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import re
 import stat
@@ -53,10 +54,20 @@ def open_log(task_code: str, run_id: uuid.UUID, *, write: bool = False) -> Binar
         os.close(root)
 
 
+def secret_values(environment: dict[str, str]) -> list[str]:
+    values = {value for value in environment.values() if len(value) >= MIN_SECRET_LENGTH}
+    # pytest-диагностика сериализуется JSON; скрываем также экранированные значения.
+    values.update(
+        json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+        for value in tuple(values)
+        for ascii_only in (True, False)
+    )
+    return sorted(values, key=len, reverse=True)
+
+
 def redact(text: str, environment: dict[str, str]) -> str:
-    for value in sorted(environment.values(), key=len, reverse=True):
-        if len(value) >= MIN_SECRET_LENGTH:
-            text = text.replace(value, "***")
+    for value in secret_values(environment):
+        text = text.replace(value, "***")
     return text
 
 
@@ -67,11 +78,7 @@ class LogWriter:
 
     def __init__(self, task_code: str, run_id: uuid.UUID, environment: dict[str, str]) -> None:
         self.file = open_log(task_code, run_id, write=True)
-        self.secrets = sorted(
-            {value for value in environment.values() if len(value) >= MIN_SECRET_LENGTH},
-            key=len,
-            reverse=True,
-        )
+        self.secrets = secret_values(environment)
         self.pattern = re.compile("|".join(map(re.escape, self.secrets))) if self.secrets else None
         self.hold = max(map(len, self.secrets), default=1) - 1
         self.pending = ""

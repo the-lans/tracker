@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from pathlib import Path
@@ -341,7 +342,17 @@ class TestCombinedMemory:
 
         async def docker(*args: str) -> str:
             if args[0] == "ps":
-                return "a" * 64 if "label=tracker.test_run" in args else ""
+                return json.dumps(
+                    {
+                        "id": "a" * 64,
+                        "name": "tracker-check-example",
+                        "run": "run",
+                        "pool": "",
+                        "environment": "",
+                        "agent": "",
+                        "service": "",
+                    }
+                )
             if args[0] == "inspect":
                 return '{"id":"' + "a" * 64 + '","name":"/tracker-check-example","running":true}'
             assert args[0] == "run"
@@ -401,7 +412,17 @@ class TestCombinedMemory:
 
         async def docker(*args: str) -> str:
             if args[0] == "ps":
-                return "a" * 64 if "label=tracker.test_run" in args else ""
+                return json.dumps(
+                    {
+                        "id": "a" * 64,
+                        "name": "tracker-check-example",
+                        "run": "run",
+                        "pool": "",
+                        "environment": "",
+                        "agent": "",
+                        "service": "",
+                    }
+                )
             if args[0] == "inspect":
                 return '{"id":"' + "a" * 64 + '","name":"/app","running":true}'
             assert args[0] == "run"
@@ -738,3 +759,23 @@ class TestAgentHandoff:
             AsyncMock(), uuid.uuid4(), {}, build=False, limits=reduced
         )
         assert third is None and reason and "слота" in reason
+
+
+async def test_late_adapter_reserves_pool_before_provision(
+    isolated: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
+    monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(1000 * MIB, {})))
+    run = uuid.uuid4()
+    ticket, reason = await admission.acquire(
+        AsyncMock(),
+        run,
+        {"memory_reservation_mb": 256},
+        build=False,
+        limits=admission.Policy(),
+    )
+    assert ticket and reason is None
+    with pytest.raises(admission.ResourceWait):
+        await admission.reserve_pool(AsyncMock(), run, ["postgres", "mysql", "redis"])
+    saved = pool.read_json(pool.root() / "tickets.json")[str(run)]
+    assert saved["pool_roles"] == ["postgres", "mysql", "redis"]

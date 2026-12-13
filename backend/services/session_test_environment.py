@@ -63,7 +63,7 @@ READY_PROBE_TIMEOUT = 10
 READY_POLL_SECONDS = 1
 ERROR_DETAIL_LIMIT = 500
 SERVICE_LOG_TAIL_LINES = 20
-SERVICE_CPU_LIMIT = "0.5"
+SERVICE_CPU_SHARES = "1024"
 SERVICE_PIDS_LIMIT = "128"
 LOG_MAX_SIZE = "2m"
 LOG_MAX_FILES = "1"
@@ -228,8 +228,8 @@ def prepare_environment(
                     f"{TASK_LABEL}={task_id}",
                     "--memory",
                     str(spec["memory"]),
-                    "--cpus",
-                    SERVICE_CPU_LIMIT,
+                    "--cpu-shares",
+                    SERVICE_CPU_SHARES,
                     "--pids-limit",
                     SERVICE_PIDS_LIMIT,
                     "--security-opt",

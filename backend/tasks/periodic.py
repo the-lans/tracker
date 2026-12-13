@@ -66,7 +66,7 @@ from services.task_dispatcher import dispatch_queued_tasks, pending_queue_sessio
 from services.task_retention import ArtifactsPass, SessionHistoryPass
 from services.task_workspace import resolve_repos_root
 from services.test_build_cache import cleanup_build_cache
-from services.test_runs import docker_command, recover_runs
+from services.test_runs import docker_command, recover_runs, recover_stale_runs
 from services.test_service_pool import ensure_persistent_services
 from services.volume_usage import store_volume_usage
 from tasks.async_runner import run_with_fresh_pool
@@ -439,6 +439,14 @@ def refresh_task_containers() -> None:
         await observe_docker_images(db_session)
 
     _run_periodic("refresh_task_containers", body)
+
+
+@celery_app.task(name="recover_stale_test_runs")
+def recover_stale_test_runs() -> None:
+    async def body(_db_session: AsyncSession) -> None:
+        await recover_stale_runs()
+
+    _run_periodic("recover_stale_test_runs", body)
 
 
 @celery_app.task(name="purge_orphaned_docker_containers")

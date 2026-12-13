@@ -32,7 +32,7 @@ export function TestRunResources({ resources: snapshot, taskId, runId }: {
     <div className="mt-2 space-y-3 text-small">
       <p className="text-text-3">
         {resources.finalized ? "Последний снимок" : "Снимок"}: {formatDateTime(resources.measured_at)}.
-        Пики RAM, swap и CPU — по выборочным замерам. CPU 100% = одно ядро.
+        Пики RAM, swap и CPU — по выборочным замерам. CPU 100% = одно ядро. Счётчики ограничения CPU накопительные; их время не равно задержке прогона.
         Между замерами короткие пики могут быть пропущены.
       </p>
       {!!resources.phases?.length && <dl className="flex flex-wrap gap-x-4 gap-y-1">
@@ -42,6 +42,12 @@ export function TestRunResources({ resources: snapshot, taskId, runId }: {
         </div>)}
       </dl>}
       {error && <p role="status">Не удалось загрузить подробную диагностику</p>}
+      {resources.executor?.oom_during_attempt && <CompactDiagnostic role="status" text="В контейнере исполнителя зарегистрирован OOM во время этой попытки. Это отдельный замер от приложения тестов." />}
+      {!!resources.pytest_failure_count && <div className="min-w-0 text-small">
+        <p>Падений pytest: {resources.pytest_failure_count}. Последние ошибки:</p>
+        {resources.pytest_failures?.map((failure, index) => <CompactDiagnostic key={index} text={`${failure.nodeid} · ${failure.when}\n${failure.traceback}`} />)}
+      </div>}
+      {resources.report_diagnostics?.map((message, index) => <CompactDiagnostic key={index} role="status" text={message} />)}
       {resources.collection_error && <CompactDiagnostic role="status" text={resources.collection_error} />}
       {system && <div className="space-y-1 rounded border border-border p-2">
         <p>Тестовая система: RAM {memory(system.ram_bytes)} + swap {memory(system.swap_bytes)}.
@@ -67,7 +73,12 @@ export function TestRunResources({ resources: snapshot, taskId, runId }: {
             <td className="whitespace-nowrap px-2 py-1">{memory(row.memory_bytes)} / {memory(row.memory_peak_bytes)} / {row.memory_limit_bytes === null ? "Без индивидуального лимита" : memory(row.memory_limit_bytes)}</td>
             <td className="whitespace-nowrap px-2 py-1">{memory(row.swap_bytes)} / {memory(row.swap_peak_bytes)}</td>
             <td className="whitespace-nowrap px-2 py-1">{memory(row.combined_bytes)} / {memory(row.combined_peak_bytes)}</td>
-            <td className="whitespace-nowrap px-2 py-1">{cpu(row.cpu_percent)} / {cpu(row.cpu_peak_percent)} / {row.cpu_limit === null ? "—" : `${row.cpu_limit} ядр.`}</td>
+            <td className="whitespace-nowrap px-2 py-1">{cpu(row.cpu_percent)} / {cpu(row.cpu_peak_percent)} / {row.cpu_limit === null ? "—" : `${row.cpu_limit} ядр.`}
+              {row.cpu_throttled_usec != null && <span className="block text-text-3">
+                Ограничение CPU: {(row.cpu_throttled_usec / 1_000_000).toFixed(1)} с
+                {row.cpu_throttled_periods != null && row.cpu_periods != null && ` · ${row.cpu_throttled_periods} / ${row.cpu_periods} периодов`}
+              </span>}
+            </td>
             <td className="whitespace-nowrap px-2 py-1">{row.pids ?? "—"} / {row.pids_limit ?? "—"}</td>
             <td className="min-w-32 px-2 py-1">{row.status}{row.health && ` · ${row.health}`}
               {row.oom_killed && <strong className="block text-destructive">OOM: нехватка памяти</strong>}

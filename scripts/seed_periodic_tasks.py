@@ -194,6 +194,13 @@ _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
         10 * _MINUTE,
     ),
     (
+        "recover_stale_test_runs",
+        "Восстановление исполнителей тестов",
+        "Проверяет heartbeat выполняющихся прогонов без полного обхода Docker",
+        "tasks.periodic.recover_stale_test_runs",
+        _MINUTE,
+    ),
+    (
         "purge_orphaned_docker_containers",
         "Очистка зависших контейнеров",
         "Останавливает зависшие контейнеры script-нод",

@@ -93,3 +93,20 @@ test("неверная оценка памяти не отправляется",
   expect(toasts.error).toHaveBeenCalledWith("Оценка памяти должна быть целым числом от 128 до 1048576 МиБ");
   expect(api.mutations()).toHaveLength(0);
 });
+
+test("таймаут подготовки сохраняется независимо от команды", async ({ api }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  await user.type(screen.getByLabelText("Таймаут подготовки, секунды"), "120");
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  expect(api.mutations()[0]).toMatchObject({
+    body: { test_profile: { timeout_seconds: 900, preparation_timeout_seconds: 120 } },
+  });
+});
+
+test("неверный таймаут подготовки не отправляется", async ({ api, toasts }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  await user.type(screen.getByLabelText("Таймаут подготовки, секунды"), "0");
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  expect(api.mutations()).toHaveLength(0);
+  expect(toasts.error).toHaveBeenCalledWith("Таймаут должен быть целым числом от 10 до 7200 секунд");
+});

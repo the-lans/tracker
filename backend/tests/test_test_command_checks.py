@@ -180,7 +180,7 @@ class TestCommandChecks:
         ]
         assert "memory" not in runner["deploy"]["resources"]["limits"]
         assert "mem_limit" not in runner and "memswap_limit" not in runner
-        assert runner["deploy"]["resources"]["limits"]["cpus"]
+        assert "cpus" not in runner["deploy"]["resources"]["limits"]
         assert runner["pids_limit"] > 0
         assert runner["volumes"][0]["source"] == str(directory / "source")
         assert set(runner["environment"]) == {"HOME", "CI_PROJECT_DIR", *run.profile["environment"]}

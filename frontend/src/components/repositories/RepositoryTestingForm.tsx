@@ -43,6 +43,10 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     onError: toastError("Не удалось заполнить профиль"),
   });
   function handleSave() {
+    const timeouts = [profile.timeout_seconds, profile.preparation_timeout_seconds];
+    if (timeouts.some((value) => value != null && (!Number.isInteger(value) || value < 10 || value > 7200))) {
+      toast.error("Таймаут должен быть целым числом от 10 до 7200 секунд"); return;
+    }
     const estimate = profile.memory_reservation_mb ?? 256;
     if (!Number.isInteger(estimate) || estimate < 128 || estimate > 1048576) {
       toast.error("Оценка памяти должна быть целым числом от 128 до 1048576 МиБ"); return;
@@ -118,9 +122,14 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     <div><Label htmlFor="check-environment">Переменные окружения</Label>
       <Textarea id="check-environment" value={environment} placeholder="POSTGRES_HOST=db"
         onChange={(e) => setEnvironment(e.target.value)} /></div>
-    <div><Label htmlFor="check-timeout">Таймаут, секунды</Label>
+    <div><Label htmlFor="check-timeout">Таймаут команды, секунды</Label>
       <Input id="check-timeout" type="number" min={10} max={7200} value={profile.timeout_seconds}
         onChange={(e) => setProfile({ ...profile, timeout_seconds: Number(e.target.value) })} /></div>
+    <div><Label htmlFor="check-preparation-timeout">Таймаут подготовки, секунды</Label>
+      <Input id="check-preparation-timeout" type="number" min={10} max={7200}
+        placeholder={String(profile.timeout_seconds)} value={profile.preparation_timeout_seconds ?? ""}
+        onChange={(e) => setProfile({ ...profile, preparation_timeout_seconds: e.target.value ? Number(e.target.value) : null })} />
+      <p className="text-small text-text-3">Отдельный лимит для подготовки и сборки. По умолчанию равен таймауту команды.</p></div>
     <div><Label htmlFor="check-reports">Пути к отчётам</Label>
       <Textarea id="check-reports" value={reports} onChange={(e) => setReports(e.target.value)} />
       <p className="text-small text-text-3">Пути внутри репозитория. Отчёты сохранятся в файлах задачи.</p></div>

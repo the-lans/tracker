@@ -31,10 +31,17 @@ class TestProfile(BaseModel):
         ge=MIN_TEST_TIMEOUT_SECONDS,
         le=MAX_TEST_TIMEOUT_SECONDS,
     )
+    preparation_timeout_seconds: int | None = Field(
+        default=None, ge=MIN_TEST_TIMEOUT_SECONDS, le=MAX_TEST_TIMEOUT_SECONDS
+    )
     report_paths: list[str] = Field(default_factory=list)
     pool_adapter: Literal["shop-service", "master-api", "generic"] | None = None
     shared_services: bool = True
     memory_reservation_mb: int = Field(default=256, ge=128, le=1048576)
+
+    @property
+    def total_timeout_seconds(self) -> int:
+        return self.timeout_seconds + (self.preparation_timeout_seconds or self.timeout_seconds)
 
     @field_validator("compose_files", "report_paths")
     @classmethod

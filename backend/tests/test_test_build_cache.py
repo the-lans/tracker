@@ -21,7 +21,7 @@ class TestBuildCache:
     def test_shared_cache(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(cache, "resolve_repos_root", lambda: tmp_path)
         repo = uuid.uuid4()
-        run = Run(task_id=uuid.uuid4(), repository_id=repo)
+        run = Run(id=uuid.uuid4(), task_id=uuid.uuid4(), repository_id=repo)
         manifest = tmp_path / "compose.json"
 
         def reset() -> None:
@@ -38,12 +38,14 @@ class TestBuildCache:
         run.task_id = uuid.uuid4()
         with cache.build_cache(run=run, manifest=manifest):
             build = json.loads(manifest.read_text())["services"]["app"]["build"]
-            assert build["cache_from"] == [f"type=local,src={path.with_suffix('')}"]
+            assert build["cache_from"] == [
+                f"type=local,src={path.with_name(path.name.split('.')[0])}"
+            ]
 
     def test_busy_cache(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(cache, "resolve_repos_root", lambda: tmp_path)
         repo = uuid.uuid4()
-        run = Run(task_id=uuid.uuid4(), repository_id=repo)
+        run = Run(id=uuid.uuid4(), task_id=uuid.uuid4(), repository_id=repo)
         manifest = tmp_path / "compose.json"
         original = '{"services":{"app":{"build":{"context":"source"}}}}'
         manifest.write_text(original)
@@ -52,7 +54,10 @@ class TestBuildCache:
             with cache.build_cache(run=run, manifest=manifest):
                 assert manifest.read_text() == original
 
-    async def test_expiry(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("shared", [False, True])
+    async def test_expiry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+    ) -> None:
 
         monkeypatch.setattr(cache, "resolve_repos_root", lambda: tmp_path)
         monkeypatch.setattr(
@@ -69,7 +74,7 @@ class TestBuildCache:
             marker.touch()
             past = (now - timedelta(hours=age)).timestamp()
             os.utime(marker, (past, past))
-        with cache._cache_lock(active) as held:
+        with cache._cache_lock(active, shared=shared) as held:
             assert held
             await cache.cleanup_build_cache(AsyncMock(), now=now)
         assert (tmp_path / cache.CACHE_DIRECTORY / str(fresh)).exists()

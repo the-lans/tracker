@@ -151,3 +151,18 @@ class TestImageCleanupSeed:
         assert row.is_enabled
         assert row.image_retention_days == 7
         assert row.task_path == "tasks.periodic.purge_unused_docker_images"
+
+
+async def test_stale_test_recovery_has_short_independent_schedule(seed: ModuleType) -> None:
+    await seed._seed()
+    rows = {
+        row.name: row
+        for row in await _seeded_rows(
+            [
+                "recover_stale_test_runs",
+                "purge_orphaned_docker_containers",
+            ]
+        )
+    }
+    assert rows["recover_stale_test_runs"].interval_seconds == 60
+    assert rows["purge_orphaned_docker_containers"].interval_seconds == 900
