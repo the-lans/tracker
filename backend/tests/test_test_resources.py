@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from db.models.test_runs import TestRun
-from services import test_admission, test_runs
+from services import docker_mounts, test_admission, test_runs, test_service_pool
 from services.errors import ValidationError
 from services.test_resources import MIB, limit_test_services, memory_bytes
 from services.test_resources import TestResourceBudget as Budget
@@ -416,16 +416,21 @@ class TestBuilderDiagnosticOrder:
         (None, False, False),
         ("shop-service", True, False),
         ("shop-service", False, False),
+        ("master-api", False, False),
         (None, False, True),
         (None, True, True),
     ],
 )
+@pytest.mark.parametrize("named_volume", [False, True])
 async def test_pool_adapter_preserves_unknown_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adapter: str | None, custom: bool, legacy: bool
+    *,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: str | None,
+    custom: bool,
+    legacy: bool,
+    named_volume: bool,
 ) -> None:
-    from services import test_admission as admission
-    from services import test_service_pool as pool
-
     monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path))
     repository = tmp_path / "repository"
     (repository / ".git").mkdir(parents=True)
@@ -456,17 +461,39 @@ async def test_pool_adapter_preserves_unknown_contract(
         }
     }
     monkeypatch.setattr(executor, "command", AsyncMock(return_value=json.dumps(config)))
-    monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=None))
+    mount = (
+        docker_mounts.RootMount("volume", "tracker_task_repos", str(tmp_path))
+        if named_volume
+        else None
+    )
+    monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=mount))
+    monkeypatch.setattr(docker_mounts, "resolve_root_mount", AsyncMock(return_value=mount))
     monkeypatch.setattr(test_runs, "prepare_local_base_images", AsyncMock())
     monkeypatch.setattr(test_runs, "update_run", AsyncMock())
-    monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
+    monkeypatch.setattr(test_service_pool, "resolve_repos_root", lambda: tmp_path)
     provision = AsyncMock(return_value={"POSTGRES_HOST": "pooled"})
-    monkeypatch.setattr(pool, "provision", provision)
-    monkeypatch.setattr(pool, "attach_network", AsyncMock())
-    monkeypatch.setattr(admission, "runtime", AsyncMock(return_value=2048 * MIB))
-    monkeypatch.setattr(admission, "reserve_pool", AsyncMock(return_value=2048 * MIB))
+    monkeypatch.setattr(test_service_pool, "provision", provision)
+    monkeypatch.setattr(test_service_pool, "attach_network", AsyncMock())
+    monkeypatch.setattr(test_admission, "runtime", AsyncMock(return_value=2048 * MIB))
+    monkeypatch.setattr(test_admission, "reserve_pool", AsyncMock(return_value=2048 * MIB))
     await test_runs.prepare(executor)
     result = json.loads((directory / "compose.json").read_text())
+    if executor.pytest_reporter:
+        reporter = next(
+            volume
+            for volume in result["services"]["app"]["volumes"]
+            if volume["target"] == "/opt/tracker-pytest"
+        )
+        assert reporter["read_only"] is True
+        if named_volume:
+            assert reporter["type"] == "volume"
+            assert result["volumes"][reporter["source"]] == {
+                "external": True,
+                "name": "tracker_task_repos",
+            }
+            assert reporter["volume"]["subpath"] == "runs/run/pytest-reporter"
+        else:
+            assert reporter["type"] == "bind"
     if (adapter is None and not legacy) or custom:
         provision.assert_not_awaited()
         assert "db" in result["services"]
@@ -475,7 +502,7 @@ async def test_pool_adapter_preserves_unknown_contract(
     else:
         provision.assert_awaited_once()
         assert "db" not in result["services"]
-        assert run.profile["pool_adapter"] == "shop-service"
+        assert run.profile["pool_adapter"] == (adapter or "shop-service")
         assert result["services"]["app"]["environment"]["PYTEST_WORKERS"] == "1"
 
 

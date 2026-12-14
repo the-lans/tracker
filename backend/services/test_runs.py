@@ -345,7 +345,9 @@ class ComposeExecutor:
         self.archive_failed = False
         self.archive_created = False
         self.resource_monitor: TestRunMonitor | None = None
-        self.pytest_failures = FailureStream()
+        self.pytest_failures = FailureStream(
+            redact=lambda text: redact(text, self.run.profile.get("environment", {}))
+        )
         self.pytest_reporter = False
 
         self.environment = {
@@ -409,6 +411,8 @@ class ComposeExecutor:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         async def append(text: str, *, final: bool = False) -> None:
+            previous_failures = self.pytest_failures.count
+            self.pytest_failures.feed(text)
             if archive:
                 try:
                     text = archive.write(text, final=final)
@@ -417,8 +421,6 @@ class ComposeExecutor:
                     raise
             else:
                 text = redact(text, self.run.profile.get("environment", {}))
-            previous_failures = self.pytest_failures.count
-            self.pytest_failures.feed(text)
             if self.resource_monitor is not None:
                 self.resource_monitor.snapshot.pytest_failures = list(self.pytest_failures.failures)
                 self.resource_monitor.snapshot.pytest_failure_count = self.pytest_failures.count
@@ -1048,7 +1050,9 @@ async def prepare(executor: ComposeExecutor) -> None:
             },
         }
     if profile.pool_adapter in {"shop-service", "master-api"} and run.check != "lint":
-        volume = await reporter_volume(executor.directory, resolve_repos_root())
+        volume = await reporter_volume(
+            executor.directory, resolve_repos_root(), volumes=config.setdefault("volumes", {})
+        )
         app = config["services"][profile.service]
         if any(value.get("target") == "/opt/tracker-pytest" for value in app.get("volumes", [])):
             raise ValidationError("Путь /opt/tracker-pytest зарезервирован для диагностики")

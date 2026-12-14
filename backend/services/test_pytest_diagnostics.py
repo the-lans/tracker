@@ -1,8 +1,11 @@
-"""Подключение и ограниченный потоковый разбор диагностического pytest-плагина."""
+"""
+Подключение и ограниченный потоковый разбор диагностического pytest-плагина.
+"""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +16,9 @@ MAX_RECORDS = 10
 MAX_LINE = 48_000
 
 
-async def reporter_volume(directory: Path, root: Path) -> dict[str, Any]:
+async def reporter_volume(
+    directory: Path, root: Path, *, volumes: dict[str, Any]
+) -> dict[str, Any]:
     helper = directory / "pytest-reporter"
     helper.mkdir(exist_ok=True)
     source = Path(__file__).with_name("tracker_pytest_reporter.py")
@@ -29,6 +34,14 @@ async def reporter_volume(directory: Path, root: Path) -> dict[str, Any]:
     }
     if "volume-subpath" in fields:
         volume["volume"] = {"subpath": fields["volume-subpath"], "nocopy": True}
+    if volume["type"] == "volume":
+        declaration = {"external": True, "name": volume["source"]}
+        key = volume["source"]
+        # Не заменяем пользовательский том с совпавшим именем Compose.
+        while key in volumes and volumes[key] != declaration:
+            key += "-reporter"
+        volumes[key] = declaration
+        volume["source"] = key
     return volume
 
 
@@ -42,7 +55,8 @@ def reporter_command(command: str) -> str:
 
 
 class FailureStream:
-    def __init__(self) -> None:
+    def __init__(self, *, redact: Callable[[str], str] | None = None) -> None:
+        self.redact = redact or (lambda text: text)
         self.buffer = ""
         self.discarding = False
         self.failures: list[dict[str, str]] = []
@@ -79,12 +93,9 @@ class FailureStream:
         self.count += 1
         self.failures.append(
             {
-                key: value[key][:limit]
-                for key, limit in (
-                    ("nodeid", 1000),
-                    ("when", 20),
-                    ("traceback", 6000),
-                )
+                "nodeid": self.redact(value["nodeid"])[:1000],
+                "when": value["when"],
+                "traceback": self.redact(value["traceback"])[:6000],
             }
         )
         del self.failures[:-MAX_RECORDS]

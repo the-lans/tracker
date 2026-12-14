@@ -59,7 +59,8 @@ async def test_real_executor_swap_and_oom_counter() -> None:
 async def test_real_compose_readonly_pytest_reporter(tmp_path: Path) -> None:
     run = tmp_path / "run"
     run.mkdir()
-    volume = await reporter_volume(run, tmp_path)
+    volumes: dict[str, object] = {}
+    volume = await reporter_volume(run, tmp_path, volumes=volumes)
     source = run / "source"
     source.mkdir()
     (source / "test_probe.py").write_text(
@@ -70,6 +71,7 @@ async def test_real_compose_readonly_pytest_reporter(tmp_path: Path) -> None:
     manifest.write_text(
         json.dumps(
             {
+                "volumes": volumes,
                 "services": {
                     "app": {
                         "image": "rr21299-fixes-app:local",
@@ -86,7 +88,7 @@ async def test_real_compose_readonly_pytest_reporter(tmp_path: Path) -> None:
                             },
                         ],
                     }
-                }
+                },
             }
         )
     )

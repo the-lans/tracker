@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -12,11 +13,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from db.models.test_runs import TestRun as Run
+from services import docker_mounts
 from services import test_build_cache as cache
 from services import test_service_pool as pool
 from services.test_container_memory import container_memory
 from services.test_profile import detect_pool_adapter
 from services.test_profile_types import TestProfile as Profile
+from services.test_pytest_diagnostics import reporter_volume
 from services.test_resources import MIB, limit_test_services
 from services.test_resources import TestResourceBudget as Budget
 
@@ -247,3 +250,47 @@ def test_failed_publication_restores_previous_valid_generation(
         monkeypatch.setattr(Path, "rename", fail_stage)
     assert json.loads((published / "index.json").read_text())["manifests"] == ["initial"]
     assert not stage.exists()
+
+
+class TestReporterVolume:
+    @pytest.mark.parametrize("kind", ["host", "bind", "volume"])
+    @pytest.mark.parametrize("occupied", [False, True])
+    async def test_external_volume(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, occupied: bool
+    ) -> None:
+        mount = (
+            None
+            if kind == "host"
+            else docker_mounts.RootMount(kind, "tracker_task_repos", "/host/repos")
+        )
+        monkeypatch.setattr(docker_mounts, "resolve_root_mount", AsyncMock(return_value=mount))
+        directory = tmp_path / "run"
+        directory.mkdir()
+        volumes = (
+            {
+                "tracker_task_repos": {"name": "user-data"},
+                "tracker_task_repos-reporter": {"external": True, "name": "other-data"},
+            }
+            if occupied
+            else {}
+        )
+        original = deepcopy(volumes)
+        reporter = await reporter_volume(directory, tmp_path, volumes=volumes)
+        assert reporter["read_only"] is True
+        assert reporter["target"] == "/opt/tracker-pytest"
+        assert all(volumes[key] == value for key, value in original.items())
+        if kind == "volume":
+            assert reporter["type"] == "volume"
+            assert volumes[reporter["source"]] == {"external": True, "name": "tracker_task_repos"}
+            assert reporter["volume"] == {"subpath": "run/pytest-reporter", "nocopy": True}
+            assert len(volumes) == len(original) + 1
+        else:
+            assert reporter["type"] == "bind" and volumes == original
+            expected = (
+                directory / "pytest-reporter"
+                if kind == "host"
+                else Path("/host/repos/run/pytest-reporter")
+            )
+            assert reporter["source"] == str(expected)
+        repeated = await reporter_volume(directory, tmp_path, volumes=volumes)
+        assert repeated == reporter  # Повтор не создаёт ещё одно объявление тома.

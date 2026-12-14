@@ -1,12 +1,21 @@
-"""Повторяем только подтверждённые временные сбои инфраструктуры."""
+"""
+Повторяем только подтверждённые временные сбои инфраструктуры.
+"""
 
 import errno
+import re
 
 from db.models.test_runs import TestRun
 
 INFRA_RETRY_DELAY_SECONDS = 5
 MAX_INFRA_RETRIES = 1
 TRANSIENT_REASONS = {"worker_lost", "infrastructure_unavailable"}
+# HTTP-код должен принадлежать сообщению о статусе, а не хешу или времени слоя.
+_HTTP_AUTH_STATUS = re.compile(
+    r"\b(?:http(?:/\d+(?:\.\d+)?)?|(?:response\s+)?status(?:\s+code)?)"
+    r"(?:\s+|\s*[:=]\s*)(?:401|403)\b"
+    r"|\bunexpected status(?: code)? from [^\r\n]*:\s*(?:401|403)\b"
+)
 _TRANSIENT_ERRNOS = {
     errno.ECONNRESET,
     errno.ECONNREFUSED,
@@ -48,11 +57,9 @@ def transient_infrastructure_error(
                 "network is unreachable",
             )
         )
-        denied = any(
+        denied = _HTTP_AUTH_STATUS.search(message) is not None or any(
             part in message
             for part in (
-                "401",
-                "403",
                 "unauthorized",
                 "forbidden",
                 "not found",
