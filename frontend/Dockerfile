@@ -13,6 +13,9 @@ RUN if [ -z "$VITE_GOOGLE_CLIENT_ID" ]; then unset VITE_GOOGLE_CLIENT_ID; fi; np
 FROM nginx:1.29-alpine
 
 COPY --from=build /app/dist /usr/share/nginx/html
+# Vite сохраняет права public-файлов: Nginx должен читать их независимо
+# от umask и прав файлов в рабочем дереве сборки.
+RUN chmod -R a+rX /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 
 EXPOSE 80

@@ -47,6 +47,8 @@ expect_cache() {
 expect "/" 200 "text/html"
 expect "/tasks/00000000-0000-0000-0000-000000000000" 200 "text/html"
 expect "/admin" 200 "text/html"
+expect "/favicon.svg" 200 "image/svg+xml"
+expect "/favicon-unread.png" 200 "image/png"
 expect "/assets/missing-bundle.js" 404 ""
 
 bundle_path="$(curl -s "$BASE_URL/" | grep -o '/assets/[^"]*\.js' | head -1)"
