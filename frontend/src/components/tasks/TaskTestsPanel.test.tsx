@@ -147,3 +147,67 @@ test("большие ошибки не растягивают карточку �
   expect(screen.queryByText(/СКРЫТЫЙ_ХВОСТ/)).not.toBeInTheDocument();
   expect(screen.getByRole("link", {name:"Скачать полный журнал"})).toHaveAttribute("href", "/api/tasks/task/artifacts/test-logs/big-error.log");
 });
+
+const stoppingRun = {
+  id: "stopping", task_id: "task", repository_id: "repo", check: "unit", source: "manual",
+  status: "running", cleanup_status: "pending", cleanup_error: null, cancel_requested: true,
+  exit_code: null, logs: "", error: null, report_files: [],
+  created_at: "2026-12-14T09:00:00Z", started_at: "2026-12-14T09:01:00Z", finished_at: null,
+};
+
+for (const status of ["queued", "awaiting_limit", "agent", "preparing", "running", "retrying"]) {
+  test(`принятая остановка ${status} видна после открытия панели`, async ({ api }) => {
+    api.respond("GET /tasks/task/test-runs", [{ ...stoppingRun, status }]);
+    const { user } = renderWithProviders(<TaskTestsPanel taskId="task" />);
+    const button = await screen.findByRole("button", { name: "Останавливается…" });
+    expect(button).toBeDisabled();
+    await user.click(button);
+    expect(api.mutations()).toEqual([]);
+  });
+}
+
+test("нажатие сразу показывает принятую остановку и не повторяет запрос", async ({ api }) => {
+  api.respond("GET /tasks/task/test-runs", [{ ...stoppingRun, cancel_requested: false }]);
+  let finish: ((value: unknown) => void) | undefined;
+  api.respond("POST /tasks/task/test-runs/stopping/stop", () => new Promise((resolve) => { finish = resolve; }));
+  const { user } = renderWithProviders(<TaskTestsPanel taskId="task" />);
+  await user.click(await screen.findByRole("button", { name: "Остановить" }));
+  expect(screen.getByRole("button", { name: "Останавливается…" })).toBeDisabled();
+  api.respond("GET /tasks/task/test-runs", [stoppingRun]);
+  finish?.(stoppingRun);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Останавливается…" })).toBeDisabled());
+  await user.click(screen.getByRole("button", { name: "Останавливается…" }));
+  expect(api.mutations()).toHaveLength(1);
+});
+
+test("ошибка запроса остановки возвращает доступную кнопку", async ({ api, toasts }) => {
+  api.respond("GET /tasks/task/test-runs", [{ ...stoppingRun, cancel_requested: false }]);
+  api.respond("POST /tasks/task/test-runs/stopping/stop", { error: { status: 503, message: "Сервер недоступен" } });
+  const { user } = renderWithProviders(<TaskTestsPanel taskId="task" />);
+  await user.click(await screen.findByRole("button", { name: "Остановить" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Остановить" })).toBeEnabled());
+  expect(toasts.error).toHaveBeenCalled();
+});
+
+for (const status of ["passed", "failed", "cancelled", "timed_out", "ci_error"]) {
+  test(`завершённый ${status} не предлагает повторную остановку`, async ({ api }) => {
+    api.respond("GET /tasks/task/test-runs", [{ ...stoppingRun, status, cleanup_status: "done" }]);
+    renderWithProviders(<TaskTestsPanel taskId="task" />);
+    await screen.findByText("Начало");
+    expect(screen.queryByRole("button", { name: /Остановить|Останавливается/ })).not.toBeInTheDocument();
+  });
+}
+
+for (const phase of ["diagnostics", "reports", "cleanup", "done"] as const) {
+  test(`итог команды сохраняется при этапе ${phase}`, async ({ api }) => {
+    api.respond("GET /tasks/task/test-runs", [{
+      ...stoppingRun, status: "ci_error", cleanup_status: "failed", error: "Ошибка отчёта",
+      execution_result: { status: "passed", command_started: true, phase, exit_code: 0,
+        attempt_started_at: "2026-12-14T09:00:00Z", completed_at: "2026-12-14T09:01:00Z",
+        finalization_error: "Ошибка отчёта" },
+    }]);
+    renderWithProviders(<TaskTestsPanel taskId="task" />);
+    expect(await screen.findByText(/Тесты прошли/)).toBeVisible();
+    expect(screen.getAllByText("Ошибка отчёта")).toHaveLength(1);
+  });
+}

@@ -94,9 +94,12 @@ class RuntimeFactory:
             return ToolDecision(False, "Служебный перенос контекста не выполняет инструменты")
         if self.options is None:
             return ToolDecision(False)
+        original_name = name
+        if name == "view_image":
+            name = "Read"
+            args = {**args, "file_path": args.get("path", "")}
         if self.options.can_use_tool is None:
             return ToolDecision(name in (self.options.allowed_tools or []))
-        original_name = name
         if name in {"exec_command", "shell_command", "shell"}:
             name = "Bash"
             args = {**args, "command": args.get("command", args.get("cmd", ""))}

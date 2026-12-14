@@ -1155,6 +1155,10 @@ export interface TestProfile {
   commands: Record<string, string>;
   environment: Record<string, string>;
   timeout_seconds: number;
+  finalization_timeout_seconds?: number;
+  required_environment?: string[];
+  min_free_disk_mb?: number;
+  min_free_inodes?: number;
   preparation_timeout_seconds?: number | null;
   report_paths: string[];
 }
@@ -1231,7 +1235,19 @@ export interface RunResources {
   finalized: boolean;
 }
 
+export interface TestExecutionResult {
+  attempt_started_at: string;
+  completed_at: string;
+  status: string;
+  exit_code: number | null;
+  command_started: boolean;
+  phase: "diagnostics" | "reports" | "cleanup" | "done";
+  deadline_at?: string | null;
+  finalization_error?: string | null;
+}
+
 export interface TestRun {
+  execution_result?: TestExecutionResult | null;
   resource_usage?: RunResources | null;
   id: string;
   task_id: string;
@@ -1241,6 +1257,7 @@ export interface TestRun {
   infrastructure_attempts?: { attempt: number; error: string | null; exit_code: number | null; reason: string; started_at: string | null; finished_at: string | null }[];
   source: string;
   status: string;
+  cancel_requested?: boolean;
   cleanup_status: string;
   cleanup_error: string | null;
   exit_code: number | null;

@@ -18,7 +18,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
-from claude_agent_sdk import ClaudeAgentOptions, PermissionResultDeny
+from claude_agent_sdk import ClaudeAgentOptions, PermissionResultAllow, PermissionResultDeny
 from codex_cli_bin import bundled_codex_path  # type: ignore[import-untyped]
 
 from clients.agent_client import AgentClient, ClientCallbacks
@@ -532,6 +532,7 @@ class TestCodexPolicy:
         "name,args,allowed",
         [
             ("exec_command", {"cmd": "cat README.md"}, True),
+            ("view_image", {"path": "screenshots/banner.png"}, True),
             ("Bash", {"command": "touch file"}, False),
             ("apply_patch", {"input": "*** Add File: file\n+text"}, False),
             ("write_stdin", {"chars": "cat README.md"}, False),
@@ -547,6 +548,34 @@ class TestCodexPolicy:
         assert (await factory.authorize(name, args)).allow is allowed
         context.plan_accepted = True
         assert not (await factory.authorize(name, args)).allow
+
+    @pytest.mark.parametrize("allowed", [False, True])
+    async def test_image_uses_read_permission(self, tmp_path: Path, allowed: bool) -> None:
+        callback = AsyncMock(
+            return_value=PermissionResultAllow()
+            if allowed
+            else PermissionResultDeny(message="Нет доступа")
+        )
+        options = ClaudeAgentOptions(cwd=str(tmp_path), can_use_tool=callback)
+        factory = RuntimeFactory(TrackerSdkClient(options=options), ClientCallbacks())
+        args = {"path": "incoming/banner.png"}
+        decision = await factory.authorize("view_image", args)
+        assert decision.allow is allowed
+        assert decision.updated_input is None
+        callback.assert_awaited_once()
+        assert callback.call_args.args[:2] == (
+            "Read",
+            {"path": "incoming/banner.png", "file_path": "incoming/banner.png"},
+        )
+        assert args == {"path": "incoming/banner.png"}
+        factory.context_only = True
+        assert not (await factory.authorize("view_image", args)).allow
+
+    @pytest.mark.parametrize("allowed", [False, True])
+    async def test_image_uses_read_allowlist(self, allowed: bool) -> None:
+        options = ClaudeAgentOptions(allowed_tools=["Read"] if allowed else [])
+        factory = RuntimeFactory(TrackerSdkClient(options=options), ClientCallbacks())
+        assert (await factory.authorize("view_image", {"path": "banner.png"})).allow is allowed
 
     @pytest.mark.parametrize(
         "mutation,allowed",

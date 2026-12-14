@@ -14,8 +14,13 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from claude_agent_sdk import ClaudeAgentOptions
 
+from clients.agent_client import ClientCallbacks
 from clients.agent_permissions import PolicyServer, ToolDecision
+from clients.claude_agent import TrackerSdkClient
+from clients.runtime_factory import RuntimeFactory
+from services.chat_generation import output_permission
 
 HOOK = Path(__file__).resolve().parents[2] / "runners/tracker-session/policy_hook.py"
 
@@ -26,7 +31,9 @@ def socket_path() -> Iterator[Path]:
         yield Path(directory) / "policy.sock"
 
 
-async def invoke_hook(path: Path, token: str) -> dict[str, Any]:
+async def invoke_hook(
+    path: Path, token: str, *, tool: str = "Bash", arguments: dict[str, Any] | None = None
+) -> dict[str, Any]:
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         str(HOOK),
@@ -37,7 +44,12 @@ async def invoke_hook(path: Path, token: str) -> dict[str, Any]:
     )
     stdout, stderr = await asyncio.wait_for(
         proc.communicate(
-            json.dumps({"tool_name": "Bash", "tool_input": {"command": "pwd"}}).encode()
+            json.dumps(
+                {
+                    "tool_name": tool,
+                    "tool_input": arguments if arguments is not None else {"command": "pwd"},
+                }
+            ).encode()
         ),
         timeout=3,
     )
@@ -65,3 +77,41 @@ class TestPolicyHook:
     async def test_unavailable_policy(self, socket_path: Path) -> None:
         result = await invoke_hook(socket_path, "synthetic-token")
         assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+class TestChatImagePolicy:
+    @pytest.mark.parametrize(
+        "tool,arguments,allowed",
+        [
+            ("view_image", {"path": "incoming/screenshot.jpg"}, True),
+            ("Read", {"file_path": "incoming/screenshot.jpg"}, True),
+            ("Write", {"file_path": "output/result.txt"}, True),
+            ("Write", {"file_path": "incoming/result.txt"}, False),
+            ("unknown_tool", {}, False),
+        ],
+    )
+    async def test_real_hook_and_chat_callback(
+        self,
+        *,
+        socket_path: Path,
+        tmp_path: Path,
+        tool: str,
+        arguments: dict[str, Any],
+        allowed: bool,
+    ) -> None:
+        output = tmp_path / "output"
+        output.mkdir()
+        options = ClaudeAgentOptions(
+            cwd=str(tmp_path), can_use_tool=output_permission(output, tmp_path)
+        )
+        factory = RuntimeFactory(TrackerSdkClient(options=options), ClientCallbacks())
+        server = PolicyServer(socket_path, factory.authorize)
+        await server.start()
+        try:
+            result = await invoke_hook(socket_path, server.token, tool=tool, arguments=arguments)
+            if allowed:
+                assert result == {}
+            else:
+                assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        finally:
+            await server.close()

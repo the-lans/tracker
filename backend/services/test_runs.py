@@ -19,6 +19,7 @@ from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app_logging.config import get_logger
@@ -43,11 +44,13 @@ from services.distributed_lock import (
 from services.docker_mounts import mount_args, resolve_root_mount
 from services.errors import ConflictError, NotFoundError, ValidationError
 from services.redis_connection import redis_connection
-from services.task_artifacts import task_artifacts_dir
+from services.task_artifacts import resolve_user_files_root, task_artifacts_dir
 from services.task_workspace import prepare_task_workspace, resolve_repos_root, task_repos_path
 from services.test_build_cache import build_cache
 from services.test_build_context import prepare_local_base_images
 from services.test_command_checks import session_check_config
+from services.test_preflight import validate_docker_storage, validate_environment, validate_storage
+from services.test_processes import capture_command
 from services.test_profile import detect_pool_adapter
 from services.test_profile_types import TestExecutionProfile
 from services.test_pytest_diagnostics import FailureStream, reporter_command, reporter_volume
@@ -57,13 +60,30 @@ from services.test_resources import (
     memory_bytes,
 )
 from services.test_run_lock import execution_lock
-from services.test_run_metrics import SAMPLE_INTERVAL_SECONDS, TestRunMonitor, diagnose_result
+from services.test_run_metrics import (
+    DIAGNOSTICS_TIMEOUT_SECONDS,
+    SAMPLE_INTERVAL_SECONDS,
+    RunResources,
+    TestRunMonitor,
+    diagnose_result,
+    stop_sampling,
+)
 from services.test_run_recovery import (
     INFRA_RETRY_DELAY_SECONDS,
     MAX_INFRA_RETRIES,
     TRANSIENT_REASONS,
     can_retry,
     transient_infrastructure_error,
+)
+from services.test_run_results import (
+    FINALIZATION_TIMEOUT_SECONDS,
+    FINALIZATION_WARNING_TTL_SECONDS,
+    MAX_FINALIZATION_TIMEOUT_SECONDS,
+    MIN_FINALIZATION_TIMEOUT_SECONDS,
+    RESULT_ERROR_CHARS,
+    RESULT_WRITE_ATTEMPTS,
+    RESULT_WRITE_RETRY_DELAY_SECONDS,
+    ExecutionResult,
 )
 
 SERVICE_FIELDS = frozenset(
@@ -318,9 +338,12 @@ async def create_run(
     return result
 
 
-async def update_run(run_id: uuid.UUID, **values: Any) -> None:
+async def update_run(run_id: uuid.UUID, *, only_active: bool = False, **values: Any) -> None:
+    statement = sa.update(TestRun).where(TestRun.id == run_id)
+    if only_active:
+        statement = statement.where(TestRun.status.in_(EXECUTING_STATUSES))
     async with async_session_factory() as db:
-        await db.execute(sa.update(TestRun).where(TestRun.id == run_id).values(**values))
+        await db.execute(statement.values(**values))
         await db.commit()
 
 
@@ -946,6 +969,10 @@ async def prepare(executor: ComposeExecutor) -> None:
         start_dependencies=profile.start_dependencies.get(run.check, run.check != "lint"),
     )
     app_environment = config["services"][profile.service].setdefault("environment", {})
+    validate_environment(profile, {**app_environment, **profile.environment})
+    validate_storage(executor.directory, profile)
+    validate_storage(resolve_user_files_root(), profile)
+    await validate_docker_storage(docker_command, profile)
     if profile.pool_adapter in {"shop-service", "master-api"}:
         app_environment.setdefault("PYTEST_WORKERS", profile.environment.get("PYTEST_WORKERS", "1"))
     workers = str(
@@ -1227,21 +1254,12 @@ async def remove_test_builder(run_id: uuid.UUID, *, pending_error: BaseException
 
 
 async def docker_command(*args: str) -> str:
-    process = await asyncio.create_subprocess_exec(
-        "docker",
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+    stdout, stderr, code = await capture_command(
+        ["docker", *args],
+        timeout=DOCKER_COMMAND_TIMEOUT_SECONDS,
+        drain_timeout=LOG_DRAIN_TIMEOUT_SECONDS,
     )
-    try:
-        stdout, stderr = await asyncio.wait_for(
-            process.communicate(), DOCKER_COMMAND_TIMEOUT_SECONDS
-        )
-    except BaseException:
-        process.kill()
-        await process.wait()
-        raise
-    if process.returncode:
+    if code:
         raise RuntimeError(stderr.decode(errors="replace")[-2000:])
     output = stdout + stderr if args and args[0] == "logs" else stdout
     return output.decode(errors="replace").strip()
@@ -1253,9 +1271,21 @@ async def cleanup_run(
     with execution_lock(run_id) as owned:
         if not owned:
             return
-        await _locked_cleanup_run(
-            run_id, include_agent=include_agent, reschedule_retries=reschedule_retries
+        async with async_session_factory() as db:
+            current = await db.get(TestRun, run_id)
+        budget = (
+            _finalization_seconds(current) if current is not None else FINALIZATION_TIMEOUT_SECONDS
         )
+        try:
+            async with asyncio.timeout(budget):
+                await _locked_cleanup_run(
+                    run_id, include_agent=include_agent, reschedule_retries=reschedule_retries
+                )
+        except TimeoutError:
+            await update_run(
+                run_id, cleanup_status="failed", cleanup_error="Превышен бюджет очистки"
+            )
+            raise
 
 
 async def _locked_cleanup_run(
@@ -1289,14 +1319,20 @@ async def _cleanup_run(
         directory = run_directory(task, run.id)
         if run.status in ACTIVE_STATUSES and run.termination_reason != "resource_wait":
             raise ConflictError("Сначала остановите выполняющийся прогон")
+    result = _execution_result(run)
     reports_pending = bool(
-        run.cleanup_error and run.cleanup_error.startswith("Не удалось сохранить отчёты")
+        (
+            result is not None
+            and result.command_started
+            and result.phase in {"diagnostics", "reports"}
+        )
+        or (run.cleanup_error and run.cleanup_error.startswith("Не удалось сохранить отчёты"))
     )
     await update_run(run_id, cleanup_status="running", cleanup_error=None)
+    report_diagnostics: list[str] = []
     try:
         await test_admission.mark_cleanup(run_id)
         if reports_pending:
-            report_diagnostics: list[str] = []
             reports = await save_reports(
                 run, task, directory, container_expected=False, diagnostics=report_diagnostics
             )
@@ -1410,10 +1446,12 @@ async def _cleanup_run(
                 await asyncio.to_thread(shutil.rmtree, directory)
         if include_agent or run.source != "ci-agent" or run.termination_reason == "resource_wait":
             await test_admission.release(run_id)
-        await update_run(
-            run_id,
-            cleanup_status="done" if include_agent or run.source != "ci-agent" else "pending",
-            profile={**run.profile, "test_environment_cleaned": True},
+        cleanup_values = {
+            "cleanup_status": "done" if include_agent or run.source != "ci-agent" else "pending",
+            "profile": {**run.profile, "test_environment_cleaned": True},
+        }
+        await _complete_execution_result(
+            run, restore_status=not report_diagnostics, cleanup_values=cleanup_values
         )
         if reschedule_retries and await schedule_infrastructure_retry(run_id):
             from tasks.test_runs import execute_test_run
@@ -1449,32 +1487,68 @@ async def save_reports(
         if not container_expected and destination.is_file():
             reports.append(f"test-runs/{run.id}/{relative}")
             continue
-        if source.is_file():
-            await asyncio.to_thread(shutil.copy2, source, destination)
-        else:
-            container = f"{project_name(run.id)}-run"
-            try:
-                workdir = await docker_command(
-                    "inspect",
-                    "--format",
-                    "{{.Config.WorkingDir}}",
-                    container,
+        temporary = destination.with_name(".tracker-upload-report-" + uuid.uuid4().hex)
+        try:
+            await _copy_report(source=source, destination=temporary, run=run, relative=relative)
+            if not temporary.is_file() or temporary.is_symlink():
+                raise ValidationError("Отчёт должен быть обычным файлом")
+            temporary.chmod(0o600)
+            temporary.replace(destination)
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            if "could not find the file" in message:
+                continue
+            if not container_expected and (
+                "no such object" in message or "no such container" in message
+            ):
+                if diagnostics is not None:
+                    diagnostics.append(f"Отчёт {relative} недоступен: контейнер удалён")
+                continue
+            raise OSError(f"Не удалось выгрузить отчёт {relative}: {exc}") from exc
+        finally:
+            if temporary.is_dir() and not temporary.is_symlink():
+                await capture_command(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import shutil,sys; shutil.rmtree(sys.argv[1])",
+                        str(temporary),
+                    ],
+                    timeout=LOG_DRAIN_TIMEOUT_SECONDS,
+                    drain_timeout=LOG_DRAIN_TIMEOUT_SECONDS,
                 )
-                path = f"{workdir or '/'}/{relative}"
-                await docker_command("cp", f"{container}:{path}", str(destination))
-            except RuntimeError as exc:
-                message = str(exc).lower()
-                if "could not find the file" in message:
-                    continue
-                if not container_expected and (
-                    "no such object" in message or "no such container" in message
-                ):
-                    if diagnostics is not None:
-                        diagnostics.append(f"Отчёт {relative} недоступен: контейнер удалён")
-                    continue
-                raise OSError(f"Не удалось выгрузить отчёт {relative}: {exc}") from exc
+            else:
+                temporary.unlink(missing_ok=True)
         reports.append(f"test-runs/{run.id}/{relative}")
     return reports
+
+
+_REPORT_COPY_SCRIPT = """import os,shutil,sys
+source=os.open(sys.argv[1], os.O_RDONLY|os.O_NOFOLLOW)
+destination=os.open(sys.argv[2], os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+with os.fdopen(source,'rb') as reader, os.fdopen(destination,'wb') as writer:
+    shutil.copyfileobj(reader,writer)
+    writer.flush()
+    os.fsync(writer.fileno())
+"""
+
+
+async def _copy_report(*, source: Path, destination: Path, run: TestRun, relative: str) -> None:
+    if source.is_file():
+        _, error, code = await capture_command(
+            [sys.executable, "-c", _REPORT_COPY_SCRIPT, str(source), str(destination)],
+            timeout=DOCKER_COMMAND_TIMEOUT_SECONDS,
+            drain_timeout=LOG_DRAIN_TIMEOUT_SECONDS,
+        )
+        if code:
+            raise OSError(
+                "Не удалось скопировать отчёт: "
+                + redact(error.decode(errors="replace")[-2000:], run.profile.get("environment", {}))
+            )
+    else:
+        container = f"{project_name(run.id)}-run"
+        workdir = await docker_command("inspect", "--format", "{{.Config.WorkingDir}}", container)
+        await docker_command("cp", f"{container}:{workdir or '/'}/{relative}", str(destination))
 
 
 async def schedule_infrastructure_retry(run_id: uuid.UUID) -> bool:
@@ -1585,7 +1659,11 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
             return False
         async with async_session_factory() as db:
             run = await db.get(TestRun, run_id)
-        if run is None or run.status not in {"queued", "agent", "retrying"}:
+        if run is None:
+            return False
+        if run.status != "retrying" and run.execution_result and await _resume_finalization(run):
+            return True
+        if run.status not in {"queued", "agent", "retrying"}:
             return False
         if run.cancel_requested:
             return await _execute_owned_attempt(run_id)
@@ -1618,6 +1696,362 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
         return await _execute_owned_attempt(run_id, admission=ticket)
 
 
+class AttemptSuperseded(RuntimeError):
+    pass
+
+
+def _execution_result(run: TestRun) -> ExecutionResult | None:
+    if not run.execution_result:
+        return None
+    result = ExecutionResult.model_validate(run.execution_result)
+    if result.attempt_started_at != run.started_at:
+        raise AttemptSuperseded("Результат принадлежит другой попытке")
+    return result
+
+
+def _finalization_seconds(run: TestRun) -> int:
+    value = run.profile.get("finalization_timeout_seconds", FINALIZATION_TIMEOUT_SECONDS)
+    return (
+        value
+        if isinstance(value, int)
+        and MIN_FINALIZATION_TIMEOUT_SECONDS <= value <= MAX_FINALIZATION_TIMEOUT_SECONDS
+        else FINALIZATION_TIMEOUT_SECONDS
+    )
+
+
+async def _store_execution_result(
+    run: TestRun,
+    result: ExecutionResult,
+    *,
+    initial: bool = False,
+    log_artifact: str | None = None,
+    extra_values: dict[str, Any] | None = None,
+) -> None:
+    if result.status == "retrying":
+        return
+    statement = sa.update(TestRun).where(
+        TestRun.id == run.id,
+        TestRun.started_at == result.attempt_started_at,
+    )
+    if initial:
+        statement = statement.where(
+            TestRun.status.in_(EXECUTING_STATUSES),
+            TestRun.execution_result.is_(None),
+        )
+    for attempt in range(RESULT_WRITE_ATTEMPTS):
+        try:
+            async with async_session_factory() as db:
+                values: dict[str, Any] = {
+                    **(extra_values or {}),
+                    "execution_result": result.model_dump(mode="json"),
+                }
+                if log_artifact is not None:
+                    values["log_artifact"] = log_artifact
+                changed = await db.scalar(statement.values(**values).returning(TestRun.id))
+                await db.commit()
+            if changed is None:
+                raise AttemptSuperseded("Попытка уже завершена или заменена")
+            run.execution_result = result.model_dump(mode="json")
+            return
+        except (OperationalError, InterfaceError):
+            if attempt == RESULT_WRITE_ATTEMPTS - 1:
+                raise
+            await asyncio.sleep(RESULT_WRITE_RETRY_DELAY_SECONDS * (2**attempt))
+
+
+async def _fail_finalization(
+    run: TestRun,
+    result: ExecutionResult,
+    message: str,
+    *,
+    reason: str,
+    resources: RunResources | None = None,
+) -> None:
+    result.finalization_error = redact(message, run.profile.get("environment", {}))[
+        :RESULT_ERROR_CHARS
+    ]
+    resource_values: dict[str, Any] = (
+        {"resource_usage": resources.model_dump(mode="json")} if resources else {}
+    )
+    async with asyncio.timeout(DIAGNOSTICS_TIMEOUT_SECONDS):
+        await _store_execution_result(run, result)
+        await update_run(
+            run.id,
+            status="ci_error",
+            exit_code=result.exit_code,
+            error=result.finalization_error,
+            termination_reason=reason,
+            finished_at=datetime.now(UTC),
+            cleanup_status="failed",
+            cleanup_error=(
+                "Не удалось сохранить отчёты. Повторите очистку."
+                if result.phase == "reports"
+                else "Служебное завершение не закончено. Повторите очистку."
+            ),
+            **resource_values,
+        )
+    from tasks.test_runs import cleanup_test_run
+
+    try:
+        cleanup_test_run.apply_async(args=[str(run.id)], countdown=INFRA_RETRY_DELAY_SECONDS)
+    except Exception as exc:
+        logger.warning(
+            "test_cleanup_delivery_failed", run_id=str(run.id), error_type=type(exc).__name__
+        )
+
+
+async def _complete_execution_result(
+    run: TestRun, *, restore_status: bool = True, cleanup_values: dict[str, Any] | None = None
+) -> None:
+    result = _execution_result(run)
+    if result is None or result.phase == "done":
+        if cleanup_values:
+            await update_run(run.id, **cleanup_values)
+        return
+    result.phase = "done"
+    result.deadline_at = None
+    if restore_status:
+        result.finalization_error = None
+    values: dict[str, Any] = {}
+    if restore_status and run.termination_reason in {
+        "report_error",
+        "finalization_error",
+        "finalization_timeout",
+    }:
+        resources = RunResources.model_validate(run.resource_usage or {})
+        status, reason, error = result.status, result.termination_reason, result.error
+        if status not in {"passed", "cancelled", "timed_out"} and any(
+            row.oom_killed for row in resources.containers
+        ):
+            status, reason, error = (
+                "ci_error",
+                "oom_killed",
+                "Docker подтвердил нехватку памяти (OOM)",
+            )
+        resources.diagnosis = diagnose_result(
+            status=status,
+            phase="tests",
+            exit_code=result.exit_code,
+            termination_reason=reason,
+            oom=reason == "oom_killed",
+            command_started=result.command_started,
+        )
+        values = dict(
+            status=status,
+            exit_code=result.exit_code,
+            error=error,
+            termination_reason=reason,
+            resource_usage=resources.model_dump(mode="json"),
+        )
+    await _store_execution_result(run, result, extra_values={**(cleanup_values or {}), **values})
+
+
+async def _finish_attempt(
+    *,
+    executor: ComposeExecutor,
+    task: Task,
+    monitor: TestRunMonitor,
+    pulse: asyncio.Task[None] | None,
+    sampling_stopped: asyncio.Event,
+    result: ExecutionResult,
+    recovering: bool = False,
+) -> None:
+    run = executor.run
+    run_id, directory = run.id, executor.directory
+    status, exit_code, error = result.status, result.exit_code, result.error
+    termination_reason, executing = result.termination_reason, result.command_started
+    sampling_finished = (
+        await stop_sampling(pulse, sampling_stopped, run_id=run_id) if pulse is not None else True
+    )
+    try:
+        await test_admission.mark_cleanup(run_id)
+    except OSError as exc:
+        logger.warning(
+            "test_admission_cleanup_mark_failed",
+            run_id=str(run_id),
+            error_type=type(exc).__name__,
+        )
+    try:
+        if not sampling_finished:
+            raise TimeoutError("Фоновый сбор метрик не остановлен вовремя")
+        resources = await monitor.finish(failed=status != "passed")
+    except Exception:
+        logger.warning("test_metrics_finalization_failed", run_id=str(run_id))
+        resources = monitor.final_snapshot(collection_error="Не удалось завершить сбор диагностики")
+    if status not in {"passed", "cancelled", "timed_out"} and any(
+        row.oom_killed for row in resources.containers
+    ):
+        termination_reason = "oom_killed"
+        status = "ci_error"
+        error = "Docker подтвердил нехватку памяти (OOM): " + ", ".join(
+            row.service for row in resources.containers if row.oom_killed
+        )
+    application = next(
+        (row for row in resources.containers if row.name == f"{project_name(run_id)}-run"),
+        None,
+    )
+    command_started = (
+        application.status in {"running", "exited", "removed"}
+        if application
+        else None
+        if resources.collection_error
+        else False
+    )
+    resources.diagnosis = diagnose_result(
+        status=status,
+        phase=resources.phase,
+        exit_code=exit_code,
+        termination_reason=termination_reason,
+        oom=termination_reason == "oom_killed",
+        command_started=command_started,
+    )
+    observation = resources.memory_observations.get("run")
+    if observation:
+        observation.complete = (
+            status in {"passed", "failed"}
+            and observation.samples >= 2
+            and observation.errors == 0
+            and not resources.collection_error
+            and termination_reason != "oom_killed"
+        )
+    if termination_reason == "oom_killed":
+        for observation in resources.memory_observations.values():
+            observation.complete = False
+            observation.oom = True
+    result.phase = "reports"
+    await _store_execution_result(run, result)
+    try:
+        report_diagnostics: list[str] = []
+        reports = await save_reports(
+            run,
+            task,
+            directory,
+            container_expected=executing and not recovering,
+            diagnostics=report_diagnostics,
+        )
+        if report_diagnostics and executing:
+            resources.report_diagnostics = report_diagnostics
+            raise OSError("\n".join(report_diagnostics))
+    except (OSError, ValidationError, TimeoutError) as exc:
+        resources.diagnosis = diagnose_result(
+            status="ci_error",
+            phase="reports",
+            exit_code=exit_code,
+            termination_reason="report_error",
+            oom=False,
+        )
+        await _fail_finalization(run, result, str(exc), reason="report_error", resources=resources)
+        return
+    result.phase = "cleanup"
+    await _store_execution_result(run, result)
+
+    await update_run(
+        run_id,
+        status=status,
+        exit_code=exit_code,
+        error=redact(error, run.profile.get("environment", {})) if error else None,
+        finished_at=datetime.now(UTC),
+        report_files=reports,
+        termination_reason=termination_reason,
+        resource_usage=resources.model_dump(mode="json"),
+        log_artifact=executor.log_artifact,
+        profile={
+            **run.profile,
+            "infrastructure_retry_pending": (
+                status == "ci_error"
+                and termination_reason in TRANSIENT_REASONS
+                and len(run.profile.get("infrastructure_attempts", [])) < MAX_INFRA_RETRIES
+            ),
+        },
+    )
+    with contextlib.suppress(RuntimeError, OSError, TimeoutError):
+        await cleanup_run(run_id, include_agent=run.source != "ci-agent", reschedule_retries=False)
+
+
+async def _finalize_attempt(
+    *,
+    executor: ComposeExecutor,
+    task: Task,
+    monitor: TestRunMonitor,
+    pulse: asyncio.Task[None] | None,
+    sampling_stopped: asyncio.Event,
+    result: ExecutionResult,
+    initial: bool = True,
+) -> None:
+    run = executor.run
+    budget = _finalization_seconds(run)
+    result.deadline_at = datetime.now(UTC) + timedelta(seconds=budget)
+    try:
+        async with asyncio.timeout(budget):
+            await _store_execution_result(
+                run, result, initial=initial, log_artifact=executor.log_artifact
+            )
+            await _finish_attempt(
+                executor=executor,
+                task=task,
+                monitor=monitor,
+                pulse=pulse,
+                sampling_stopped=sampling_stopped,
+                result=result,
+                recovering=not initial,
+            )
+    except AttemptSuperseded:
+        logger.warning("test_finalization_superseded", run_id=str(run.id))
+    except Exception as exc:
+        # Служебный сбой не должен уничтожить уже полученный результат команды.
+        if pulse is not None and not pulse.done():
+            await stop_sampling(pulse, sampling_stopped, run_id=run.id)
+        reason = "finalization_timeout" if isinstance(exc, TimeoutError) else "finalization_error"
+        try:
+            await _fail_finalization(
+                run,
+                result,
+                "Превышен общий бюджет завершения" if isinstance(exc, TimeoutError) else str(exc),
+                reason=reason,
+            )
+        except Exception as failure:
+            logger.error(
+                "test_finalization_persistence_failed",
+                run_id=str(run.id),
+                error_type=type(failure).__name__,
+            )
+            raise
+    finally:
+        if pulse is not None and not pulse.done():
+            await stop_sampling(pulse, sampling_stopped, run_id=run.id)
+
+
+async def _resume_finalization(run: TestRun) -> bool:
+    result = _execution_result(run)
+    if result is None or result.phase == "done":
+        return False
+    async with async_session_factory() as db:
+        task = await db.get(Task, run.task_id)
+    if task is None:
+        return False
+    executor = ComposeExecutor(run, run_directory(task, run.id), task_code=task.code)
+    monitor = TestRunMonitor(
+        run.id, docker_command, lambda text: redact(text, run.profile.get("environment", {}))
+    )
+    snapshot = RunResources.model_validate(run.resource_usage or {})
+    if snapshot.phases:
+        monitor.restore_snapshot(snapshot)
+    elif result.command_started:
+        monitor.set_phase("tests")
+    executor.resource_monitor = monitor
+    executor.archive_created = bool(run.log_artifact)
+    await _finalize_attempt(
+        executor=executor,
+        task=task,
+        monitor=monitor,
+        pulse=None,
+        sampling_stopped=asyncio.Event(),
+        result=result,
+        initial=False,
+    )
+    return True
+
+
 async def _execute_owned_attempt(
     run_id: uuid.UUID, *, admission: dict[str, Any] | None = None
 ) -> bool | None:
@@ -1640,6 +2074,7 @@ async def _execute_owned_attempt(
                 error=None,
                 termination_reason=None,
                 exit_code=None,
+                execution_result=None,
                 started_at=datetime.now(UTC),
                 heartbeat_at=datetime.now(UTC),
             )
@@ -1690,15 +2125,23 @@ async def _execute_owned_attempt(
     monitor.snapshot.memory_history = run.profile.get("memory_history", {})
     executor.resource_monitor = monitor
 
+    sampling_stopped = asyncio.Event()
+
     async def heartbeat() -> None:
-        while True:
+        while not sampling_stopped.is_set():
             snapshot = await monitor.sample()
+            if sampling_stopped.is_set():
+                return
             await update_run(
                 run_id,
+                only_active=True,
                 heartbeat_at=datetime.now(UTC),
                 resource_usage=snapshot.model_dump(mode="json"),
             )
-            await asyncio.sleep(SAMPLE_INTERVAL_SECONDS)
+            try:
+                await asyncio.wait_for(sampling_stopped.wait(), SAMPLE_INTERVAL_SECONDS)
+            except TimeoutError:
+                pass
 
     pulse = asyncio.create_task(heartbeat())
     executing = False
@@ -1805,114 +2248,27 @@ async def _execute_owned_attempt(
             exit_code=exit_code,
             termination_reason=termination_reason,
         )
-        pulse.cancel()
-        try:
-            await pulse
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.warning("test_metrics_sampling_failed", run_id=str(run_id))
-        try:
-            await test_admission.mark_cleanup(run_id)
-        except OSError as exc:
-            logger.warning(
-                "test_admission_cleanup_mark_failed",
-                run_id=str(run_id),
-                error_type=type(exc).__name__,
-            )
-        try:
-            resources = await monitor.finish(failed=status != "passed")
-        except Exception:
-            logger.warning("test_metrics_finalization_failed", run_id=str(run_id))
-            resources = monitor.snapshot.model_copy(deep=True)
-            resources.collection_error = "Не удалось завершить сбор диагностики"
-            resources.finalized = True
-        if status not in {"passed", "cancelled", "timed_out"} and any(
-            row.oom_killed for row in resources.containers
-        ):
-            termination_reason = "oom_killed"
-            status = "ci_error"
-            error = "Docker подтвердил нехватку памяти (OOM): " + ", ".join(
-                row.service for row in resources.containers if row.oom_killed
-            )
-        application = next(
-            (row for row in resources.containers if row.name == f"{project_name(run_id)}-run"),
-            None,
-        )
-        command_started = (
-            application.status in {"running", "exited", "removed"}
-            if application
-            else None
-            if resources.collection_error
-            else False
-        )
-        resources.diagnosis = diagnose_result(
-            status=status,
-            phase=resources.phase,
-            exit_code=exit_code,
-            termination_reason=termination_reason,
-            oom=termination_reason == "oom_killed",
-            command_started=command_started,
-        )
-        observation = resources.memory_observations.get("run")
-        if observation:
-            observation.complete = (
-                status in {"passed", "failed"}
-                and observation.samples >= 2
-                and observation.errors == 0
-                and not resources.collection_error
-                and termination_reason != "oom_killed"
-            )
-        if termination_reason == "oom_killed":
-            for observation in resources.memory_observations.values():
-                observation.complete = False
-                observation.oom = True
-        try:
-            reports = await save_reports(run, task, directory, container_expected=executing)
-        except (OSError, ValidationError, TimeoutError) as exc:
-            resources.diagnosis = diagnose_result(
-                status="ci_error",
-                phase="reports",
+        result = ExecutionResult.model_validate(
+            dict(
+                attempt_started_at=run.started_at,
+                completed_at=datetime.now(UTC),
+                status=status,
                 exit_code=exit_code,
-                termination_reason="report_error",
-                oom=False,
+                command_started=executing,
+                termination_reason=termination_reason,
+                error=redact(error, run.profile.get("environment", {}))[:RESULT_ERROR_CHARS]
+                if error
+                else None,
             )
-            await update_run(
-                run_id,
-                status="ci_error",
-                exit_code=exit_code,
-                error=redact(str(exc), run.profile.get("environment", {})),
-                termination_reason="report_error",
-                resource_usage=resources.model_dump(mode="json"),
-                log_artifact=executor.log_artifact,
-                finished_at=datetime.now(UTC),
-                cleanup_status="failed",
-                cleanup_error="Не удалось сохранить отчёты. Повторите очистку.",
-            )
-            return True
-        await update_run(
-            run_id,
-            status=status,
-            exit_code=exit_code,
-            error=redact(error, run.profile.get("environment", {})) if error else None,
-            finished_at=datetime.now(UTC),
-            report_files=reports,
-            termination_reason=termination_reason,
-            resource_usage=resources.model_dump(mode="json"),
-            log_artifact=executor.log_artifact,
-            profile={
-                **run.profile,
-                "infrastructure_retry_pending": (
-                    status == "ci_error"
-                    and termination_reason in TRANSIENT_REASONS
-                    and len(run.profile.get("infrastructure_attempts", [])) < MAX_INFRA_RETRIES
-                ),
-            },
         )
-        with contextlib.suppress(RuntimeError, OSError, TimeoutError):
-            await cleanup_run(
-                run_id, include_agent=run.source != "ci-agent", reschedule_retries=False
-            )
+        await _finalize_attempt(
+            executor=executor,
+            task=task,
+            monitor=monitor,
+            pulse=pulse,
+            sampling_stopped=sampling_stopped,
+            result=result,
+        )
 
     if termination_reason == "resource_wait":
         async with async_session_factory() as db:
@@ -1944,11 +2300,38 @@ async def _execute_owned_attempt(
     return True
 
 
+async def _warn_overdue_finalization(run_id: uuid.UUID) -> None:
+    async with async_session_factory() as db:
+        run = await db.get(TestRun, run_id)
+    if run is None or not run.execution_result:
+        return
+    result = _execution_result(run)
+    if result is None or result.phase == "done" or result.deadline_at is None:
+        return
+    if result.deadline_at > datetime.now(UTC):
+        return
+    async with redis_connection() as redis:
+        first = await redis.set(
+            f"test-finalization-overdue:{run_id}:{result.attempt_started_at.isoformat()}",
+            "1",
+            nx=True,
+            ex=FINALIZATION_WARNING_TTL_SECONDS,
+        )
+    if first:
+        logger.warning(
+            "test_finalization_overdue",
+            run_id=str(run_id),
+            phase=result.phase,
+            deadline_at=result.deadline_at.isoformat(),
+        )
+
+
 async def recover_lost_run(run_id: uuid.UUID, threshold: datetime) -> None:
     from tasks.test_runs import cleanup_test_run
 
     with execution_lock(run_id) as owned:
         if not owned:
+            await _warn_overdue_finalization(run_id)
             return
         from services.test_container_memory import container_memory
         from services.test_run_metrics import ExecutorResources
@@ -1962,6 +2345,11 @@ async def recover_lost_run(run_id: uuid.UUID, threshold: datetime) -> None:
                 )
             ).one_or_none()
         if row is None or row.status not in EXECUTING_STATUSES:
+            return
+        async with async_session_factory() as db:
+            current = await db.get(TestRun, run_id)
+        if current is not None and current.execution_result:
+            await _resume_finalization(current)
             return
         if row.heartbeat_at is not None and row.heartbeat_at >= threshold:
             return
@@ -2012,7 +2400,11 @@ async def recover_stale_runs() -> None:
         async with async_session_factory() as db:
             query = sa.select(TestRun.id).where(
                 TestRun.status.in_(EXECUTING_STATUSES),
-                sa.or_(TestRun.heartbeat_at < threshold, TestRun.heartbeat_at.is_(None)),
+                sa.or_(
+                    TestRun.execution_result.is_not(None),
+                    TestRun.heartbeat_at < threshold,
+                    TestRun.heartbeat_at.is_(None),
+                ),
             )
             if cursor is not None:
                 query = query.where(TestRun.id > cursor)

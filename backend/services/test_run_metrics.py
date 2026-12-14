@@ -16,11 +16,15 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from app_logging.config import get_logger
 from services.test_container_memory import TestContainerMemory, read_test_memory
 from services.test_service_pool import LABEL, lease_path, pool_name, read_json, root
 
+logger = get_logger("test_runs")
+
 DockerCommand = Callable[..., Awaitable[str]]
 SAMPLE_INTERVAL_SECONDS = 5
+SAMPLING_STOP_TIMEOUT_SECONDS = 5
 COMMAND_TIMEOUT_SECONDS = 8
 MAX_CONTAINERS = 32
 MAX_LOG_CHARS = 12_000
@@ -212,6 +216,32 @@ def _number(value: str) -> float | None:
         return None
 
 
+async def stop_sampling(
+    task: asyncio.Task[None], stopped: asyncio.Event, *, run_id: uuid.UUID
+) -> bool:
+    stopped.set()
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=SAMPLING_STOP_TIMEOUT_SECONDS)
+    if not done:
+        task.cancel()
+        # Если сторонний вызов задерживает отмену, его поздняя ошибка должна быть прочитана.
+        task.add_done_callback(_sampling_result)
+        logger.warning("test_metrics_shutdown_timeout", run_id=str(run_id))
+        return False
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.warning("test_metrics_sampling_failed", run_id=str(run_id))
+    return True
+
+
+def _sampling_result(task: asyncio.Task[None]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 class TestRunMonitor:
     __test__ = False
 
@@ -235,6 +265,10 @@ class TestRunMonitor:
         self._phase_started = perf_counter()
         self._lock = asyncio.Lock()
         self.builder_name = f"{_BUILDER_CONTAINER_PREFIX}{run_id.hex}"
+
+    def restore_snapshot(self, snapshot: RunResources) -> None:
+        self.snapshot = snapshot
+        self._phase_started = perf_counter() - snapshot.phases[-1].duration_seconds
 
     def _update_phase_time(self, *, close: bool = False) -> None:
         current = self.snapshot.phases[-1]
@@ -568,5 +602,11 @@ class TestRunMonitor:
     async def finish(self, *, failed: bool) -> RunResources:
         self._update_phase_time(close=True)
         await self.capture(failed=failed)
+        return self.final_snapshot()
+
+    def final_snapshot(self, *, collection_error: str | None = None) -> RunResources:
+        self._update_phase_time(close=True)
+        if collection_error is not None:
+            self.snapshot.collection_error = collection_error
         self.snapshot.finalized = True
         return self.snapshot.model_copy(deep=True)

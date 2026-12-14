@@ -22,6 +22,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
   const [profile, setProfile] = useState(repository.test_profile ?? DEFAULT_PROFILE);
   const [files, setFiles] = useState(profile.compose_files.join("\n"));
   const [reports, setReports] = useState(profile.report_paths.join("\n"));
+  const [requiredEnvironment, setRequiredEnvironment] = useState((profile.required_environment ?? []).join("\n"));
   const [failureCodes, setFailureCodes] = useState<Record<string, string>>(
     Object.fromEntries(Object.entries(profile.failure_exit_codes ?? {}).map(([key, codes]) => [key, codes.join(", ")])),
   );
@@ -37,6 +38,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
       setFailureCodes(Object.fromEntries(Object.entries(value.failure_exit_codes ?? {}).map(([key, codes]) => [key, codes.join(", ")])));
       setFiles(value.compose_files.join("\n"));
       setReports(value.report_paths.join("\n"));
+      setRequiredEnvironment((value.required_environment ?? []).join("\n"));
       setEnvironment(Object.entries(value.environment).map(([k, v]) => `${k}=${v}`).join("\n"));
       toast.success("Поля заполнены. Проверьте настройки и сохраните профиль");
     },
@@ -46,6 +48,19 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     const timeouts = [profile.timeout_seconds, profile.preparation_timeout_seconds];
     if (timeouts.some((value) => value != null && (!Number.isInteger(value) || value < 10 || value > 7200))) {
       toast.error("Таймаут должен быть целым числом от 10 до 7200 секунд"); return;
+    }
+    const finishing = profile.finalization_timeout_seconds ?? 300;
+    if (!Number.isInteger(finishing) || finishing < 30 || finishing > 1800) {
+      toast.error("Таймаут завершения должен быть от 30 до 1800 секунд"); return;
+    }
+    const requiredNames = requiredEnvironment.split("\n").map((name) => name.trim()).filter(Boolean);
+    if (requiredNames.some((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))) {
+      toast.error("Укажите допустимые имена обязательных переменных"); return;
+    }
+    for (const [value, max] of [[profile.min_free_disk_mb ?? 0, 1048576], [profile.min_free_inodes ?? 0, 1000000000]]) {
+      if (!Number.isInteger(value) || value < 0 || value > max) {
+        toast.error("Некорректный порог свободного места или inodes"); return;
+      }
     }
     const estimate = profile.memory_reservation_mb ?? 256;
     if (!Number.isInteger(estimate) || estimate < 128 || estimate > 1048576) {
@@ -66,7 +81,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
       variables[line.slice(0, separator).trim()] = line.slice(separator + 1);
     }
     save.mutate({ test_profile: {
-      ...profile, environment: variables, failure_exit_codes: failureExitCodes,
+      ...profile, required_environment: requiredNames, environment: variables, failure_exit_codes: failureExitCodes,
       commands: Object.fromEntries(Object.entries(profile.commands).filter(([, value]) => value.trim())),
       compose_files: files.split("\n").map((value) => value.trim()).filter(Boolean),
       report_paths: reports.split("\n").map((value) => value.trim()).filter(Boolean),
@@ -130,6 +145,22 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
         placeholder={String(profile.timeout_seconds)} value={profile.preparation_timeout_seconds ?? ""}
         onChange={(e) => setProfile({ ...profile, preparation_timeout_seconds: e.target.value ? Number(e.target.value) : null })} />
       <p className="text-small text-text-3">Отдельный лимит для подготовки и сборки. По умолчанию равен таймауту команды.</p></div>
+    <div><Label htmlFor="check-finalization-timeout">Таймаут завершения, секунды</Label>
+      <Input id="check-finalization-timeout" type="number" min={30} max={1800}
+        value={profile.finalization_timeout_seconds ?? 300}
+        onChange={(e) => setProfile({ ...profile, finalization_timeout_seconds: Number(e.target.value) })} />
+      <p className="text-small text-text-3">Общий бюджет диагностики, отчётов и первичной очистки.</p></div>
+    <div><Label htmlFor="check-required-env">Обязательные переменные окружения</Label>
+      <Textarea id="check-required-env" value={requiredEnvironment}
+        onChange={(e) => setRequiredEnvironment(e.target.value)} />
+      <p className="text-small text-text-3">Только имена, каждое с новой строки. Проверяются до сборки.</p></div>
+    <div><Label htmlFor="check-free-disk">Минимум свободного места, МиБ</Label>
+      <Input id="check-free-disk" type="number" min={0} max={1048576} value={profile.min_free_disk_mb ?? 0}
+        onChange={(e) => setProfile({ ...profile, min_free_disk_mb: Number(e.target.value) })} /></div>
+    <div><Label htmlFor="check-free-inodes">Минимум свободных inodes</Label>
+      <Input id="check-free-inodes" type="number" min={0} max={1000000000} value={profile.min_free_inodes ?? 0}
+        onChange={(e) => setProfile({ ...profile, min_free_inodes: Number(e.target.value) })} />
+      <p className="text-small text-text-3">Нулевые пороги: проверяется только наличие свободных ресурсов.</p></div>
     <div><Label htmlFor="check-reports">Пути к отчётам</Label>
       <Textarea id="check-reports" value={reports} onChange={(e) => setReports(e.target.value)} />
       <p className="text-small text-text-3">Пути внутри репозитория. Отчёты сохранятся в файлах задачи.</p></div>
