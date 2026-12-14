@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useInvalidatingMutation } from "@/hooks/useInvalidatingMutation";
 import { api } from "@/lib/apiClient";
 import type { TestRun } from "@/lib/types";
@@ -18,9 +18,17 @@ export function useStartTestRun(taskId: string) {
   );
 }
 export function useTestRunAction(taskId: string) {
+  const queryClient = useQueryClient();
   return useInvalidatingMutation(
-    ({ runId, action }: { runId: string; action: "stop" | "cleanup" }) =>
-      api.post(`/tasks/${taskId}/test-runs/${runId}/${action}`), [testRunsKey(taskId)],
+    async ({ runId, action }: { runId: string; action: "stop" | "cleanup" }) => {
+      const run = await api.post<TestRun | undefined>(`/tasks/${taskId}/test-runs/${runId}/${action}`);
+      if (action === "stop" && run?.cancel_requested) {
+        queryClient.setQueryData<TestRun[]>(testRunsKey(taskId), (runs) =>
+          runs?.map((item) => item.id === runId
+            ? { ...item, cancel_requested: run.cancel_requested, status: run.status } : item));
+      }
+      return run;
+    }, [testRunsKey(taskId)],
   );
 }
 

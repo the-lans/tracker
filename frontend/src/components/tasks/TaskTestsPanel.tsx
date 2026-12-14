@@ -11,6 +11,11 @@ import { useStartTestRun, useTestRunAction, useTestRuns, useTestRun } from "@/ho
 import { formatDateTime, formatDuration } from "@/lib/utils";
 import { toastError } from "@/lib/errors";
 
+const FINALIZATION_PHASE_LABEL = {
+  diagnostics: "Сохраняем диагностику", reports: "Сохраняем отчёты",
+  cleanup: "Очищаем окружение", done: "Служебное завершение закончено",
+};
+
 export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: ReactNode }) {
   const { data: runs, isLoading, error } = useTestRuns(taskId);
   const { data: taskRepositories } = useTaskRepositories(taskId);
@@ -51,8 +56,9 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
             <StatusBadge status={run.status} labels={TEST_RUN_STATUS_LABEL} tones={TEST_RUN_STATUS_TONE} />
             <StatusBadge status={run.cleanup_status} labels={TEST_CLEANUP_STATUS_LABEL} tones={TEST_CLEANUP_STATUS_TONE} />
           </div>
-          {["queued", "awaiting_limit", "agent", "preparing", "running", "retrying"].includes(run.status) && <Button variant="secondary" disabled={action.isPending}
-            onClick={() => action.mutate({ runId: run.id, action: "stop" }, { onError: toastError("Не удалось остановить прогон") })}>Остановить</Button>}
+          {["queued", "awaiting_limit", "agent", "preparing", "running", "retrying"].includes(run.status) && <Button variant="secondary" disabled={action.isPending || run.cancel_requested}
+            onClick={() => action.mutate({ runId: run.id, action: "stop" }, { onError: toastError("Не удалось остановить прогон") })}>{run.cancel_requested || (action.isPending && action.variables?.runId === run.id && action.variables?.action === "stop")
+              ? "Останавливается…" : "Остановить"}</Button>}
           {run.cleanup_status === "failed" && <Button variant="secondary" disabled={action.isPending}
             onClick={() => action.mutate({ runId: run.id, action: "cleanup" }, { onError: toastError("Не удалось повторить очистку") })}>Повторить очистку</Button>}
         </div>
@@ -67,6 +73,14 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
             ? formatDuration((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000)
             : "—"}</dd></div>
         </dl>
+        {run.execution_result && <div className="min-w-0 break-words text-small">
+          <p role="status">{run.execution_result.command_started
+            ? run.execution_result.status === "passed" ? "Тесты прошли" : `Результат команды: ${TEST_RUN_STATUS_LABEL[run.execution_result.status] ?? run.execution_result.status}`
+            : "Команда тестов не запускалась"}
+            {` · ${FINALIZATION_PHASE_LABEL[run.execution_result.phase]}`}</p>
+          {run.execution_result.finalization_error && run.execution_result.finalization_error !== run.error
+            && <CompactDiagnostic role="alert" text={run.execution_result.finalization_error} />}
+        </div>}
         {run.termination_reason && <p className="break-words text-small text-text-3">
           {TEST_TERMINATION_REASON_LABEL[run.termination_reason] ?? run.termination_reason}
         </p>}

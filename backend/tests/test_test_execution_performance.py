@@ -66,9 +66,9 @@ def test_legacy_adapter_uses_files(tmp_path: Path, paths: list[str], expected: s
 
 
 def test_separate_time_budgets() -> None:
-    assert Profile(timeout_seconds=900).total_timeout_seconds == 1800
+    assert Profile(timeout_seconds=900).total_timeout_seconds == 2100
     assert (
-        Profile(timeout_seconds=900, preparation_timeout_seconds=120).total_timeout_seconds == 1020
+        Profile(timeout_seconds=900, preparation_timeout_seconds=120).total_timeout_seconds == 1320
     )
     with pytest.raises(ValueError):
         Profile(preparation_timeout_seconds=0)

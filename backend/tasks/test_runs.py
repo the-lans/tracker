@@ -24,6 +24,7 @@ async def _execute(run_id: uuid.UUID) -> None:
     if (
         run is not None
         and run.source == "ci-agent"
+        and not run.execution_result
         and not run.profile.get("infrastructure_attempts")
     ):
         deferred = await execute_ci_agent(run_id)

@@ -4,11 +4,13 @@
 
 import json
 import uuid
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from services.test_run_metrics import TestRunMonitor
+from services.test_run_metrics import PhaseResources, RunResources, TestRunMonitor
 
 
 def container(*, running: bool = True, oom: bool = False) -> dict[str, Any]:
@@ -396,3 +398,32 @@ def test_component_name_requires_own_pool_label(monkeypatch: pytest.MonkeyPatch)
     row = {**container(), "name": "/tracker-metrics-test-mysql", "pool": "other", "service": None}
     result = TestRunMonitor._container(row, {}, datetime.now(UTC))
     assert result.service == "Подготовка"
+
+
+class TestRestoredPhaseTime:
+    @pytest.mark.parametrize("closed", [False, True])
+    def test_accumulated_duration_is_preserved(
+        self, monkeypatch: pytest.MonkeyPatch, closed: bool
+    ) -> None:
+        clock = SimpleNamespace(value=1000.0)
+        monkeypatch.setattr("services.test_run_metrics.perf_counter", lambda: clock.value)
+
+        async def unused_docker(*args: str) -> str:
+            raise AssertionError("Docker не нужен для восстановления таймера")
+
+        monitor = TestRunMonitor(uuid.uuid4(), unused_docker, lambda value: value)
+        snapshot = RunResources(
+            phase="tests",
+            phases=[
+                PhaseResources(
+                    phase="tests",
+                    started_at=datetime.now(UTC),
+                    duration_seconds=1200,
+                    finished_at=datetime.now(UTC) if closed else None,
+                )
+            ],
+        )
+        monitor.restore_snapshot(snapshot)
+        clock.value += 2
+        result = monitor.final_snapshot()
+        assert result.phases[-1].duration_seconds == (1200 if closed else 1202)

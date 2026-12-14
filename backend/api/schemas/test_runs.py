@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field
 from services.ci_log_files import redact
 from services.test_profile_types import TestProfile as TestProfile
 from services.test_run_metrics import RunResources
+from services.test_run_results import ExecutionResult
 
 
 class DetectProfileRequest(BaseModel):
@@ -49,10 +50,12 @@ class TestRunResponse(BaseModel):
 
     source: str
     status: str
+    cancel_requested: bool = False
     cleanup_status: str
     cleanup_error: str | None
     exit_code: int | None
     resource_usage: RunResources | None = None
+    execution_result: ExecutionResult | None = None
     logs: str = ""
     error: str | None
     log_artifact: str | None = None

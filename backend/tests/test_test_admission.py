@@ -163,6 +163,7 @@ class TestAdmission:
             cancel_requested=False,
             profile={},
             resource_usage=None,
+            execution_result=None,
         )
         db = AsyncMock()
         db.get.return_value = run

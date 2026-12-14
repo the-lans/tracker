@@ -1,4 +1,6 @@
-"""Контракт тестового окружения, общий для API и исполнителя."""
+"""
+Контракт тестового окружения, общий для API и исполнителя.
+"""
 
 from __future__ import annotations
 
@@ -8,11 +10,20 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from services.test_run_results import (
+    FINALIZATION_TIMEOUT_SECONDS,
+    MAX_FINALIZATION_TIMEOUT_SECONDS,
+    MIN_FINALIZATION_TIMEOUT_SECONDS,
+)
+
 DEFAULT_TEST_TIMEOUT_SECONDS = 900
 MIN_TEST_TIMEOUT_SECONDS = 10
 MAX_TEST_TIMEOUT_SECONDS = 7200
 MIN_FAILURE_EXIT_CODE = 1
 MAX_FAILURE_EXIT_CODE = 124
+MAX_REQUIRED_ENVIRONMENT_NAMES = 100
+MAX_FREE_DISK_MB = 1_048_576
+MAX_FREE_INODES = 1_000_000_000
 _CHECK_NAME_PATTERN = r"[a-z][a-z0-9_-]{0,63}"
 
 
@@ -34,6 +45,16 @@ class TestProfile(BaseModel):
     preparation_timeout_seconds: int | None = Field(
         default=None, ge=MIN_TEST_TIMEOUT_SECONDS, le=MAX_TEST_TIMEOUT_SECONDS
     )
+    finalization_timeout_seconds: int = Field(
+        default=FINALIZATION_TIMEOUT_SECONDS,
+        ge=MIN_FINALIZATION_TIMEOUT_SECONDS,
+        le=MAX_FINALIZATION_TIMEOUT_SECONDS,
+    )
+    required_environment: list[str] = Field(
+        default_factory=list, max_length=MAX_REQUIRED_ENVIRONMENT_NAMES
+    )
+    min_free_disk_mb: int = Field(default=0, ge=0, le=MAX_FREE_DISK_MB)
+    min_free_inodes: int = Field(default=0, ge=0, le=MAX_FREE_INODES)
     report_paths: list[str] = Field(default_factory=list)
     pool_adapter: Literal["shop-service", "master-api", "generic"] | None = None
     shared_services: bool = True
@@ -41,7 +62,11 @@ class TestProfile(BaseModel):
 
     @property
     def total_timeout_seconds(self) -> int:
-        return self.timeout_seconds + (self.preparation_timeout_seconds or self.timeout_seconds)
+        return (
+            self.timeout_seconds
+            + (self.preparation_timeout_seconds or self.timeout_seconds)
+            + self.finalization_timeout_seconds
+        )
 
     @field_validator("compose_files", "report_paths")
     @classmethod
@@ -69,6 +94,13 @@ class TestProfile(BaseModel):
             if any(code < MIN_FAILURE_EXIT_CODE or code > MAX_FAILURE_EXIT_CODE for code in values):
                 raise ValueError("Коды провала проверки должны быть от 1 до 124")
         return codes
+
+    @field_validator("required_environment")
+    @classmethod
+    def required_names(cls, names: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names):
+            raise ValueError("Укажите допустимое имя обязательной переменной")
+        return list(dict.fromkeys(names))
 
     @field_validator("environment")
     @classmethod

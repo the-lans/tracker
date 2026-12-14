@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import sqlalchemy as sa
@@ -29,6 +29,7 @@ from services.ci_turn_gate import reservation_key, reservations
 from services.errors import ConflictError, ValidationError
 from services.test_profile import detect_directory
 from services.test_run_metrics import ContainerResources, RunResources, TestRunMonitor
+from tasks.test_runs import cleanup_test_run
 from tests.factories import make_task
 from tests.test_plan_mode import _non_closing_session_factory
 
@@ -108,7 +109,12 @@ class TestManualRuns:
             },
         )
         path = f"/tasks/{task.id}/test-runs/{created.json()['id']}"
-        assert (await authed_client.post(path + "/stop")).status_code == 200
+        assert created.json()["cancel_requested"] is False
+        stopped = await authed_client.post(path + "/stop")
+        assert stopped.status_code == 200 and stopped.json()["cancel_requested"] is True
+        repeated = await authed_client.post(path + "/stop")
+        assert repeated.status_code == 200 and repeated.json()["cancel_requested"] is True
+        assert (await authed_client.get(path)).json()["cancel_requested"] is True
         assert (await authed_client.post(path + "/cleanup")).status_code == 409
 
     async def test_foreign_task_hidden(
@@ -1445,6 +1451,118 @@ class TestMetricFailureIsolation:
         assert RunResources.model_validate(run.resource_usage).finalized
         cleanup.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        ("failure", "expected_status", "exit_code"),
+        [
+            (None, "passed", 0),
+            (test_runs.ComposeFailed(1, "assertion"), "failed", 1),
+            (test_runs.ComposeFailed(125, "executor error"), "ci_error", 125),
+            (test_runs.RunCancelled(), "cancelled", None),
+            (TimeoutError(), "timed_out", None),
+        ],
+    )
+    @pytest.mark.parametrize("slow_stop", [False, True])
+    async def test_lost_cancel_finalizes(
+        self,
+        *,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        failure: BaseException | None,
+        expected_status: str,
+        exit_code: int | None,
+        slow_stop: bool,
+    ) -> None:
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db=db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(test_runs, "run_directory", lambda *_: tmp_path)
+        monkeypatch.setattr("services.test_run_metrics.SAMPLING_STOP_TIMEOUT_SECONDS", 0.01)
+        started = asyncio.Event()
+        samples = 0
+
+        async def sample(monitor: TestRunMonitor) -> RunResources:
+            nonlocal samples
+            samples += 1
+            if samples == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    # Внешний вызов потерял отмену или задержал остановку.
+                    if slow_stop:
+                        await asyncio.Event().wait()
+            return monitor.snapshot.model_copy(deep=True)
+
+        async def command(*args: Any, **kwargs: Any) -> str:
+            await started.wait()
+            if failure is not None:
+                raise failure
+            # Поздняя остановка не должна затирать подтверждённый результат.
+            await test_runs.update_run(run.id, cancel_requested=True)
+            return "tests completed"
+
+        monkeypatch.setattr(test_runs, "prepare", AsyncMock())
+        monkeypatch.setattr(test_runs.ComposeExecutor, "command", command)
+        monkeypatch.setattr(TestRunMonitor, "sample", sample)
+        monkeypatch.setattr(TestRunMonitor, "_sample", AsyncMock())
+        monkeypatch.setattr(test_runs, "save_reports", AsyncMock(return_value=[]))
+        cleanup = AsyncMock()
+        monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
+        await asyncio.wait_for(test_runs.execute_run(run.id), 2)
+        await db_session.refresh(run)
+        assert (run.status, run.exit_code) == (expected_status, exit_code)
+        assert run.finished_at is not None
+        resources = RunResources.model_validate(run.resource_usage)
+        assert resources.finalized
+        assert bool(resources.collection_error) == slow_stop
+        assert all(phase.finished_at is not None for phase in resources.phases)
+        assert samples == 1
+        cleanup.assert_awaited_once()
+
+    @pytest.mark.parametrize("status", ["passed", "failed", "cancelled", "timed_out", "ci_error"])
+    async def test_late_heartbeat_preserves_result(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        status: str,
+    ) -> None:
+        task, repository = configured_task
+        run = await test_runs.create_run(
+            db=db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+        run.status = status
+        run.resource_usage = RunResources(finalized=True).model_dump(mode="json")
+        await db_session.commit()
+        monkeypatch.setattr(
+            test_runs, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        await test_runs.update_run(
+            run.id,
+            only_active=True,
+            heartbeat_at=datetime.now(UTC),
+            resource_usage=RunResources(finalized=False).model_dump(mode="json"),
+        )
+        await db_session.refresh(run)
+        assert run.status == status
+        assert RunResources.model_validate(run.resource_usage).finalized
+
     async def test_invalid_utf8_logs(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -1592,8 +1710,11 @@ class TestAdmissionCleanup:
         monkeypatch.setattr(
             test_runs, "save_reports", AsyncMock(side_effect=OSError("диск недоступен"))
         )
+        dispatch = Mock()
+        monkeypatch.setattr(cleanup_test_run, "apply_async", dispatch)
         held = pool.read_json(pool.root() / "tickets.json")[str(run.id)]
         assert await test_runs._execute_owned_attempt(run.id, admission=held)
+        dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)
         await db_session.refresh(run)
         assert run.termination_reason == "report_error" and run.cleanup_status == "failed"
         saved = pool.read_json(pool.root() / "tickets.json")[str(run.id)]

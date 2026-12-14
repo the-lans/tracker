@@ -110,3 +110,17 @@ test("неверный таймаут подготовки не отправля
   expect(api.mutations()).toHaveLength(0);
   expect(toasts.error).toHaveBeenCalledWith("Таймаут должен быть целым числом от 10 до 7200 секунд");
 });
+
+test("сохраняет бюджет завершения и многострочные обязательные переменные", async ({ api }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
+  const budget = screen.getByLabelText("Таймаут завершения, секунды");
+  await user.clear(budget);
+  await user.type(budget, "120");
+  await user.type(screen.getByLabelText("Обязательные переменные окружения"), "TOKEN{Enter}SECRET");
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual(expect.objectContaining({
+    method: "PATCH", body: { test_profile: expect.objectContaining({
+      finalization_timeout_seconds: 120, required_environment: ["TOKEN", "SECRET"],
+    }) },
+  })));
+});
