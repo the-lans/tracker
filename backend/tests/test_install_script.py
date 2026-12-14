@@ -85,6 +85,10 @@ _REDIS_PASSWORD = "redis-pass-from-env"
 
 _DOCKER_STUB = """#!/bin/sh
 echo "docker $*" >> "$STUB_LOG"
+if [ "$1 $2" = "compose build" ]; then
+  echo "build-mode bake=${COMPOSE_BAKE:-} parallel=${COMPOSE_PARALLEL_LIMIT:-}" >> "$STUB_LOG"
+  [ -f "$STUB_DIR/fail-build" ] && exit 1
+fi
 if [ "$1 $2" = "compose version" ] && [ -f "$STUB_DIR/no-compose" ]; then
   exit 1
 fi
@@ -786,6 +790,26 @@ class TestUpdate:
         _assert_in_order(calls, ["checkout --detach", "fetched" if resumed else "compose build"])
         previous_ref = install_dir / ".deploy" / "previous_ref"
         assert previous_ref.read_text().strip() == _PREVIOUS_SHA
+
+    def test_build_failure_unblocks(self, stubs: Path, install_dir: Path) -> None:
+        (stubs / "fail-build").touch()
+        result = _update(stubs, install_dir)
+        assert result.returncode != 0
+        assert "продолжает install.sh новой версии" in result.stdout
+        calls = _calls(stubs)
+        _assert_in_order(calls, ["redis-cli SET", "compose build", "redis-cli DEL"])
+        assert "redis-cli DEL maintenance:deploy" in calls[-1]
+        assert not any("alembic upgrade" in call for call in calls)
+
+    def test_serial_builds(self, stubs: Path, install_dir: Path) -> None:
+        result = _run_bash(
+            "export COMPOSE_BAKE=true COMPOSE_PARALLEL_LIMIT=8\n"
+            f'exec bash "{_INSTALL_SCRIPT}" --update',
+            stubs=stubs,
+            install_dir=install_dir,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "build-mode bake=false parallel=1" in _calls(stubs)
 
     def test_ref(self, stubs: Path, install_dir: Path) -> None:
         result = _update(stubs, install_dir, "--ref", "abc1234")

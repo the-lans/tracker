@@ -24,9 +24,11 @@ from db.models.enums import (
 )
 from db.models.pipelines import Node
 from db.models.prompts import TaskManualRequestQueue
+from db.models.tasks import Task
+from db.models.test_runs import TestRun as CheckRun
 from services.maintenance import MAINTENANCE_KEY, RECOVERY_KEY, mark_session_recovered
 from tasks import session_worker
-from tests.factories import make_node_log, make_task, make_user
+from tests.factories import make_node_log, make_repository, make_task, make_user
 from tests.test_plan_mode import _non_closing_session_factory
 
 _spec = importlib.util.spec_from_file_location(
@@ -162,6 +164,69 @@ class TestDeploymentState:
         state = await _deploy.deployment_state(db_session)
         assert state.blockers == 1
         assert not state.waiting
+
+
+class TestDeploymentWithChecks:
+    @pytest.fixture
+    async def check(self, db_session: AsyncSession) -> tuple[Task, CheckRun]:
+        owner = await make_user(db_session)
+        task = await make_task(db_session, created_by=owner.id, status=TaskStatus.PAUSED)
+        repository = await make_repository(db_session)
+        run = CheckRun(
+            task_id=task.id,
+            repository_id=repository.id,
+            repository_name=repository.name,
+            idempotency_key=uuid.uuid4(),
+            check="unit",
+            source="manual",
+            profile={},
+            status="queued",
+            cleanup_status="pending",
+            report_files=[],
+            logs="",
+        )
+        db_session.add(run)
+        await db_session.flush()
+        return task, run
+
+    @pytest.mark.parametrize(
+        "status", ["queued", "awaiting_limit", "agent", "preparing", "running", "retrying"]
+    )
+    @pytest.mark.parametrize("action", ["count", "stop"])
+    async def test_checks_do_not_block(
+        self,
+        *,
+        db_session: AsyncSession,
+        check: tuple[Task, CheckRun],
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        status: str,
+        action: str,
+    ) -> None:
+        task, run = check
+        run.status = status
+        await db_session.flush()
+        await redis_client.set(MAINTENANCE_KEY, "1", ex=60)
+        monkeypatch.setattr(
+            _deploy, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        docker, stop = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(_deploy, "run_docker", docker)
+        monkeypatch.setattr(_deploy, "stop_task_session_containers", stop)
+        await _deploy.main(action, ["old-session-worker"])
+        if action == "count":
+            assert capsys.readouterr().out.strip() == "0"
+            docker.assert_not_awaited()
+            stop.assert_not_awaited()
+        else:
+            docker.assert_awaited_once_with(
+                "stop", "--time", "10", "old-session-worker", check=True
+            )
+            stop.assert_awaited_once_with(task.id)
+        await db_session.refresh(run)
+        assert run.status == status and run.cleanup_status == "pending"
+        assert run.cancel_requested is False
 
 
 class TestSessionRecovery:

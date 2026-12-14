@@ -478,7 +478,7 @@ step_build_images() {
   log "Шаг 5/11: сборка образов сервисов стека (в том числе LLM-прокси), раннеров script-нод и сессии"
   # Все сервисы с build: у worker, beat, sftp и llm-gateway свои образы из
   # Dockerfile backend — сборка одного backend оставила бы их на старом коде.
-  ( cd "${INSTALL_DIR}" && docker compose build )
+  ( cd "${INSTALL_DIR}" && COMPOSE_BAKE=false COMPOSE_PARALLEL_LIMIT=1 docker compose build )
   # Раннеры не входят в docker-compose.yml — запускаются on-demand Celery
   # worker'ом через docker.sock (раздел 11.4, 19.3), а не как долгоживущий
   # сервис; имена образов обязаны совпадать с
@@ -1095,6 +1095,8 @@ run_update() {
     step_fetch_code
     _resume_with_fetched_script
   fi
+  # После exec новая оболочка должна владеть флагом до начала сборки.
+  _set_maintenance_flag
   step_install_deploy_runtime
   step_prepare_env_for_build
   step_build_images
