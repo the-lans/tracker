@@ -18,6 +18,7 @@ LOG_DIRECTORY = "test-logs"
 LOG_FILE_MODE = 0o600
 LOG_DIRECTORY_MODE = 0o700
 MIN_SECRET_LENGTH = 4
+TRUNCATION_LOOKAHEAD = len("...") - 1
 
 
 def log_relative(run_id: uuid.UUID) -> str:
@@ -65,10 +66,43 @@ def secret_values(environment: dict[str, str]) -> list[str]:
     return sorted(values, key=len, reverse=True)
 
 
-def redact(text: str, environment: dict[str, str]) -> str:
-    for value in secret_values(environment):
-        text = text.replace(value, "***")
+def truncated_secret_spans(text: str, secrets: list[str]) -> list[tuple[int, int]]:
+    """
+    Находит префиксы секретов, сокращённые pytest перед многоточием.
+    """
+    replacements: list[tuple[int, int]] = []
+    covered_until = 0
+    for marker in re.finditer(r"\.\.\.|…", text):
+        end = marker.start()
+        for secret in secrets:
+            if len(secret) <= MIN_SECRET_LENGTH:
+                continue
+            start = text.find(
+                secret[:MIN_SECRET_LENGTH], max(covered_until, end - len(secret) + 1), end
+            )
+            while start != -1:
+                prefix = text[start:end]
+                if len(prefix) >= MIN_SECRET_LENGTH and secret.startswith(prefix):
+                    replacements.append((start, end))
+                    covered_until = marker.end()
+                    break
+                start = text.find(secret[:MIN_SECRET_LENGTH], start + 1, end)
+            if start != -1:
+                break
+    return replacements
+
+
+def redact_truncated(text: str, secrets: list[str]) -> str:
+    for start, end in reversed(truncated_secret_spans(text, secrets)):
+        text = text[:start] + "***" + text[end:]
     return text
+
+
+def redact(text: str, environment: dict[str, str]) -> str:
+    secrets = secret_values(environment)
+    for value in secrets:
+        text = text.replace(value, "***")
+    return redact_truncated(text, secrets)
 
 
 class LogWriter:
@@ -80,25 +114,33 @@ class LogWriter:
         self.file = open_log(task_code, run_id, write=True)
         self.secrets = secret_values(environment)
         self.pattern = re.compile("|".join(map(re.escape, self.secrets))) if self.secrets else None
-        self.hold = max(map(len, self.secrets), default=1) - 1
+        # Держим также три символа многоточия, чтобы не выпустить усечённый секрет.
+        self.hold = max(map(len, self.secrets)) + TRUNCATION_LOOKAHEAD if self.secrets else 0
         self.pending = ""
 
     def write(self, text: str, *, final: bool = False) -> str:
         self.pending += text
         cut = len(self.pending) if final else max(0, len(self.pending) - self.hold)
+        spans = (
+            [(match.start(), match.end()) for match in self.pattern.finditer(self.pending)]
+            if self.pattern
+            else []
+        )
+        spans.extend(truncated_secret_spans(self.pending, self.secrets))
+        # Не меняем удерживаемый сырой хвост: короткий секрет может быть началом длинного.
         position = 0
         parts: list[str] = []
-        if self.pattern:
-            for match in self.pattern.finditer(self.pending):
-                if match.start() >= cut:
-                    break
-                parts.extend((self.pending[position : match.start()], "***"))
-                position = match.end()
-        # Полное совпадение можно обработать за границей cut; сырой остаток <= hold.
+        for start, end in sorted(spans):
+            if start >= cut:
+                break
+            if end <= position:
+                continue
+            if start >= position:
+                parts.extend((self.pending[position:start], "***"))
+            position = end
         parts.append(self.pending[position:cut])
-        consumed = max(position, cut)
         safe = "".join(parts)
-        self.pending = self.pending[consumed:]
+        self.pending = self.pending[max(position, cut) :]
         self.file.write(safe.encode("utf-8"))
         self.file.flush()
         return safe
