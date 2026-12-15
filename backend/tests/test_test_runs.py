@@ -9,7 +9,7 @@ import json
 import threading
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -25,10 +25,13 @@ from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
 from services import session_test_environment, test_admission, test_agent, test_runs
+from services import test_service_pool as pool
 from services.ci_turn_gate import reservation_key, reservations
+from services.distributed_lock import lock_key
 from services.errors import ConflictError, ValidationError
 from services.test_profile import detect_directory
 from services.test_run_metrics import ContainerResources, RunResources, TestRunMonitor
+from tasks import test_runs as jobs
 from tasks.test_runs import cleanup_test_run
 from tests.factories import make_task
 from tests.test_plan_mode import _non_closing_session_factory
@@ -735,9 +738,16 @@ class TestCiSessionAccount:
             ),
         )
 
-    @pytest.mark.parametrize("final_status", ["passed", "failed", "ci_error"])
-    @pytest.mark.parametrize("summary_fails", [False, True, "cancel"])
-    @pytest.mark.parametrize("wait_for_limit", [False, True])
+    @pytest.mark.parametrize(
+        "final_status,summary_fails,wait_for_limit",
+        [
+            (status, summary, wait)
+            for status in ("passed", "failed", "ci_error")
+            for summary in (False, True, "cancel")
+            for wait in (False, True)
+        ]
+        + [("queued", False, False)],
+    )
     async def test_route_is_pinned_until_session_disconnect(
         self,
         *,
@@ -803,10 +813,17 @@ class TestCiSessionAccount:
 
         async def execute(run_id: uuid.UUID) -> None:
             await test_runs.update_run(run_id, status=final_status)
+            if final_status == "queued":
+                await test_runs.update_run(run_id, cleanup_status="done")
 
-        async def cleanup(run_id: uuid.UUID) -> None:
+        async def cleanup(run_id: uuid.UUID, *, reschedule_retries: bool = True) -> None:
             await db_session.refresh(run)
             assert disconnected, run.error
+            assert reschedule_retries == (final_status != "queued")
+            if final_status == "queued":
+                assert (
+                    run.cleanup_status == "pending"
+                )  # Прежнее done больше не подтверждает очистку.
             await test_runs.update_run(run_id, cleanup_status="done")
 
         class Client:
@@ -902,7 +919,10 @@ class TestCiSessionAccount:
         await db_session.refresh(run)
         assert run.status == final_status
         assert bool(run.summary_error) == bool(summary_fails)
-        assert bool(run.summary) != bool(summary_fails)
+        assert bool(run.summary) == (not summary_fails and final_status != "queued")
+        if final_status == "queued":
+            assert run.profile["ci_agent_execution_requested"]
+            assert run.termination_reason == "resource_wait"
         assert run.cleanup_status == "done"
 
     async def test_cancel_while_waiting_does_not_start_session(
@@ -1823,7 +1843,298 @@ class TestAdmissionDeferralRace:
         assert run.status == ("queued" if initial_status == "agent" else initial_status)
         assert run.resource_usage and run.resource_usage["wait_reason"] == "Ожидание памяти"
         assert run.finished_at is None
-        dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)
+        dispatch.assert_not_called()  # Повтор публикуется внешней Celery-задачей.
+
+    @pytest.mark.parametrize("requested", [False, True])
+    async def test_single_redelivery(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        requested: bool,
+    ) -> None:
+
+        run = waiting_run
+        run.status = "queued"
+        run.source = "ci-agent"
+        run.profile = {**run.profile, "ci_agent_execution_requested": requested}
+        await db_session.commit()
+        monkeypatch.setattr(jobs, "async_session_factory", _non_closing_session_factory(db_session))
+        monkeypatch.setattr(test_admission, "queue_predecessor", AsyncMock(return_value=None))
+        agent = AsyncMock(return_value=True)
+        command = AsyncMock()
+        monkeypatch.setattr(jobs, "execute_ci_agent", agent)
+        monkeypatch.setattr(jobs, "execute_run", command)
+        dispatch = Mock()
+        monkeypatch.setattr(jobs.execute_test_run, "apply_async", dispatch)
+        await jobs._execute(run.id)
+        assert agent.await_count == (0 if requested else 1)
+        assert command.await_count == (1 if requested else 0)
+        dispatch.assert_called_once()
+
+    @pytest.mark.parametrize("cleanup_status", ["failed", "running"])
+    async def test_cleanup_guard(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        cleanup_status: str,
+    ) -> None:
+
+        run = waiting_run
+        run.status = "queued"
+        run.cleanup_status = cleanup_status
+        run.source = "ci-agent"
+        run.profile = {**run.profile, "ci_agent_execution_requested": True}
+        await db_session.commit()
+        monkeypatch.setattr(jobs, "async_session_factory", _non_closing_session_factory(db_session))
+        agent, command, dispatch = AsyncMock(), AsyncMock(), Mock()
+        monkeypatch.setattr(jobs, "execute_ci_agent", agent)
+        monkeypatch.setattr(jobs, "execute_run", command)
+        monkeypatch.setattr(jobs.execute_test_run, "apply_async", dispatch)
+        await jobs._execute(run.id)
+        agent.assert_not_awaited()
+        command.assert_not_awaited()
+        dispatch.assert_not_called()
+
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_ticket_cleanup(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        fails: bool,
+    ) -> None:
+
+        run = waiting_run
+        run.status = "queued"
+        run.source = "ci-agent"
+        run.termination_reason = "resource_wait"
+        await db_session.commit()
+        pool.write_json(
+            pool.root() / "tickets.json",
+            {
+                str(run.id): {"slot": 0, "memory": 512 * 1024 * 1024, "kind": "agent"},
+            },
+        )
+        monkeypatch.setattr(test_runs, "docker_command", AsyncMock(return_value=""))
+        monkeypatch.setattr(
+            pool,
+            "cleanup",
+            AsyncMock(
+                side_effect=RuntimeError("очистка не подтверждена") if fails else None,
+            ),
+        )
+        if fails:
+            with pytest.raises(RuntimeError, match="очистка не подтверждена"):
+                await test_runs.cleanup_run(run.id, reschedule_retries=False)
+        else:
+            await test_runs.cleanup_run(run.id, reschedule_retries=False)
+        await db_session.refresh(run)
+        assert run.status == "queued"
+        assert run.cleanup_status == ("failed" if fails else "done")
+        assert (str(run.id) in pool.read_json(pool.root() / "tickets.json")) == fails
+
+    async def test_resume_finalization(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+
+        run = waiting_run
+        run.status = "ci_error"
+        run.cleanup_status = "failed"
+        run.execution_result = {"phase": "reports"}
+        await db_session.commit()
+        monkeypatch.setattr(jobs, "async_session_factory", _non_closing_session_factory(db_session))
+        command = AsyncMock()
+        monkeypatch.setattr(jobs, "execute_run", command)
+        await jobs._execute(run.id)
+        command.assert_awaited_once_with(run.id)
+
+    @pytest.mark.parametrize("cleanup_status", ["pending", "running", "failed"])
+    @pytest.mark.parametrize("cancelled", [False, True])
+    async def test_cleanup_recovery(
+        self,
+        *,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        cleanup_status: str,
+        cancelled: bool,
+    ) -> None:
+
+        run = waiting_run
+        run.status = "queued"
+        run.termination_reason = "resource_wait"
+        run.cancel_requested = cancelled
+        run.cleanup_status = cleanup_status
+        await db_session.commit()
+        monkeypatch.setattr(
+            jobs, "async_session_factory", getattr(test_runs, "async_session_factory")
+        )
+        command, agent = AsyncMock(), AsyncMock()
+        cleanup_dispatch, execute_dispatch = Mock(), Mock()
+        monkeypatch.setattr(jobs, "execute_run", command)
+        monkeypatch.setattr(jobs, "execute_ci_agent", agent)
+        monkeypatch.setattr(jobs.cleanup_test_run, "apply_async", cleanup_dispatch)
+        monkeypatch.setattr(jobs.execute_test_run, "delay", execute_dispatch)
+        await jobs._execute(run.id)
+        cleanup_dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)
+        command.assert_not_awaited()
+        agent.assert_not_awaited()
+
+        async def cleanup(identity: uuid.UUID) -> None:
+            assert identity == run.id
+            await test_runs.update_run(identity, cleanup_status="done")
+
+        monkeypatch.setattr(jobs, "cleanup_run", cleanup)
+        await jobs._cleanup_and_resume(run.id)
+        execute_dispatch.assert_called_once_with(str(run.id))
+
+    async def test_busy_cleanup(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+
+        run = waiting_run
+        run.status = "queued"
+        run.cleanup_status = "pending"
+        await db_session.commit()
+        monkeypatch.setattr(
+            jobs, "async_session_factory", getattr(test_runs, "async_session_factory")
+        )
+
+        await redis_client.set(lock_key(run.id, "test-cleanup"), "previous-owner", ex=60)
+        dispatch = Mock()
+        monkeypatch.setattr(jobs.execute_test_run, "delay", dispatch)
+        with pytest.raises(RuntimeError, match="не подтверждена"):
+            await jobs._cleanup_and_resume(run.id)
+        dispatch.assert_not_called()
+
+    @pytest.mark.parametrize("status", ["queued", "preparing", "passed"])
+    async def test_priority_update(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        status: str,
+    ) -> None:
+        run = waiting_run
+        run.status = status
+        run.resource_usage = {"finalized": True, "diagnosis": {"category": "passed"}}
+        await db_session.commit()
+        changed = await test_runs.defer_for_predecessor(run.id, "Ожидание более раннего прогона")
+        await db_session.refresh(run)
+        assert changed == (status == "queued")
+        assert run.resource_usage["finalized"]
+        assert run.resource_usage["diagnosis"]["category"] == "passed"
+        assert ("wait_reason" in run.resource_usage) == (status == "queued")
+
+    async def test_priority_race(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+
+        run = waiting_run
+        run.status = "queued"
+        await db_session.commit()
+        monkeypatch.setattr(
+            jobs, "async_session_factory", getattr(test_runs, "async_session_factory")
+        )
+
+        async def predecessor(*args: Any) -> str:
+            await test_runs.update_run(run.id, status="passed", resource_usage={"finalized": True})
+            return "Ожидание более раннего прогона"
+
+        monkeypatch.setattr(test_admission, "queue_predecessor", predecessor)
+        dispatch = Mock()
+        monkeypatch.setattr(jobs.execute_test_run, "apply_async", dispatch)
+        await jobs._execute(run.id)
+        await db_session.refresh(run)
+        assert run.status == "passed" and run.resource_usage == {"finalized": True}
+        dispatch.assert_not_called()
+
+    async def test_periodic_cleanup(
+        self,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+
+        run = waiting_run
+        run.status = "queued"
+        run.termination_reason = "resource_wait"
+        run.cleanup_status = "failed"
+        await db_session.commit()
+        monkeypatch.setattr(test_runs, "docker_command", AsyncMock(return_value=""))
+        cleanup_dispatch, execute_dispatch = Mock(), Mock()
+        monkeypatch.setattr(jobs.cleanup_test_run, "delay", cleanup_dispatch)
+        monkeypatch.setattr(jobs.execute_test_run, "delay", execute_dispatch)
+        await test_runs.recover_runs()
+        cleanup_dispatch.assert_called_once_with(str(run.id))
+        execute_dispatch.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "impossible,cancelled", [(False, False), (True, False), (False, True), ("shared", False)]
+    )
+    async def test_waiter_priority(
+        self,
+        *,
+        waiting_run: TestRun,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        impossible: bool | str,
+        cancelled: bool,
+    ) -> None:
+
+        old = waiting_run
+        old.status = "queued"
+        old.resource_usage = {"wait_reason": "Ожидание памяти"}
+        old.cancel_requested = cancelled
+        old.profile = {
+            "memory_reservation_mb": 2400
+            if impossible == "shared"
+            else 5000
+            if impossible
+            else 512,
+            "shared_services": False,
+        }
+        old.created_at = datetime.now(UTC) - timedelta(minutes=5)
+        new = TestRun(
+            task_id=old.task_id,
+            repository_id=old.repository_id,
+            repository_name=old.repository_name,
+            source="manual",
+            check="unit",
+            idempotency_key=uuid.uuid4(),
+            profile={},
+            status="queued",
+            logs="",
+        )
+        db_session.add(new)
+        await db_session.commit()
+        monkeypatch.setattr(
+            test_admission, "async_session_factory", _non_closing_session_factory(db_session)
+        )
+        monkeypatch.setattr(
+            test_admission, "policy", AsyncMock(return_value=test_admission.Policy())
+        )
+        monkeypatch.setattr(
+            test_admission,
+            "usage",
+            AsyncMock(return_value=((950 if impossible == "shared" else 500) * 1024 * 1024, {})),
+        )
+        reason = await test_admission.queue_predecessor(new, AsyncMock())
+        assert bool(reason) == (not impossible and not cancelled)
+        if reason:
+            assert str(old.id) in reason
 
 
 @pytest.mark.parametrize("stage", ["preparation", "tests", "passed"])

@@ -17,6 +17,7 @@ from services import session_test_environment_worker as worker
 from services import test_admission as admission
 from services import test_agent, test_runs
 from services import test_service_pool as pool
+from services.test_container_memory import MemorySnapshotError
 from services.test_resources import MIB
 from tasks.test_runs import execute_test_run
 
@@ -177,10 +178,7 @@ class TestAdmission:
         monkeypatch.setattr(execute_test_run, "apply_async", dispatch)
         assert await test_runs._execute_attempt(run.id) is (None if changed else False)
         defer.assert_awaited_once_with(run, "Ожидание памяти", {})
-        if changed:
-            dispatch.assert_called_once_with(args=[str(run.id)], countdown=5)
-        else:
-            dispatch.assert_not_called()
+        dispatch.assert_not_called()  # Повтором владеет внешняя Celery-задача.
 
     async def test_confirmed_cleanup(
         self, isolated: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -513,8 +511,9 @@ class TestSoftAdmission:
         assert str(run) in pool.read_json(pool.root() / "tickets.json")
         assert ticket["memory"] == 128 * MIB
 
+    @pytest.mark.parametrize("include_agents", [False, True])
     async def test_worker_actual_memory_is_not_counted_twice(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_agents: bool
     ) -> None:
         from services.test_container_memory import MemoryUsage, TestContainerMemory
 
@@ -527,11 +526,12 @@ class TestSoftAdmission:
                     TestContainerMemory("w", "worker", "worker", MemoryUsage(400 * MIB, 100 * MIB)),
                     TestContainerMemory("p", "pool", "pool", MemoryUsage(50 * MIB, 0)),
                     TestContainerMemory("a", "app", "application", MemoryUsage(60 * MIB, 20 * MIB)),
+                    TestContainerMemory("c", "agent", "agent", MemoryUsage(150 * MIB, 50 * MIB)),
                 ]
             ),
         )
-        shared, runs = await admission.usage(AsyncMock())
-        assert shared + admission.CONTROLLER_RESERVE == 550 * MIB
+        shared, runs = await admission.usage(AsyncMock(), include_agents=include_agents)
+        assert shared + admission.CONTROLLER_RESERVE == (550 + (200 if include_agents else 0)) * MIB
         assert runs == {"app": 80 * MIB}
 
 
@@ -780,3 +780,92 @@ async def test_late_adapter_reserves_pool_before_provision(
         await admission.reserve_pool(AsyncMock(), run, ["postgres", "mysql", "redis"])
     saved = pool.read_json(pool.root() / "tickets.json")[str(run)]
     assert saved["pool_roles"] == ["postgres", "mysql", "redis"]
+
+
+class TestAgentDeadlock:
+    async def test_agent_reservation(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(500 * MIB, {})))
+        profile = {
+            "_agent": True,
+            "memory_history": {"estimates": {"build": {"memory": 1000 * MIB, "source": "history"}}},
+        }
+        runs = [uuid.uuid4() for _ in range(3)]
+        admitted = []
+        for run in runs:
+            ticket, _ = await admission.acquire(
+                AsyncMock(), run, profile, build=True, limits=admission.Policy()
+            )
+            if ticket:
+                admitted.append(run)
+        assert len(admitted) == 1
+        # Допущенный агент способен передать слот исполнителю, а не ждать двух других.
+        handed, reason = await admission.acquire(
+            AsyncMock(),
+            admitted[0],
+            {k: v for k, v in profile.items() if k != "_agent"},
+            build=True,
+            limits=admission.Policy(),
+        )
+        assert handed and reason is None and handed["kind"] == "run"
+        assert handed["memory"] == 1000 * MIB
+
+    async def test_prepare_before_admission(
+        self, isolated: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        run = SimpleNamespace(
+            id=uuid.uuid4(), task_id=uuid.uuid4(), profile={}, resource_usage=None, check="unit"
+        )
+        db = AsyncMock()
+        db.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: run)
+        db.get.return_value = SimpleNamespace(code="RR-123", created_by=uuid.uuid4())
+        context = AsyncMock()
+        context.__aenter__.return_value = db
+        monkeypatch.setattr(test_agent, "async_session_factory", lambda: context)
+        monkeypatch.setattr(test_agent, "cancelled", AsyncMock(return_value=False))
+        monkeypatch.setattr(test_agent, "session_config_dir", lambda _: tmp_path)
+        monkeypatch.setattr(test_agent, "update_run", AsyncMock())
+
+        async def prepare(value: object) -> None:
+            assert value is run
+            run.profile = {"memory_history": {"estimates": {"build": {"memory": 1000 * MIB}}}}
+
+        async def acquire(*args: object, **kwargs: object) -> tuple[None, str]:
+            assert run.profile["memory_history"]["estimates"]["build"]["memory"] == 1000 * MIB
+            return None, "Ожидание памяти"
+
+        monkeypatch.setattr(test_agent, "prepare_admission_profile", prepare)
+        monkeypatch.setattr(admission, "acquire", acquire)
+        route = AsyncMock()
+        monkeypatch.setattr(test_agent, "ci_agent_route", route)
+        assert await test_agent._execute_owned_ci_agent(run.id)
+        route.assert_not_awaited()
+
+
+class TestSnapshotDiagnostics:
+    @pytest.mark.parametrize("trusted", [False, True])
+    async def test_safe_reason(
+        self,
+        isolated: None,
+        monkeypatch: pytest.MonkeyPatch,
+        trusted: bool,
+    ) -> None:
+
+        error = (
+            MemorySnapshotError("Контейнеры изменились во время замера памяти")
+            if trusted
+            else RuntimeError("credentials=secret")
+        )
+        monkeypatch.setattr(admission, "usage", AsyncMock(side_effect=error))
+        diagnostics: dict[str, object] = {}
+        ticket, reason = await admission.acquire(
+            AsyncMock(),
+            uuid.uuid4(),
+            {},
+            build=False,
+            limits=admission.Policy(),
+            diagnostics=diagnostics,
+        )
+        assert ticket is None and reason and "secret" not in reason
+        assert "secret" not in str(diagnostics)
+        assert "snapshot_error" in diagnostics
+        assert ("Контейнеры изменились" in reason) == trusted

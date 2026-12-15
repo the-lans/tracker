@@ -20,6 +20,7 @@ from db.models.tasks import Task
 from services import test_admission, test_runs
 from services.test_run_metrics import TestRunMonitor
 from services.test_run_recovery import transient_infrastructure_error
+from tasks import test_runs as test_jobs
 from tests.test_plan_mode import _non_closing_session_factory
 from tests.test_test_runs import configured_task as configured_task
 
@@ -460,7 +461,11 @@ async def test_resource_wait_never_publishes_false_terminal_result(
 
     monkeypatch.setattr(test_runs, "update_run", update)
     monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
-    await test_runs.execute_run(run.id)
+    monkeypatch.setattr(
+        test_jobs, "async_session_factory", _non_closing_session_factory(db_session)
+    )
+    monkeypatch.setattr(test_admission, "queue_predecessor", AsyncMock(return_value=None))
+    await test_jobs._execute(run.id)
     await db_session.refresh(run)
     assert run.status == "queued"
     assert "ci_error" not in statuses and "failed" not in statuses

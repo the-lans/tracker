@@ -139,17 +139,44 @@ class TestRepositoryOperations:
         assert run("git", "rev-parse", "HEAD", cwd=path).strip() == head
         assert run("git", "branch", "--show-current", cwd=path).strip() == binding.branch_name
         assert not (path / "integration.txt").exists()
-        with pytest.raises(ValidationError, match="Принудительная"):
+        # Без lease переписывать историю другой ветки по-прежнему нельзя.
+        with pytest.raises(git_ops.GitOperationError):
+            await operation("push", git_workspace, expected_sha=head, target_branch=branch)
+        assert run("git", "rev-parse", f"refs/heads/{branch}", cwd=origin).strip() == sha
+        rewritten = await operation(
+            "push",
+            git_workspace,
+            expected_sha=head,
+            target_branch=branch,
+            expected_remote_sha=sha,
+        )
+        assert rewritten["remote_sha"] == head
+        # Даже fast-forward не должен пройти с устаревшим lease.
+        with pytest.raises(git_ops.GitOperationError):
+            await operation(
+                "push",
+                git_workspace,
+                expected_sha=sha,
+                target_branch=branch,
+                expected_remote_sha=sha,
+            )
+        assert run("git", "rev-parse", f"refs/heads/{branch}", cwd=origin).strip() == head
+
+    @pytest.mark.parametrize("previous", ["short", "-bad", "*", "a" * 39, "a" * 41])
+    async def test_invalid_other_lease(
+        self,
+        git_workspace: WorkspaceValues,
+        previous: str,
+    ) -> None:
+        head = run("git", "rev-parse", "HEAD", cwd=git_workspace[3]).strip()
+        with pytest.raises(ValidationError, match="полный ожидаемый SHA"):
             await operation(
                 "push",
                 git_workspace,
                 expected_sha=head,
-                target_branch=branch,
-                expected_remote_sha=sha,
+                target_branch="dev",
+                expected_remote_sha=previous,
             )
-        with pytest.raises(git_ops.GitOperationError):
-            await operation("push", git_workspace, expected_sha=head, target_branch=branch)
-        assert run("git", "rev-parse", f"refs/heads/{branch}", cwd=origin).strip() == sha
 
     @pytest.mark.parametrize("packed", [False, True])
     async def test_fetch_removes_deleted_target(

@@ -256,8 +256,10 @@ heartbeat при живом владельце не разрешает восс�
 Git MCP `fetch` и `push` принимают необязательный `target_branch`. Для `dev`,
 release и веток других задач можно публиковать SHA локального коммита, включая
 коммит связанного worktree, без переключения checkout задачи. Используются
-сохранённые credentials воркера и права Git-сервера, только обычный push.
-Параметр `expected_remote_sha` для другой ветки запрещён. Без `target_branch`
+сохранённые credentials воркера и права Git-сервера. По умолчанию применяется
+обычный push. Явный полный `expected_remote_sha` из предыдущего fetch включает
+force-with-lease для любой целевой ветки; устаревший SHA отклоняется сервером.
+Безусловный force недоступен. Без `target_branch`
 сохраняются проверки HEAD, чистоты и актуальности базы ветки задачи.
 `ensure_merge_request` принимает `source_branch`/`target_branch` и проверяет
 ожидаемый удалённый SHA. Локальные commit/merge/rebase/worktree выполняются

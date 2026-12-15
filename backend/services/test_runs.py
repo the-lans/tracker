@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1633,12 +1633,18 @@ async def _defer_for_resources(
     run: TestRun, reason: str | None, admission_details: dict[str, Any]
 ) -> bool:
     """Не возвращаем в очередь прогон, завершённый родительской SDK-сессией."""
+    if getattr(run, "created_at", None):
+        admission_details["queue_age_seconds"] = max(
+            0, int((datetime.now(UTC) - run.created_at).total_seconds())
+        )
     async with async_session_factory() as db:
         changed = await db.scalar(
             sa.update(TestRun)
             .where(TestRun.id == run.id, TestRun.status == run.status)
             .values(
                 heartbeat_at=datetime.now(UTC),
+                next_attempt_at=datetime.now(UTC)
+                + timedelta(seconds=test_admission.RESOURCE_RETRY_SECONDS),
                 status="queued" if run.status == "agent" else run.status,
                 resource_usage={
                     **(run.resource_usage or {}),
@@ -1651,6 +1657,39 @@ async def _defer_for_resources(
         )
         await db.commit()
     return changed is not None
+
+
+async def defer_for_predecessor(run_id: uuid.UUID, reason: str) -> bool:
+    """
+    Не затираем результат или свежие метрики конкурентного исполнителя.
+    """
+    async with async_session_factory() as db:
+        identity = await db.scalar(
+            sa.update(TestRun)
+            .where(
+                TestRun.id == run_id,
+                TestRun.status == "queued",
+                TestRun.cancel_requested.is_(False),
+            )
+            .values(
+                resource_usage=sa.func.coalesce(TestRun.resource_usage, sa.cast({}, JSONB)).op(
+                    "||"
+                )(sa.cast({"wait_reason": reason}, JSONB))
+            )
+            .returning(TestRun.id)
+        )
+        await db.commit()
+    return identity is not None
+
+
+async def prepare_admission_profile(run: TestRun) -> None:
+    """
+    Единая оценка следующего шага до допуска агента или исполнителя.
+    """
+    if getattr(run, "repository_id", None):
+        history = await test_memory_history.prepare(run)
+        run.profile = {**run.profile, "memory_history": history}
+        await update_run(run.id, profile=run.profile)
 
 
 async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
@@ -1667,10 +1706,7 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
             return False
         if run.cancel_requested:
             return await _execute_owned_attempt(run_id)
-        if getattr(run, "repository_id", None):
-            history = await test_memory_history.prepare(run)
-            run.profile = {**run.profile, "memory_history": history}
-            await update_run(run_id, profile=run.profile)
+        await prepare_admission_profile(run)
         admission_details: dict[str, Any] = {}
         ticket, reason = await test_admission.acquire(
             docker_command,
@@ -1689,9 +1725,6 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
                     reason=reason,
                     estimates=run.profile.get("memory_history", {}).get("estimates", {}),
                 )
-            from tasks.test_runs import execute_test_run
-
-            execute_test_run.apply_async(args=[str(run_id)], countdown=5)
             return None
         return await _execute_owned_attempt(run_id, admission=ticket)
 
@@ -2281,14 +2314,12 @@ async def _execute_owned_attempt(
             await update_run(
                 run_id,
                 status="queued",
-                next_attempt_at=datetime.now(UTC) + timedelta(seconds=5),
+                next_attempt_at=datetime.now(UTC)
+                + timedelta(seconds=test_admission.RESOURCE_RETRY_SECONDS),
                 finished_at=None,
                 resource_usage={"wait_reason": error},
                 error=None,
             )
-            from tasks.test_runs import execute_test_run
-
-            execute_test_run.apply_async(args=[str(run_id)], countdown=5)
             return None
         # Не публикуем временную нехватку ресурсов как провал проверки.
         # Терминальная ошибка нужна только если подтверждённая очистка не удалась.
@@ -2504,7 +2535,10 @@ async def recover_runs() -> None:
             )
     for run in runs:
         if run.status == "queued":
-            execute_test_run.delay(str(run.id))
+            if run.termination_reason == "resource_wait" and run.cleanup_status != "done":
+                cleanup_test_run.delay(str(run.id))
+            else:
+                execute_test_run.delay(str(run.id))
         elif run.status == "retrying":
             if run.cancel_requested or (
                 (run.next_attempt_at is None or run.next_attempt_at <= datetime.now(UTC))
