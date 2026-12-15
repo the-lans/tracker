@@ -18,6 +18,7 @@ class TestRun(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __table_args__ = (
         sa.UniqueConstraint("task_id", "idempotency_key"),
         sa.Index("ix_test_runs_status", "status", "cleanup_status"),
+        sa.Index("ix_test_runs_queue_order", "status", "created_at", "id"),
     )
     __test__ = False
 

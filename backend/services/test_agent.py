@@ -82,7 +82,7 @@ from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import task_repos_path
 from services.test_command_checks import CommandCheckRequest, create_command_run
 from services.test_profile_types import TestExecutionProfile
-from services.test_resources import MIB, TestResourceBudget
+from services.test_resources import TestResourceBudget
 from services.test_run_lock import execution_lock
 from services.test_run_output import (
     MCP_RESPONSE_BYTES,
@@ -101,13 +101,14 @@ from services.test_runs import (
     create_run,
     docker_command,
     execute_run,
+    prepare_admission_profile,
     update_run,
 )
 
 logger = get_logger("test_agent")
 
 CI_AGENT_ERROR_BYTES = 1024
-CI_AGENT_MEMORY_LIMIT = 512 * MIB
+CI_AGENT_MEMORY_LIMIT = test_admission.AGENT_STARTUP_MEMORY
 CI_AGENT_BUDGET_DIVISOR = 2
 CI_AGENT_MAX_TURNS = 4
 CI_AGENT_HEARTBEAT_SECONDS = 5
@@ -635,18 +636,30 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
                     return
 
     try:
+        await prepare_admission_profile(run)
+        admission_details: dict[str, Any] = {}
         ticket, wait_reason = await test_admission.acquire(
             docker_command,
             run_id,
             {**run.profile, "_check": run.check, "_agent": True},
             build=not bool(run.profile.get("runner_image")),
+            diagnostics=admission_details,
         )
         if ticket is None:
+            if getattr(run, "created_at", None):
+                admission_details["queue_age_seconds"] = max(
+                    0, int((datetime.now(UTC) - run.created_at).total_seconds())
+                )
             await update_run(
                 run_id,
                 status="queued",
-                next_attempt_at=datetime.now(UTC) + timedelta(seconds=5),
-                resource_usage={**(run.resource_usage or {}), "wait_reason": wait_reason},
+                next_attempt_at=datetime.now(UTC)
+                + timedelta(seconds=test_admission.RESOURCE_RETRY_SECONDS),
+                resource_usage={
+                    **(run.resource_usage or {}),
+                    "wait_reason": wait_reason,
+                    "admission": admission_details,
+                },
             )
             deferred = True
             return True
@@ -681,6 +694,8 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
             if invoked:
                 return response("Проверка уже выполнена", error=True)
             invoked = True
+            run.profile = {**run.profile, test_admission.EXECUTION_REQUESTED_KEY: True}
+            await update_run(run_id, profile=run.profile)
             await execute_run(run_id)
             async with async_session_factory() as db:
                 result = await db.get(TestRun, run_id)
@@ -855,7 +870,15 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
                 await redis.delete(
                     gate_key(run_id), request_key(run_id), reservation_key(task.created_by, run_id)
                 )
-        if not deferred:
+        if deferred and invoked:
+            # SDK уже отключён. Убираем старый резерв только после подтверждения
+            # очистки агента и окружения, сохраняя очередь и запрет дублей.
+            await update_run(run_id, termination_reason="resource_wait", cleanup_status="pending")
+            # Ошибка остаётся в cleanup_error; внешний обработчик назначит
+            # ограниченный повтор очистки, а не новую команду.
+            with contextlib.suppress(RuntimeError, OSError, TimeoutError):
+                await cleanup_run(run_id, reschedule_retries=False)
+        elif not deferred:
             with contextlib.suppress(RuntimeError, OSError, TimeoutError):
                 await cleanup_run(run_id)
     return deferred

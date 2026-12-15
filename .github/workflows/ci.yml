@@ -65,7 +65,7 @@ jobs:
         run: |
           docker pull docker:27.5.1-cli
           cd backend
-          .venv/bin/python -m pytest -q tests/test_test_run_stability_live.py
+          .venv/bin/python -m pytest -q tests/test_test_run_stability_live.py tests/test_test_admission_live.py
 
       - name: Installed backend versions
         if: always()

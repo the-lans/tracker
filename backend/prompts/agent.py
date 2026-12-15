@@ -99,7 +99,8 @@ GIT_TOOL_DESCRIPTIONS = {
     # Публиковать проверенный SHA; lease допустим только на явно заданный старый SHA.
     "push": "Push the full verified expected_sha to the task branch. Complete required checks "
     "first. Optional target_branch publishes a commit from this repository (including linked "
-    "worktrees) to another branch, fast-forward only; expected_remote_sha is forbidden there. "
+    "worktrees) to another branch. For any target branch, pass the previously fetched full "
+    "expected_remote_sha to explicitly allow force-with-lease. "
     "Omit target_branch for the existing task-branch checks. Default is fast-forward only. "
     "After rebase, pass the previously fetched full "
     "expected_remote_sha for an explicit force-with-lease. Never use an unconditional force. "

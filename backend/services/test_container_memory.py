@@ -8,6 +8,12 @@ from dataclasses import dataclass
 from services.test_service_pool import IMAGES, LABEL, Docker, pool_name
 
 
+class MemorySnapshotError(RuntimeError):
+    """
+    Безопасное сообщение валидации замера, без вывода команды и секретов.
+    """
+
+
 @dataclass(frozen=True)
 class MemoryUsage:
     ram_bytes: int
@@ -69,7 +75,7 @@ async def read_test_memory(docker: Docker) -> list[TestContainerMemory]:
     result = []
     for identity, row in rows.items():
         if identity not in measured:
-            raise RuntimeError("Контейнеры изменились во время замера памяти")
+            raise MemorySnapshotError("Контейнеры изменились во время замера памяти")
         labels = row.get("labels") or {}
         if labels.get(LABEL) == pool_name():
             kind = "pool"
@@ -89,7 +95,7 @@ async def container_memory(docker: Docker, ids: list[str]) -> dict[str, MemoryUs
     if not ids:
         return {}
     if any(len(value) != 64 or any(c not in "0123456789abcdef" for c in value) for value in ids):
-        raise RuntimeError("Docker вернул некорректный ID контейнера")
+        raise MemorySnapshotError("Docker вернул некорректный ID контейнера")
     script = r"""set -eu
 root=/host-cgroup
 [ -f "$root/cgroup.controllers" ] || root="$root/memory"
@@ -159,14 +165,14 @@ done
     for row in output.splitlines():
         parts = row.split()
         if len(parts) not in (3, 6, 7):
-            raise RuntimeError("Docker вернул некорректный счётчик памяти")
+            raise MemorySnapshotError("Docker вернул некорректный счётчик памяти")
         key, ram, swap = parts[:3]
         if key not in ids or not ram.isdecimal() or not swap.isdecimal():
-            raise RuntimeError("Не удалось определить RAM и swap тестового контейнера")
+            raise MemorySnapshotError("Не удалось определить RAM и swap тестового контейнера")
         counters: list[int | None] = [None, None, None]
         if len(parts) >= 6:
             if any(value != "-" and not value.isdecimal() for value in parts[3:]):
-                raise RuntimeError("Некорректный счётчик CPU")
+                raise MemorySnapshotError("Некорректный счётчик CPU")
             counters = [int(value) if value != "-" else None for value in parts[3:6]]
         result[key] = MemoryUsage(
             ram_bytes=int(ram),

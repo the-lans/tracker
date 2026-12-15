@@ -26,8 +26,8 @@ from db.models.settings import SYSTEM_SETTINGS_ROW_ID, SystemSettings
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
 from services import test_service_pool as pool
+from services.test_container_memory import MemorySnapshotError, read_test_memory
 from services.test_container_memory import container_memory as read_container_memory
-from services.test_container_memory import read_test_memory
 from services.test_memory_history import BUILD_START_MB, RUN_START_MB
 from services.test_resources import MIB
 from services.test_run_lock import execution_lock
@@ -40,6 +40,10 @@ STARTUP_SECONDS = 10
 SAMPLE_SECONDS = 5
 STARTUP_SAMPLES = 2
 HOST_RESERVE = 256 * MIB
+AGENT_STARTUP_MEMORY = 512 * MIB
+QUEUE_SCAN_LIMIT = 50
+RESOURCE_RETRY_SECONDS = 5
+EXECUTION_REQUESTED_KEY = "ci_agent_execution_requested"
 DEFAULT_APPLICATION_MEMORY_MB = RUN_START_MB
 DEFAULT_MEMORY_BUDGET_MB = 3072
 DEFAULT_PARALLEL_RUNS = 3
@@ -122,7 +126,7 @@ async def control_lock() -> AsyncIterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-async def usage(docker: Docker) -> tuple[int, dict[str, int]]:
+async def usage(docker: Docker, *, include_agents: bool = True) -> tuple[int, dict[str, int]]:
     snapshot = await read_test_memory(docker)
     shared = 0
     runs: dict[str, int] = {}
@@ -134,7 +138,8 @@ async def usage(docker: Docker) -> tuple[int, dict[str, int]]:
             # Минимальный резерв исполнителя учитывается отдельно.
             shared += max(0, consumed - CONTROLLER_RESERVE)
         elif row.kind in {"pool", "agent"}:
-            shared += consumed
+            if row.kind != "agent" or include_agents:
+                shared += consumed
         else:
             runs[row.name] = consumed
     with pool.state_lock():
@@ -244,6 +249,60 @@ def free_memory(
     return free, host
 
 
+async def queue_predecessor(run: TestRun, pool_docker: Docker) -> str | None:
+    """
+    Старые ресурсные ожидания имеют приоритет перед новым допуском.
+    """
+    if (
+        run.status != "queued"
+        or run.cancel_requested
+        or not getattr(run, "created_at", None)
+        or str(run.id) in read_json(root() / "tickets.json")
+    ):
+        return None
+    limits = await policy()
+    async with async_session_factory() as db:
+        candidates = list(
+            (
+                await db.execute(
+                    sa.select(TestRun.id, TestRun.profile, TestRun.source, TestRun.check)
+                    .where(
+                        TestRun.status == "queued",
+                        TestRun.cancel_requested.is_(False),
+                        TestRun.cleanup_status != "failed",
+                        TestRun.resource_usage["wait_reason"].as_string().is_not(None),
+                        sa.tuple_(TestRun.created_at, TestRun.id) < (run.created_at, run.id),
+                    )
+                    .order_by(TestRun.created_at, TestRun.id)
+                    .limit(QUEUE_SCAN_LIMIT)
+                )
+            ).all()
+        )
+    if not candidates:
+        return None
+    try:
+        shared, _ = await usage(pool_docker, include_agents=False)
+    except (RuntimeError, OSError, TimeoutError):
+        return None  # Реальный допуск безопасно отложит запуск при ошибке замера.
+    for candidate in candidates:
+        # Невозможный даже без других прогонов запрос не держит всю очередь.
+        profile = {**candidate.profile, "_check": candidate.check}
+        startup = reserved_pool(
+            {str(candidate.id): {"slot": 0, "pool_roles": expected_roles(profile)}}
+        )
+        needed = max(
+            required_memory(profile, build=False) + startup,
+            required_memory(candidate.profile, build=True)
+            if not candidate.profile.get("runner_image")
+            else 0,
+        )
+        if candidate.source == "ci-agent" and not candidate.profile.get(EXECUTION_REQUESTED_KEY):
+            needed += AGENT_STARTUP_MEMORY
+        if needed <= limits.memory - CONTROLLER_RESERVE - HEADROOM - shared:
+            return f"Ожидание более раннего прогона {candidate.id}"
+    return None
+
+
 async def acquire(
     docker: Docker,
     run_id: uuid.UUID,
@@ -264,6 +323,19 @@ async def acquire(
         path = root() / "tickets.json"
         tickets = read_json(path)
         details["active_runs"] = len(tickets)
+        details["reservations"] = [
+            {
+                "run_id": key,
+                "slot": value["slot"],
+                "kind": value.get("kind", "run"),
+                "stage": value.get("stage"),
+                "memory_bytes": value["memory"],
+                "age_seconds": max(0, int(time.time() - value["admitted_at"]))
+                if value.get("admitted_at")
+                else None,
+            }
+            for key, value in tickets.items()
+        ]
         previous = tickets.get(str(run_id))
         handoff = bool(
             previous
@@ -292,8 +364,16 @@ async def acquire(
         try:
             shared, measured = await usage(docker)
         except (RuntimeError, OSError, TimeoutError) as exc:
-            logger.warning("test_memory_snapshot_deferred", error_type=type(exc).__name__)
-            return None, "Повторный замер памяти тестовых контейнеров"
+            reason = (
+                str(exc)
+                if isinstance(exc, MemorySnapshotError)
+                else "Снимок Docker недоступен; требуется повторный замер"
+            )
+            details["snapshot_error"] = {"type": type(exc).__name__, "reason": reason}
+            logger.debug(
+                "test_memory_snapshot_deferred", error_type=type(exc).__name__, reason=reason
+            )
+            return None, f"Повторный замер памяти тестовых контейнеров: {reason}"
         warming = observe_startup(others, measured)
         tickets.update(others)
         write_json(path, tickets)
@@ -321,6 +401,10 @@ async def acquire(
             # Сборщик удаляется до создания сервисов: резервируем пик фаз, не сумму.
             future = reserved_pool(pending) - reserved_pool(others)
             required = max(required_memory(profile, build=True), required + future)
+        if profile.get("_agent"):
+            # Агент остаётся жив во время вложенной команды. Допускаем весь
+            # следующий шаг заранее, чтобы три малых резерва не создали тупик.
+            required += AGENT_STARTUP_MEMORY
         details["required_bytes"] = required
         if required > limits.memory - CONTROLLER_RESERVE - HEADROOM:
             return (

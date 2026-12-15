@@ -348,11 +348,14 @@ async def _push_snapshot(
         raise ConflictError(
             "Рабочая ветка не содержит актуальную базу; выполните rebase и проверки"
         )
-    previous = args.get("expected_remote_sha", "")
-    if previous and not re.fullmatch(_SHA_PATTERN, previous):
-        raise ValidationError("Передайте полный ожидаемый SHA удалённой ветки")
-    lease = [f"--force-with-lease=refs/heads/{binding.branch_name}:{previous}"] if previous else []
+    lease = _push_lease(binding.branch_name, args.get("expected_remote_sha", ""))
     await git("push", *lease, "origin", f"{expected}:refs/heads/{binding.branch_name}")
+
+
+def _push_lease(branch: str, previous: str) -> list[str]:
+    if previous and (not isinstance(previous, str) or not re.fullmatch(_SHA_PATTERN, previous)):
+        raise ValidationError("Передайте полный ожидаемый SHA удалённой ветки")
+    return [f"--force-with-lease=refs/heads/{branch}:{previous}"] if previous else []
 
 
 async def _push_other_branch(
@@ -362,12 +365,14 @@ async def _push_other_branch(
     env: dict[str, str],
     expected: str,
     target_branch: str,
+    expected_remote_sha: str,
 ) -> dict[str, str]:
     """
     Публикуем коммит из общего Git-хранилища без переключения checkout задачи.
     """
+    lease = _push_lease(target_branch, expected_remote_sha)
     await git("cat-file", "-e", f"{expected}^{{commit}}")
-    await git("push", "origin", f"{expected}:refs/heads/{target_branch}")
+    await git("push", *lease, "origin", f"{expected}:refs/heads/{target_branch}")
     remote = await _remote_sha(target_branch, path=snapshot.directory, env=env)
     if remote != expected:
         raise ConflictError("Удалённая ветка не соответствует ожидаемому SHA")
@@ -592,8 +597,6 @@ async def repository_operation(
     custom_mr = name == "ensure_merge_request" and (
         source_branch != binding.branch_name or target_branch != binding.base_branch
     )
-    if other_branch and args.get("expected_remote_sha"):
-        raise ValidationError("Принудительная публикация в другую ветку запрещена")
     if name in _PUBLICATION_TOOLS:
         if binding.role is not RepositoryRole.READ_WRITE:
             raise ForbiddenError("Репозиторий доступен только для чтения")
@@ -623,6 +626,7 @@ async def repository_operation(
                 env=env,
                 expected=expected,
                 target_branch=target_branch,
+                expected_remote_sha=args.get("expected_remote_sha", ""),
             )
         if not custom_mr:
             await _check_worktree(
