@@ -32,10 +32,13 @@ from services.test_profile_types import TestProfile as Profile
 from tests.factories import make_task, make_user
 from tests.migration_support import run_alembic
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("TRACKER_TEST_RUN_LIVE") != "1",
-    reason="Нужен явный сквозной Docker-прогон",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        os.environ.get("TRACKER_TEST_RUN_LIVE") != "1",
+        reason="Нужен явный сквозной Docker-прогон",
+    ),
+    pytest.mark.usefixtures("isolated_disk_roots"),
+]
 BACKEND = Path(__file__).resolve().parents[1]
 
 
@@ -126,7 +129,7 @@ async def live_run(
 ) -> AsyncIterator[LiveRun]:
     sessions = live_sessions
     root = tmp_path / "repos"
-    root.mkdir()
+    root.mkdir(exist_ok=True)
     queue = "stability-" + uuid.uuid4().hex
     redis_url = os.environ["REDIS_URL"].rsplit("/", 1)[0] + "/15"
     sender = Celery(queue, broker=redis_url)

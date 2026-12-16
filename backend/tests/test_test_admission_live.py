@@ -19,9 +19,12 @@ from services import test_service_pool as pool
 from services.test_resources import MIB
 from services.test_runs import docker_command
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("TRACKER_TEST_RUN_LIVE") != "1", reason="Нужен явный Docker-прогон"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        os.environ.get("TRACKER_TEST_RUN_LIVE") != "1", reason="Нужен явный Docker-прогон"
+    ),
+    pytest.mark.usefixtures("isolated_disk_roots"),
+]
 
 
 class TestLiveAdmission:

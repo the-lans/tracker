@@ -177,7 +177,9 @@ async def _push_suppressed(task: Task, event: NotificationEvent) -> bool:
                 nx=True,
                 ex=window,
             )
-    except RedisError:
+    except (RedisError, AttributeError):
+        # redis-py может выбросить AttributeError при некорректном ответе HELLO.
+        # Вспомогательное окно уведомлений не должно прерывать переход статуса.
         logger.warning("push_window_unavailable", push_event=event.value, exc_info=True)
         return False
     return not opened

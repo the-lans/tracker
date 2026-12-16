@@ -457,3 +457,17 @@ def container_prefixes(monkeypatch: pytest.MonkeyPatch) -> ContainerPrefixes:
     monkeypatch.setattr(container_monitor, "NODE_CONTAINER_PREFIX", prefixes.node)
     monkeypatch.setattr(container_monitor, "SESSION_CONTAINER_PREFIX", prefixes.session)
     return prefixes
+
+
+@pytest.fixture
+def isolated_disk_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Live-воркеры измеряют реальные файловые системы, поэтому пути должны существовать.
+    """
+    for key, name in (
+        ("TRACKER_REPOS_ROOT", "repos"),
+        ("CLAUDE_SESSIONS_ROOT", "sessions"),
+    ):
+        path = tmp_path / name
+        path.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv(key, str(path))

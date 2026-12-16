@@ -34,9 +34,12 @@ from services.session_test_environment_worker import run_environment_operation
 from services.test_profile_types import TestExecutionProfile as ExecutionProfile
 from tests.factories import make_task
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("TRACKER_TEST_POOL_LIVE") != "1", reason="Нужен явный запуск Docker-проверки"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        os.environ.get("TRACKER_TEST_POOL_LIVE") != "1", reason="Нужен явный запуск Docker-проверки"
+    ),
+    pytest.mark.usefixtures("isolated_disk_roots"),
+]
 
 
 async def docker(*args: str) -> str:
