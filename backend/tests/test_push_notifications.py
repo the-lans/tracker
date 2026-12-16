@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
-from unittest.mock import Mock, patch
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import structlog
 from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.notifications import PushSubscription
@@ -308,6 +311,31 @@ class TestPushWindow:
 
         await notify_task_event(db_session, event=AWAITING, task=task)
 
+        assert len(sent) == 2
+
+    @pytest.mark.parametrize(
+        "error",
+        [RedisConnectionError("offline"), AttributeError("'list' object has no attribute 'get'")],
+        ids=["connection", "handshake"],
+    )
+    async def test_window_failure(
+        self,
+        db_session: AsyncSession,
+        sent: list[str],
+        monkeypatch: pytest.MonkeyPatch,
+        error: Exception,
+    ) -> None:
+        client = AsyncMock()
+        client.set.side_effect = error
+
+        @asynccontextmanager
+        async def broken_connection() -> AsyncIterator[AsyncMock]:
+            yield client
+
+        monkeypatch.setattr(notifications, "redis_connection", broken_connection)
+        task = _task(await make_user(db_session))
+        for _ in range(2):
+            await notify_task_event(db_session, event=AWAITING, task=task)
         assert len(sent) == 2
 
     async def test_sent_without_redis(

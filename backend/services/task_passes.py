@@ -51,7 +51,10 @@ class PassResult:
 
 async def remove_directory(path: Path) -> None:
     """Удаляет каталог вне event loop; отсутствующий каталог — не ошибка."""
-    await asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)
+    try:
+        await asyncio.to_thread(shutil.rmtree, path)
+    except FileNotFoundError:
+        pass
 
 
 class TaskPass(ABC):

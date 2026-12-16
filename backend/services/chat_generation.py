@@ -752,7 +752,8 @@ async def _execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> d
         logger.exception(
             "chat_generation_failed", chat_id=str(chat_id), generation_id=str(generation_id)
         )
-        message = (
+        from services.disk_monitor import disk_error_message
+        message = disk_error_message(exc) or (
             exc.message
             if isinstance(
                 exc, (ConflictError, ExternalServiceError, NotFoundError, ValidationError)

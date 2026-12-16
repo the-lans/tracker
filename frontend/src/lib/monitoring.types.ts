@@ -89,6 +89,7 @@ export const VolumeName = {
   USER_FILES: "user_files",
   CLAUDE_SESSIONS: "claude_sessions",
   LOG_ARCHIVE: "log_archive",
+  KNOWLEDGE: "knowledge",
 } as const;
 export type VolumeName = (typeof VolumeName)[keyof typeof VolumeName];
 
@@ -99,6 +100,22 @@ export interface VolumeUsage {
 }
 
 export interface DiskUsage {
+  docker?: {
+    image_layers_bytes: number | null;
+    build_cache_bytes: number;
+    unused_unshared_cache_bytes: number;
+    containers_writable_bytes?: number | null;
+    volumes_bytes?: number | null;
+    volumes?: Array<{ name: string; size_bytes: number | null }>;
+  } | null;
+  filesystem_status?: {
+    measured_at: string;
+    level: "normal" | "warning" | "critical" | "emergency" | "unknown";
+    filesystems: Array<{ path: string; free_bytes: number; total_bytes: number; free_inodes: number; total_inodes: number }>;
+    growth_bytes_per_second: number | null;
+    errors: string[];
+  } | null;
+  cleanup?: { finished_at: string; freed_bytes: number; status: string; steps: Array<{ step: string; status: string; error?: string; reason?: string }> } | null;
   volumes: VolumeUsage[];
   measured_at: string | null;
   database_bytes: number;

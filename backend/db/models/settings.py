@@ -60,6 +60,31 @@ class SystemSettings(Base):
 
     __tablename__ = "system_settings"
 
+    disk_build_reserve_gib: Mapped[int] = mapped_column(sa.Integer, default=3, server_default="3")
+    disk_warning_gib: Mapped[int] = mapped_column(sa.Integer, default=10, server_default="10")
+    disk_critical_gib: Mapped[int] = mapped_column(sa.Integer, default=5, server_default="5")
+    disk_emergency_gib: Mapped[int] = mapped_column(sa.Integer, default=2, server_default="2")
+    disk_recovery_gib: Mapped[int] = mapped_column(sa.Integer, default=10, server_default="10")
+    disk_cleanup_interval_hours: Mapped[int] = mapped_column(
+        sa.Integer, default=1, server_default="1"
+    )
+    disk_build_cache_max_gib: Mapped[int] = mapped_column(sa.Integer, default=2, server_default="2")
+    disk_stopped_container_hours: Mapped[int] = mapped_column(
+        sa.Integer, default=24, server_default="24"
+    )
+    task_session_retention_days: Mapped[int] = mapped_column(
+        sa.Integer, default=180, server_default="180"
+    )
+    chat_session_retention_days: Mapped[int] = mapped_column(
+        sa.Integer, default=180, server_default="180"
+    )
+    chat_history_retention_days: Mapped[int] = mapped_column(
+        sa.Integer, default=180, server_default="180"
+    )
+    session_temp_retention_hours: Mapped[int] = mapped_column(
+        sa.Integer, default=24, server_default="24"
+    )
+
     test_memory_budget_mb: Mapped[int] = mapped_column(
         sa.Integer, default=3072, server_default="3072"
     )
@@ -75,6 +100,42 @@ class SystemSettings(Base):
     )
 
     __table_args__ = (
+        sa.CheckConstraint(
+            "disk_build_reserve_gib BETWEEN 1 AND 1024", name="ck_disk_build_reserve_gib"
+        ),
+        sa.CheckConstraint("disk_warning_gib BETWEEN 1 AND 1024", name="ck_disk_warning_gib"),
+        sa.CheckConstraint("disk_critical_gib BETWEEN 1 AND 1024", name="ck_disk_critical_gib"),
+        sa.CheckConstraint("disk_emergency_gib BETWEEN 1 AND 1024", name="ck_disk_emergency_gib"),
+        sa.CheckConstraint("disk_recovery_gib BETWEEN 1 AND 1024", name="ck_disk_recovery_gib"),
+        sa.CheckConstraint(
+            "disk_cleanup_interval_hours BETWEEN 1 AND 168", name="ck_disk_cleanup_interval_hours"
+        ),
+        sa.CheckConstraint(
+            "disk_build_cache_max_gib BETWEEN 1 AND 1024", name="ck_disk_build_cache_max_gib"
+        ),
+        sa.CheckConstraint(
+            "disk_stopped_container_hours BETWEEN 1 AND 8760",
+            name="ck_disk_stopped_container_hours",
+        ),
+        sa.CheckConstraint(
+            "task_session_retention_days BETWEEN 0 AND 3650", name="ck_task_session_retention_days"
+        ),
+        sa.CheckConstraint(
+            "chat_session_retention_days BETWEEN 0 AND 3650", name="ck_chat_session_retention_days"
+        ),
+        sa.CheckConstraint(
+            "chat_history_retention_days BETWEEN 0 AND 3650", name="ck_chat_history_retention_days"
+        ),
+        sa.CheckConstraint(
+            "session_temp_retention_hours BETWEEN 1 AND 8760",
+            name="ck_session_temp_retention_hours",
+        ),
+        sa.CheckConstraint(
+            "disk_emergency_gib < disk_critical_gib "
+            "AND disk_critical_gib < disk_warning_gib "
+            "AND disk_recovery_gib >= disk_warning_gib",
+            name="ck_disk_threshold_order",
+        ),
         sa.CheckConstraint("test_memory_budget_mb BETWEEN 1024 AND 1048576", name="ck_test_budget"),
         sa.CheckConstraint("test_max_parallel_runs BETWEEN 1 AND 3", name="ck_test_parallel"),
         sa.CheckConstraint(

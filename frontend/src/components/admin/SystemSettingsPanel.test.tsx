@@ -203,3 +203,20 @@ describe("SystemSettingsPanel: тестовая подсистема", () => {
     expect(api.mutations()).toEqual([]);
   });
 });
+
+
+describe("SystemSettingsPanel: диск", () => {
+  test("не сохраняет пересекающиеся пороги", async ({ api }) => {
+    const { user } = await renderPanel(api);
+    fireEvent.change(screen.getByLabelText("Аварийный остаток, ГиБ"), { target: { value: "6" } });
+    await user.click(saveButton());
+    expect(api.mutations()).toEqual([]);
+    expect(screen.getByRole("alert")).toHaveTextContent("Пороги");
+  });
+  test("сохраняет технический срок отдельно от истории", async ({ api }) => {
+    const { user } = await renderPanel(api);
+    fireEvent.change(screen.getByLabelText("Хранение сессии неактивного чата, дней"), { target: { value: "3" } });
+    await user.click(saveButton());
+    expect(api.mutations()[0].body).toMatchObject({ chat_session_retention_days: 3, chat_history_retention_days: 180 });
+  });
+});

@@ -1038,6 +1038,19 @@ export interface SystemSettings {
   test_memory_budget_mb: number;
   test_max_parallel_runs: number;
   test_build_cache_ttl_hours: number;
+  disk_build_reserve_gib?: number;
+  disk_warning_gib?: number;
+  disk_critical_gib?: number;
+  disk_emergency_gib?: number;
+  disk_recovery_gib?: number;
+  disk_cleanup_interval_hours?: number;
+  disk_build_cache_max_gib?: number;
+  disk_stopped_container_hours?: number;
+  task_session_retention_days?: number;
+  chat_session_retention_days?: number;
+  chat_history_retention_days?: number;
+  session_temp_retention_hours?: number;
+
   agent_activity_limit_mb: number;
   chat_direct_history_days: number;
   chat_hidden_direct_retention_days: number;

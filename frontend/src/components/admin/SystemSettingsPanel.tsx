@@ -1,3 +1,5 @@
+import { DiskSettingsFields } from "@/components/admin/DiskSettingsFields";
+import { diskDrafts, parseDiskSettings } from "@/lib/diskSettings";
 import { DeployTelegramCard } from "@/components/admin/DeployTelegramCard";
 import { AgentActivitySettings } from "@/components/admin/AgentActivitySettings";
 import { useState, type FormEvent, type ReactNode } from "react";
@@ -62,6 +64,7 @@ function SettingsFieldset({ legend, children }: { legend: string; children: Reac
 
 function SettingsForm({ initial }: { initial: SystemSettings }) {
   const [values, setValues] = useState(initial);
+  const [disk, setDisk] = useState(() => diskDrafts(initial));
   const update = useUpdateSystemSettings();
   const [testMemory, setTestMemory] = useState(String(initial.test_memory_budget_mb ?? 3072));
   const [testParallel, setTestParallel] = useState(String(initial.test_max_parallel_runs ?? 3));
@@ -98,10 +101,13 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
+    const diskValues = parseDiskSettings(disk);
+    if (!diskValues) return;
     if (!testMemoryValue.valid || !testParallelValue.valid || !testCacheValue.valid) return;
     if (!activityLimit.valid || !appLogsDays.valid || !weekThreshold.valid || !compactMin.valid || !historyDays.valid || !directDays.valid || !threadDays.valid) return;
     update.mutate({
       ...values,
+      ...diskValues,
       test_memory_budget_mb: testMemoryValue.value,
       test_max_parallel_runs: testParallelValue.value,
       test_build_cache_ttl_hours: testCacheValue.value,
@@ -123,6 +129,9 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
 
   return (
     <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+      <SettingsFieldset legend="Диск и хранение сессий">
+        <DiskSettingsFields drafts={disk} onChange={setDisk} />
+      </SettingsFieldset>
       <SettingsFieldset legend="Тестовые прогоны">
         <IntegerSettingField id="test-memory" label="Бюджет допуска тестов: RAM + swap, МиБ" draft={testMemory}
           parsed={testMemoryValue} min={1024} max={1048576} onChange={setTestMemory}

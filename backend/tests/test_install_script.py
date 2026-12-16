@@ -144,6 +144,8 @@ case "$*" in
   *"grep -q failure_exit_codes"*) [ -f "$STUB_DIR/pre-exit-code-contract" ] && exit 1 ;;
   *"rev-parse HEAD"*) cat "$STUB_DIR/git-head" 2>/dev/null || echo "{_PREVIOUS_SHA}" ;;
   *"merge-base --is-ancestor"*) [ -f "$STUB_DIR/not-ancestor" ] && exit 1 ;;
+  *"cat-file -e"*disk_cleanup.py*)
+    [ -f "$STUB_DIR/pre-disk-cleanup-target" ] && exit 1 ;;
   *"cat-file -e"*docker_image_cleanup.py*)
     [ -f "$STUB_DIR/old-target" ] || [ -f "$STUB_DIR/pre-image-cleanup-target" ] && exit 1 ;;
   *"cat-file -e"*llm_limit_control*)
@@ -1120,6 +1122,21 @@ class TestUpdate:
         )
 
     @pytest.mark.parametrize("supported", [True, False])
+    def test_disk_registration_matches_worker(
+        self, stubs: Path, install_dir: Path, supported: bool
+    ) -> None:
+        if not supported:
+            (stubs / "pre-disk-cleanup-target").touch()
+        result = _update(stubs, install_dir, "--ref", "abc1234")
+        assert result.returncode == 0, result.stdout + result.stderr
+        deleted = any(
+            "DELETE FROM periodic_tasks WHERE name = 'monitor_disk_space'" in call
+            for call in _calls(stubs)
+            if "psql" in call
+        )
+        assert deleted is not supported
+
+    @pytest.mark.parametrize("supported", [True, False])
     def test_registration_matches_worker(
         self, stubs: Path, install_dir: Path, supported: bool
     ) -> None:
@@ -1137,7 +1154,7 @@ class TestUpdate:
 
 # Чистка диска `deploy/cleanup.sh` после обновления и по таймеру (разделы 20.6, 17).
 _CLEANUP_DOCKER_CALLS = (
-    "docker builder prune -f --keep-storage 4GB",
+    "docker builder prune -f --keep-storage 2GB",
     "docker container prune -f --filter until=24h --filter label!=com.docker.compose.project",
     "docker volume prune -f",
 )
@@ -1181,7 +1198,7 @@ class TestUpdateCleanup:
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert [call for call in _calls(stubs) if call.startswith("docker builder prune")] == [
-            f"docker builder prune -f --keep-storage {limit or '4GB'}"
+            f"docker builder prune -f --keep-storage {limit or '2GB'}"
         ]
 
     def test_prune_failure_keeps_update(self, stubs: Path, install_dir: Path) -> None:
@@ -1190,7 +1207,7 @@ class TestUpdateCleanup:
         result = _update(stubs, install_dir)
 
         assert result.returncode == 0, result.stdout + result.stderr
-        assert "не удалось ограничить кеш сборки до 4GB" in result.stdout
+        assert "не удалось ограничить кеш сборки до 2GB" in result.stdout
         assert "Обновление завершено" in result.stdout
         _assert_in_order(_calls(stubs), ["builder prune", "redis-cli DEL maintenance:deploy"])
 
@@ -1639,3 +1656,66 @@ class TestTestEnvironmentUtility:
         target = install_dir / ".deploy/session_test_environment.py"
         assert target.read_bytes() == source.read_bytes()
         assert target.stat().st_mode & 0o777 == 0o755
+
+
+class TestManagedDiskCleanup:
+    @pytest.mark.parametrize("healthy", [True, False])
+    def test_application_settings_override_host_fallback(
+        self, stubs: Path, install_dir: Path, healthy: bool
+    ) -> None:
+        marker = "tracker-disk-managed" if healthy else ""
+        _write_executable(
+            stubs / "docker",
+            (
+                "#!/bin/sh\n"
+                'echo "docker $*" >> "$STUB_LOG"\n'
+                'case "$1" in\n'
+                "ps) echo worker-id ;;\n"
+                f'exec) echo "{marker}" ;;\n'
+                "esac\n"
+            ),
+        )
+        _write_executable(stubs / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
+        result = _run_bash(
+            f'source "{_CLEANUP_SCRIPT}"; clean_docker', stubs=stubs, install_dir=install_dir
+        )
+        assert result.returncode == 0
+        assert bool(_prune_calls(stubs)) is not healthy
+
+
+class TestDiskCleanupSharedLock:
+    @pytest.mark.parametrize("held", [False, True])
+    def test_host_does_not_prune_while_application_holds_lock(
+        self, stubs: Path, install_dir: Path, held: bool
+    ) -> None:
+        import fcntl
+
+        root = stubs / "lock-root" / ".disk-maintenance"
+        root.mkdir(parents=True)
+        _write_executable(
+            stubs / "docker",
+            (
+                "#!/bin/sh\n"
+                'echo "docker $*" >> "$STUB_LOG"\n'
+                'case "$1" in\n'
+                "ps) echo worker-id ;;\n"
+                'inspect) echo "$STUB_DIR/lock-root" ;;\n'
+                "esac\n"
+            ),
+        )
+        _write_executable(stubs / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
+        _write_executable(
+            stubs / "flock",
+            (
+                "#!/bin/sh\n"
+                "exec python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'\n"
+            ),
+        )
+        with (root / "cleanup.lock").open("a") as handle:
+            if held:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = _run_bash(
+                f'source "{_CLEANUP_SCRIPT}"; clean_docker', stubs=stubs, install_dir=install_dir
+            )
+        assert result.returncode == 0
+        assert bool(_prune_calls(stubs)) is not held

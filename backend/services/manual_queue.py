@@ -784,3 +784,35 @@ async def expire_stale_manual_queue_requests(
                 detail=f"{task.code}: запрос из очереди отменён по таймауту ожидания",
             )
     return [request_id for request_id, _, _ in expired]
+
+
+async def clear_recovered_manual_queue_lock(
+    db_session: AsyncSession, redis_client: Redis, task_id: uuid.UUID
+) -> bool:
+    """Только новый владелец, после остановки прежнего контейнера и проверки ходов."""
+    await require_session_owner()
+    active = await db_session.scalar(
+        sa.select(TaskManualRequestQueue.id)
+        .where(
+            TaskManualRequestQueue.task_id == task_id,
+            TaskManualRequestQueue.status.in_(
+                (ManualRequestStatus.PROCESSING, ManualRequestStatus.INJECTED)
+            ),
+        )
+        .limit(1)
+    )
+    if active is not None:
+        return False
+    key = f"lock:{task_id}:{MANUAL_QUEUE_LOCK_OPERATION}"
+    token = await redis_client.get(key)
+    if token is None:
+        return False
+    await require_session_owner()
+    removed = await redis_client.eval(
+        "if redis.call('get',KEYS[1]) == ARGV[1] then "
+        "return redis.call('del',KEYS[1]) else return 0 end",
+        1,
+        key,
+        token,
+    )
+    return bool(removed)

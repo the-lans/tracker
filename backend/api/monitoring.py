@@ -14,6 +14,8 @@ from typing import Annotated
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends
+from kombu.exceptions import OperationalError
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_cliproxy, require_admin
@@ -36,6 +38,13 @@ from db.models.users import User
 from db.session import get_session
 from services.container_monitor import TrackerContainer
 from services.container_snapshot import read_container_snapshot
+from services.disk_cleanup import (
+    CLEANUP_STATE_FILE,
+    cleanup_disk,
+    read_disk_snapshot,
+    read_state,
+)
+from services.errors import ServiceUnavailableError
 from services.llm_usage_summary import LlmUsageSummary, llm_usage_summary
 from services.monitoring import (
     InspectActiveResponse,
@@ -192,8 +201,13 @@ async def get_disk_usage(
 ) -> DiskUsageResponse:
     async with redis_connection() as redis_client:
         usage = await disk_usage(db_session, redis_client)
+    disk_state = read_disk_snapshot()
+    cleanup_state = read_state(CLEANUP_STATE_FILE)
     snapshot = usage.volumes
     return DiskUsageResponse(
+        docker=snapshot.docker if snapshot else None,
+        filesystem_status=disk_state or None,
+        cleanup=cleanup_state or None,
         volumes=[
             VolumeUsageResponse(name=name, size_bytes=size)
             for name, size in (snapshot.sizes.items() if snapshot else ())
@@ -211,3 +225,24 @@ async def get_containers(
 ) -> list[TrackerContainer]:
     async with redis_connection() as redis_client:
         return await read_container_snapshot(redis_client, now=datetime.now(UTC))
+
+
+@monitoring_router.post("/disk/cleanup")
+async def request_disk_cleanup(
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    _admin: Annotated[User, Depends(require_admin)],
+    dry_run: bool = True,
+) -> dict[str, object]:
+    if dry_run:
+        async with redis_connection() as redis_client:
+            return await cleanup_disk(db_session, redis_client, force=True, dry_run=True)
+    from tasks.periodic import cleanup_disk_space
+
+    try:
+        job = await asyncio.to_thread(cleanup_disk_space.apply_async, retry=False)
+    except (OperationalError, RedisError) as exc:
+        raise ServiceUnavailableError(
+            "Не удалось передать очистку исполнителю: Redis недоступен. "
+            "При нехватке места резервная проверка systemd запускает очистку независимо от Redis."
+        ) from exc
+    return {"status": "queued", "job_id": str(job.id)}

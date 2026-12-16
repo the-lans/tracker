@@ -76,11 +76,15 @@ class NotificationEvent(StrEnum):
     BACKUP_VERIFIED = "backup_verified"
     # Раздел 16.3, 18.4: периодическая задача сломалась / снова работает —
     # только при смене итога, а не на каждый запуск.
+    DISK_PRESSURE = "disk_pressure"
+    DISK_RECOVERED = "disk_recovered"
     PERIODIC_TASK_FAILED = "periodic_task_failed"
     PERIODIC_TASK_RECOVERED = "periodic_task_recovered"
 
 
 _TITLES: dict[NotificationEvent, str] = {
+    NotificationEvent.DISK_PRESSURE: "Недостаточно места на диске",
+    NotificationEvent.DISK_RECOVERED: "Запас места на диске восстановлен",
     NotificationEvent.AWAITING_DECISION: "Задача ожидает решения",
     NotificationEvent.FAILED: "Задача завершилась с ошибкой",
     NotificationEvent.REMOTE_CONTROL_DISCONNECTED: "Мост remote-control недоступен",
@@ -107,6 +111,8 @@ _TITLES: dict[NotificationEvent, str] = {
 }
 
 EVENT_CATEGORIES: dict[NotificationEvent, EventCategory] = {
+    NotificationEvent.DISK_PRESSURE: EventCategory.PERIODIC,
+    NotificationEvent.DISK_RECOVERED: EventCategory.PERIODIC,
     NotificationEvent.AWAITING_DECISION: EventCategory.TASK,
     NotificationEvent.FAILED: EventCategory.TASK,
     NotificationEvent.REMOTE_CONTROL_DISCONNECTED: EventCategory.TASK,
@@ -171,7 +177,9 @@ async def _push_suppressed(task: Task, event: NotificationEvent) -> bool:
                 nx=True,
                 ex=window,
             )
-    except RedisError:
+    except (RedisError, AttributeError):
+        # redis-py может выбросить AttributeError при некорректном ответе HELLO.
+        # Вспомогательное окно уведомлений не должно прерывать переход статуса.
         logger.warning("push_window_unavailable", push_event=event.value, exc_info=True)
         return False
     return not opened

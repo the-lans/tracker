@@ -48,7 +48,14 @@ from services.server_status import (
 )
 from services.session_container import SESSION_CONTAINER_PREFIX
 from services.session_heartbeat import beat
-from services.volume_usage import VOLUME_USAGE_KEY, Volume, directory_size, store_volume_usage
+from services.volume_usage import (
+    VOLUME_USAGE_KEY,
+    DockerStorage,
+    DockerVolumeUsage,
+    Volume,
+    directory_size,
+    store_volume_usage,
+)
 from tests.factories import make_llm_account, make_task, make_user
 
 if TYPE_CHECKING:
@@ -382,6 +389,19 @@ class TestDiskUsage:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr(
+            volume_usage,
+            "read_docker_storage",
+            AsyncMock(
+                return_value=DockerStorage(
+                    volumes=[DockerVolumeUsage(name="tracker_postgres_data", size_bytes=123)],
+                    volumes_bytes=123,
+                    containers_writable_bytes=7,
+                )
+            ),
+        )
         (tmp_path / "repos").mkdir()
         (tmp_path / "repos" / "f").write_bytes(b"x" * 7)
         monkeypatch.setitem(
@@ -389,6 +409,11 @@ class TestDiskUsage:
         )
         monkeypatch.setitem(volume_usage.VOLUME_ROOTS, Volume.USER_FILES, lambda: tmp_path / "none")
         monkeypatch.setattr(volume_usage, "resolve_repos_root", lambda: tmp_path)
+        (tmp_path / "knowledge").mkdir()
+        (tmp_path / "knowledge" / "rule.md").write_bytes(b"knowledge")
+        monkeypatch.setitem(
+            volume_usage.VOLUME_ROOTS, Volume.KNOWLEDGE, lambda: tmp_path / "knowledge"
+        )
         now = datetime(2026, 11, 12, 7, tzinfo=UTC)
         await store_volume_usage(redis_client, now=now)
 
@@ -396,6 +421,9 @@ class TestDiskUsage:
 
         sizes = {row["name"]: row["size_bytes"] for row in body["volumes"]}
         assert (sizes["task_repos"], sizes["user_files"]) == (7, None)
+        assert sizes["knowledge"] == 9
+        assert body["docker"]["volumes"] == [{"name": "tracker_postgres_data", "size_bytes": 123}]
+        assert body["docker"]["containers_writable_bytes"] == 7
         assert body["measured_at"] == "2026-11-12T07:00:00Z"
         assert body["database_bytes"] > 0
         assert body["free_bytes"] is not None

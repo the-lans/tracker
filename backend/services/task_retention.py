@@ -34,6 +34,7 @@ from db.queries.finished_tasks import (
 from db.queries.parent_summaries import summary_in_progress
 from services.errors import ConflictError
 from services.session_context import forget_task_session
+from services.system_settings import get_system_settings
 from services.task_codes import validate_task_code
 from services.task_passes import TaskPass, remove_directory
 from services.task_status import lock_task
@@ -101,9 +102,12 @@ class SessionHistoryPass(ArchivedTaskDataPass):
     removed_event = "task_session_history_removed"
 
     async def candidates(self) -> list[FinishedTask]:
+        days = (await get_system_settings(self.db_session)).task_session_retention_days
+        if days == 0:
+            return []
         return await select_archived_before(
             self.db_session,
-            cutoff=self.now - timedelta(days=ARCHIVED_SESSION_RETENTION_DAYS),
+            cutoff=self.now - timedelta(days=days),
             cleaned_at=Task.session_cleaned_at,
         )
 

@@ -33,7 +33,7 @@ from db.models.periodic import PeriodicTask
 from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.session import async_session_factory, engine
-from services import gitlab_sync, maintenance_tasks, users
+from services import disk_cleanup, gitlab_sync, maintenance_tasks, users
 from services.agent_activity import CLEANUP_BATCH, cleanup_activity
 from services.app_log_retention import purge_old_app_logs as purge_old_app_logs_pass
 from services.autostart import run_scheduled_autostart_check
@@ -551,6 +551,20 @@ def rotate_task_logs() -> None:
         await prune_log_archive(archive_root=resolve_archive_root(), now=now)
 
     _run_periodic("rotate_task_logs", body)
+
+
+@celery_app.task(name="cleanup_disk_space")
+def cleanup_disk_space() -> None:
+    run_with_fresh_pool(disk_cleanup.run_cleanup_job())
+
+
+@celery_app.task(name="monitor_disk_space")
+def monitor_disk_space() -> None:
+    async def body(db_session: AsyncSession) -> None:
+        async with redis_connection() as redis_client:
+            await disk_cleanup.monitor_disk(db_session, redis_client)
+
+    _run_periodic("monitor_disk_space", body)
 
 
 @celery_app.task(name="measure_volume_usage")
