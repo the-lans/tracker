@@ -1,9 +1,9 @@
 [Unit]
-Description=Tracker: daily disk cleanup
+Description=Tracker: five-minute disk check and fallback cleanup
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
-RandomizedDelaySec=15min
+OnCalendar=*-*-* *:00/5:00
+RandomizedDelaySec=30s
 Persistent=true
 
 [Install]

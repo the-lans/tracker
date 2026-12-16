@@ -216,7 +216,10 @@ class TestEventRetention:
         self, *, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, age: int, status: str
     ) -> None:
         now = datetime.now(UTC)
-        monkeypatch.setenv("CHAT_HISTORY_RETENTION_DAYS", "30")
+        from services.system_settings import get_system_settings
+        settings = await get_system_settings(db_session)
+        settings.chat_history_retention_days = 30
+        await db_session.commit()
         db_session.add(
             SlackEvent(
                 event_id="retention",

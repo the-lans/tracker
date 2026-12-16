@@ -7,7 +7,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, time
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from api.schemas.common import HTTP_URL_PATTERN, MaxRetries, RetryBaseDelaySeconds, TimeoutSeconds
 from db.models.enums import BackupRunStatus
@@ -42,6 +42,32 @@ _MAX_BACKUP_FIELD_LENGTH = 255
 
 
 class SystemSettingsBody(BaseModel):
+    disk_build_reserve_gib: int = Field(default=3, ge=1, le=1024)
+    disk_warning_gib: int = Field(default=10, ge=1, le=1024)
+    disk_critical_gib: int = Field(default=5, ge=1, le=1024)
+    disk_emergency_gib: int = Field(default=2, ge=1, le=1024)
+    disk_recovery_gib: int = Field(default=10, ge=1, le=1024)
+    disk_cleanup_interval_hours: int = Field(default=1, ge=1, le=168)
+    disk_build_cache_max_gib: int = Field(default=2, ge=1, le=1024)
+    disk_stopped_container_hours: int = Field(default=24, ge=1, le=8760)
+    task_session_retention_days: int = Field(default=180, ge=0, le=3650)
+    chat_session_retention_days: int = Field(default=180, ge=0, le=3650)
+    chat_history_retention_days: int = Field(default=180, ge=0, le=3650)
+    session_temp_retention_hours: int = Field(default=24, ge=1, le=8760)
+
+    @model_validator(mode="after")
+    def disk_thresholds(self) -> SystemSettingsBody:
+        if not (
+            self.disk_emergency_gib
+            < self.disk_critical_gib
+            < self.disk_warning_gib
+            <= self.disk_recovery_gib
+        ):
+            raise ValueError(
+                "Пороги диска: аварийный < критический < предупреждение ≤ восстановление"
+            )
+        return self
+
     test_memory_budget_mb: int = Field(default=3072, ge=1024, le=1048576)
     test_max_parallel_runs: int = Field(default=3, ge=1, le=3)
     test_build_cache_ttl_hours: int = Field(default=24, ge=1, le=8760)

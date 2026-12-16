@@ -950,6 +950,9 @@ _reset_unknown_task_statuses() {
     query+="UPDATE repositories SET test_profile = test_profile - 'failure_exit_codes' WHERE test_profile ? 'failure_exit_codes'; "
     query+="UPDATE test_runs SET profile = profile - 'failure_exit_codes' WHERE profile ? 'failure_exit_codes'; "
   fi
+  if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:backend/services/disk_cleanup.py" 2>/dev/null; then
+    query+="DELETE FROM periodic_tasks WHERE name = 'monitor_disk_space'; "
+  fi
   if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:backend/services/docker_image_cleanup.py" 2>/dev/null; then
     query+="DELETE FROM periodic_tasks WHERE name = 'purge_unused_docker_images'; "
   fi

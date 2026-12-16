@@ -505,6 +505,9 @@ async def _restore_paused_session(
         except (DockerCommandError, OSError):
             outcome = "docker_error"
             return
+        from services.manual_queue import clear_recovered_manual_queue_lock
+
+        await clear_recovered_manual_queue_lock(db_session, redis_client, task.id)
         start_after = await first_unfinished_order_index(db_session, task.id) - 1
         await _run_owned_session(
             db_session,

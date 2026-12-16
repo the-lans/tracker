@@ -652,6 +652,9 @@ async def close_turn_after_error(
     закрывается: очередь берёт только `queued`, и `processing`-запрос
     (а с ним «выполняется» у промта библиотеки) иначе завис бы навсегда.
     """
+    from services.disk_monitor import disk_error_message
+
+    disk_error = disk_error_message(error)
     await db_session.rollback()
     now = datetime.now(UTC)
     await db_session.execute(
@@ -660,7 +663,8 @@ async def close_turn_after_error(
         .values(
             status=NodeLogStatus.FAILED,
             finished_at=now,
-            error_message=(
+            error_message=disk_error
+            or (
                 str(TaskControlUnavailableError())
                 if isinstance(
                     error, (TaskControlUnavailableError, RedisConnectionError, RedisTimeoutError)

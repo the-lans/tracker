@@ -66,6 +66,18 @@ class SystemSettingsValues:
     llm_switch_threshold_week_pct: int
     # Раздел 19.7: короче этого контекст при смене аккаунта не сжимается.
     llm_compact_min_context_chars: int
+    disk_build_reserve_gib: int = 3
+    disk_warning_gib: int = 10
+    disk_critical_gib: int = 5
+    disk_emergency_gib: int = 2
+    disk_recovery_gib: int = 10
+    disk_cleanup_interval_hours: int = 1
+    disk_build_cache_max_gib: int = 2
+    disk_stopped_container_hours: int = 24
+    task_session_retention_days: int = 180
+    chat_session_retention_days: int = 180
+    chat_history_retention_days: int = 180
+    session_temp_retention_hours: int = 24
     test_memory_budget_mb: int = 3072
     test_max_parallel_runs: int = 3
     test_build_cache_ttl_hours: int = 24
@@ -118,6 +130,18 @@ async def update_system_settings(
     settings.default_timeout_seconds = values.default_timeout_seconds
     settings.default_max_retries = values.default_max_retries
     settings.default_retry_base_delay_seconds = values.default_retry_base_delay_seconds
+    settings.disk_build_reserve_gib = values.disk_build_reserve_gib
+    settings.disk_warning_gib = values.disk_warning_gib
+    settings.disk_critical_gib = values.disk_critical_gib
+    settings.disk_emergency_gib = values.disk_emergency_gib
+    settings.disk_recovery_gib = values.disk_recovery_gib
+    settings.disk_cleanup_interval_hours = values.disk_cleanup_interval_hours
+    settings.disk_build_cache_max_gib = values.disk_build_cache_max_gib
+    settings.disk_stopped_container_hours = values.disk_stopped_container_hours
+    settings.task_session_retention_days = values.task_session_retention_days
+    settings.chat_session_retention_days = values.chat_session_retention_days
+    settings.chat_history_retention_days = values.chat_history_retention_days
+    settings.session_temp_retention_hours = values.session_temp_retention_hours
     settings.test_memory_budget_mb = values.test_memory_budget_mb
     settings.test_max_parallel_runs = values.test_max_parallel_runs
     settings.test_build_cache_ttl_hours = values.test_build_cache_ttl_hours

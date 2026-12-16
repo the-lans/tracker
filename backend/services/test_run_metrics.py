@@ -122,7 +122,9 @@ def diagnose_result(
     oom: bool,
     command_started: bool | None = None,
 ) -> TestRunDiagnosis:
-    if oom:
+    if termination_reason == "disk_pressure":
+        category, reason = "infrastructure", "Недостаточно места или inode на диске сервера"
+    elif oom:
         category, reason = "infrastructure", "Docker подтвердил нехватку памяти (OOM)"
     elif status == "passed":
         category, reason = "passed", "Команда проверки завершилась успешно"

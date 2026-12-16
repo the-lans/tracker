@@ -7,6 +7,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import re
 import shutil
 import uuid
 from collections.abc import Iterator
@@ -197,6 +198,17 @@ async def cleanup_build_cache(db: AsyncSession, *, now: datetime | None = None) 
             with _cache_lock(task_id) as owned:
                 if not owned:
                     continue
+                # Завершившийся аварийно экспорт не должен жить вечно в тёплом кэше.
+                for staging in path.glob("*/*.next"):
+                    if (
+                        re.fullmatch(r"[0-9a-f]{64}\.[0-9a-f-]{36}\.next", staging.name)
+                        and staging.is_dir()
+                        and not staging.is_symlink()
+                        and not staging.parent.is_symlink()
+                        and datetime.fromtimestamp(staging.stat().st_mtime, UTC) < threshold
+                    ):
+                        shutil.rmtree(staging)
+                        logger.info("test_build_cache_staging_removed", repository_id=str(task_id))
                 marker = path / LAST_USED_FILE
                 modified = datetime.fromtimestamp(
                     marker.stat().st_mtime if marker.exists() else path.stat().st_mtime, UTC

@@ -322,6 +322,18 @@ export function makeBackupRun(overrides: Partial<BackupRun> = {}): BackupRun {
 /** Настройки бэкапа в S3: всё заполнено, секреты сохранены, запусков ещё не было. */
 export function makeSystemSettings(overrides: Partial<SystemSettings> = {}): SystemSettings {
   return {
+    disk_build_reserve_gib: 3,
+    disk_warning_gib: 10,
+    disk_critical_gib: 5,
+    disk_emergency_gib: 2,
+    disk_recovery_gib: 10,
+    disk_cleanup_interval_hours: 1,
+    disk_build_cache_max_gib: 2,
+    disk_stopped_container_hours: 24,
+    task_session_retention_days: 180,
+    chat_session_retention_days: 180,
+    chat_history_retention_days: 180,
+    session_temp_retention_hours: 24,
     test_memory_budget_mb: 3072,
     test_max_parallel_runs: 3,
     test_build_cache_ttl_hours: 24,

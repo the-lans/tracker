@@ -224,10 +224,11 @@ export const STATS_PERIOD_LABEL: Record<StatsPeriod, string> = {
 };
 
 export const VOLUME_LABEL: Record<VolumeName, string> = {
-  [VolumeName.TASK_REPOS]: "Репозитории задач",
+  [VolumeName.TASK_REPOS]: "Репозитории задач и кэш тестов",
   [VolumeName.USER_FILES]: "Файлы задач",
   [VolumeName.CLAUDE_SESSIONS]: "Сессии агентов",
   [VolumeName.LOG_ARCHIVE]: "Архив логов",
+  [VolumeName.KNOWLEDGE]: "База знаний",
 };
 
 export const CONTAINER_KIND_LABEL: Record<ContainerKind, string> = {

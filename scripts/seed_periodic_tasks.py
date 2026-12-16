@@ -21,20 +21,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 
-import sqlalchemy as sa  # noqa: E402
-from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app_logging.config import configure_logging, get_logger  # noqa: E402
-from db.models.enums import PeriodicScheduleType  # noqa: E402
-from db.models.periodic import PeriodicTask  # noqa: E402
-from db.models.settings import (  # noqa: E402
+from app_logging.config import configure_logging, get_logger
+from db.models.enums import PeriodicScheduleType
+from db.models.periodic import PeriodicTask
+from db.models.settings import (
     DEFAULT_NIGHT_WINDOW_START,
     SYSTEM_SETTINGS_ROW_ID,
     SystemSettings,
 )
-from db.session import async_session_factory  # noqa: E402
-from services.periodic_tasks import NIGHT_DISPATCH_TASK  # noqa: E402
-from services.task_queue import moscow_cron, night_window_cron  # noqa: E402
+from db.session import async_session_factory
+from services.periodic_tasks import NIGHT_DISPATCH_TASK
+from services.task_queue import moscow_cron, night_window_cron
 
 configure_logging()
 logger = get_logger("seed_periodic_tasks")
@@ -54,6 +54,13 @@ _VERIFY_SCHEDULE = moscow_cron(time(2, 0), weekday=_SUNDAY)
 # (name, display_name, description, task_path, расписание): число — интервал
 # в секундах, строка — crontab по UTC, _NIGHT_SCHEDULE — от ночного окна.
 _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
+    (
+        "monitor_disk_space",
+        "Контроль свободного места",
+        "Свободное место и inode каждые 5 минут; уведомления и адресная очистка",
+        "tasks.periodic.monitor_disk_space",
+        5 * _MINUTE,
+    ),
     (
         "purge_unused_docker_images",
         "Очистка неиспользуемых Docker-образов",
@@ -238,7 +245,7 @@ _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
         "Считает размер volume с репозиториями, файлами задач, сессиями агентов и "
         "архивом логов для страницы «Мониторинг»",
         "tasks.periodic.measure_volume_usage",
-        15 * _MINUTE,
+        _HOUR,
     ),
     (
         "revoke_stale_sshfs_keys",
@@ -304,7 +311,11 @@ async def _crontab(db_session: AsyncSession, schedule: int | str | None) -> str 
 
 async def _night_crontab(db_session: AsyncSession) -> str:
     settings = await db_session.get(SystemSettings, SYSTEM_SETTINGS_ROW_ID)
-    start = settings.night_window_start if settings is not None else DEFAULT_NIGHT_WINDOW_START
+    start = (
+        settings.night_window_start
+        if settings is not None
+        else DEFAULT_NIGHT_WINDOW_START
+    )
     return night_window_cron(start)
 
 

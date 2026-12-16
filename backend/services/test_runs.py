@@ -1716,6 +1716,10 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
             diagnostics=admission_details,
         )
         if ticket is None:
+            if admission_details.get("disk_pressure"):
+                from services.disk_cleanup import request_cleanup_for_wait
+
+                await request_cleanup_for_wait()
             if not await _defer_for_resources(run, reason, admission_details):
                 return False
             if reason != (run.resource_usage or {}).get("wait_reason"):
@@ -2258,6 +2262,11 @@ async def _execute_owned_attempt(
                 f"Команда завершилась с кодом {exc.exit_code}; результат не определён. "
                 "Укажите коды провала проверки в профиле репозитория."
             )
+        from services.disk_monitor import disk_error_message
+
+        disk_failure = disk_error_message(str(exc))
+        if disk_failure and not executing:
+            status, termination_reason, error = "ci_error", "disk_pressure", disk_failure
     except BuilderCleanupFailed as exc:
         error = str(exc)
         termination_reason = "builder_cleanup_error"

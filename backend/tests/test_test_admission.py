@@ -27,6 +27,10 @@ REAL_OBSERVE_STARTUP = admission.observe_startup
 
 @pytest.fixture
 def isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("services.disk_monitor.sample_filesystems", lambda: ([], []))
+    monkeypatch.setattr(
+        "services.disk_monitor.build_disk_reason", lambda *a, **k: (None, {"filesystems": []})
+    )
     monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
     monkeypatch.setattr("services.test_run_lock.resolve_repos_root", lambda: tmp_path)
     monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(500 * MIB, {})))

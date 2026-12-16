@@ -326,8 +326,10 @@ async def purge_old_chats(db: AsyncSession, *, now: datetime) -> tuple[int, int]
     hidden_trimmed, hidden_removed = await purge_hidden_chats(db, now=now)
     logger.info("hidden_chat_data_purged", trimmed=hidden_trimmed, removed=hidden_removed)
     artifact_days = retention_days("CHAT_ARTIFACT_RETENTION_DAYS", ARTIFACT_RETENTION_DAYS)
-    chat_days = retention_days("CHAT_HISTORY_RETENTION_DAYS", CHAT_RETENTION_DAYS)
-    cutoff = now - timedelta(days=min(artifact_days, chat_days))
+    from services.system_settings import get_system_settings
+
+    chat_days = (await get_system_settings(db)).chat_history_retention_days
+    cutoff = now - timedelta(days=min(artifact_days, chat_days) if chat_days else artifact_days)
     ids = list(
         (
             await db.scalars(
@@ -347,10 +349,11 @@ async def purge_old_chats(db: AsyncSession, *, now: datetime) -> tuple[int, int]
             or chat.generation_status in ACTIVE_GENERATION
             or chat.delivery_status in ("sending", "unknown")
             or chat.draft.strip()
+            or chat.reply_prompt.strip()
         ):
             await db.commit()
             continue
-        if chat.updated_at < now - timedelta(days=chat_days):
+        if chat_days and chat.updated_at < now - timedelta(days=chat_days):
             await _remember_thread(db, chat)
             _remove_directory(chat_artifact_dir(chat.id))
             _remove_session(chat.id)
@@ -379,12 +382,13 @@ async def purge_old_chats(db: AsyncSession, *, now: datetime) -> tuple[int, int]
     # Завершённые и окончательно ошибочные события содержат текст сообщений:
     # ручной повтор доступен только в пределах срока хранения истории.
     # Ожидающие и обрабатываемые события сохраняются.
-    await db.execute(
-        sa.delete(SlackEvent).where(
-            SlackEvent.status.in_((SlackEventStatus.DONE, SlackEventStatus.FAILED)),
-            SlackEvent.created_at < now - timedelta(days=chat_days),
+    if chat_days:
+        await db.execute(
+            sa.delete(SlackEvent).where(
+                SlackEvent.status.in_((SlackEventStatus.DONE, SlackEventStatus.FAILED)),
+                SlackEvent.created_at < now - timedelta(days=chat_days),
+            )
         )
-    )
     await db.commit()
     return artifacts_removed, chats_removed
 

@@ -101,6 +101,9 @@ def committed(tickets: dict[str, Any], measured: dict[str, int]) -> int:
 class Policy:
     memory: int = DEFAULT_MEMORY_BUDGET_MB * MIB
     parallel: int = DEFAULT_PARALLEL_RUNS
+    disk_build_reserve_gib: int = 3
+    disk_critical_gib: int = 5
+    disk_recovery_gib: int = 10
 
 
 async def policy() -> Policy:
@@ -108,7 +111,13 @@ async def policy() -> Policy:
         settings = await db.get(SystemSettings, SYSTEM_SETTINGS_ROW_ID)
         if settings is None:
             return Policy()
-        return Policy(settings.test_memory_budget_mb * MIB, settings.test_max_parallel_runs)
+        return Policy(
+            settings.test_memory_budget_mb * MIB,
+            settings.test_max_parallel_runs,
+            settings.disk_build_reserve_gib,
+            settings.disk_critical_gib,
+            settings.disk_recovery_gib,
+        )
 
 
 @asynccontextmanager
@@ -359,6 +368,27 @@ async def acquire(
         ):
             return previous, None
         others = {key: value for key, value in tickets.items() if key != str(run_id)}
+        if build:
+            from services.disk_monitor import build_disk_reason
+
+            reason, disk = build_disk_reason(
+                limits, reservations=sum(t.get("stage") == "build" for t in others.values())
+            )
+            pressure_path = root() / "disk-pressure.json"
+            if reason:
+                write_json(pressure_path, {"blocked": True})
+            elif read_json(pressure_path).get("blocked"):
+                if any(
+                    s["free_bytes"] < limits.disk_recovery_gib * 1024**3
+                    for s in disk["filesystems"]
+                ):
+                    reason = "Ожидание восстановления запаса места на диске перед сборкой"
+                else:
+                    write_json(pressure_path, {})
+            details["disk"] = disk
+            if reason:
+                details["disk_pressure"] = True
+                return None, reason
         if previous is None and len(others) >= limits.parallel:
             return None, "Ожидание свободного слота тестового исполнителя"
         try:
@@ -495,6 +525,16 @@ async def build_limit(docker: Docker, run_id: uuid.UUID) -> int:
         path = root() / "tickets.json"
         tickets = read_json(path)
         admitted_budget = max(limits.memory, int(tickets[str(run_id)].get("budget", limits.memory)))
+        from services.disk_monitor import build_disk_reason
+
+        reason, _ = build_disk_reason(
+            limits,
+            reservations=sum(
+                t.get("stage") == "build" for key, t in tickets.items() if key != str(run_id)
+            ),
+        )
+        if reason:
+            raise ResourceWait(reason)
         shared, measured = await safe_usage(docker)
         other_tickets = {k: t for k, t in tickets.items() if k != str(run_id)}
         available, _ = free_memory(

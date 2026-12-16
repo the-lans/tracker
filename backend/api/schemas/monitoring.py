@@ -21,7 +21,7 @@ from db.models.enums import (
 from services.container_monitor import ContainerKind
 from services.node_stats import StatsPeriod
 from services.server_status import Dependency
-from services.volume_usage import Volume
+from services.volume_usage import DockerStorage, Volume
 
 
 class PushSubscriptionKeys(BaseModel):
@@ -179,6 +179,9 @@ class VolumeUsageResponse(BaseModel):
 
 
 class DiskUsageResponse(BaseModel):
+    docker: DockerStorage | None = None
+    filesystem_status: dict[str, object] | None = None
+    cleanup: dict[str, object] | None = None
     """
     Раздел 15.5: размеры volume по последнему замеру, база и свободное место.
     """
