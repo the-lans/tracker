@@ -2269,6 +2269,53 @@ class TestPauseAfterNode:
         await db_session.refresh(task)
         assert task.status is TaskStatus.DONE
 
+    @pytest.mark.parametrize("interrupt_at", ["node", "pause"])
+    async def test_interrupt_does_not_block_prompt_on_pause(
+        self,
+        db_session: AsyncSession,
+        worker_env: WorkerEnv,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        interrupt_at: str,
+    ) -> None:
+        task = await _make_task(db_session, status=TaskStatus.QUEUED)
+        await _add_node(db_session, task, order_index=0, pause_after=True)
+        await _add_node(db_session, task, order_index=1)
+
+        original_pause = session_worker._SessionControl.pause_after_node
+
+        async def stop_after_node(control: session_worker._SessionControl) -> Any:
+            if interrupt_at == "node":
+                await request_task_control(redis_client, task.id, TaskControlCommand.INTERRUPT)
+            return await original_pause(control)
+
+        monkeypatch.setattr(session_worker._SessionControl, "pause_after_node", stop_after_node)
+
+        async def while_paused(observed: list[TaskStatus]) -> None:
+            await db_session.refresh(task)
+            observed.append(task.status)
+            assert task.status is TaskStatus.PAUSED
+            if len(observed) == 1:
+                if interrupt_at == "pause":
+                    await request_task_control(redis_client, task.id, TaskControlCommand.INTERRUPT)
+                await _enqueue_freeform(db_session, task, "промпт после остановки")
+            else:
+                assert len(observed) == 2, "Очередь не должна пропускать промпт снова"
+                assert worker_env.client.queries == ["шаг 0", "промпт после остановки"]
+                assert await read_task_control(redis_client, task.id) is None
+                await request_task_control(redis_client, task.id, TaskControlCommand.RESUME)
+
+        observed = _patch_pause_wait(monkeypatch, while_paused)
+        worker_env.client = FakeClaudeAgentClient(messages_per_query=_results(3))
+        async with asyncio.timeout(10):
+            await _run_worker(task)
+        assert observed == [TaskStatus.PAUSED, TaskStatus.PAUSED]
+        assert worker_env.client.queries == ["шаг 0", "промпт после остановки", "шаг 1"]
+        requests = await db_session.scalars(
+            sa.select(TaskManualRequestQueue).where(TaskManualRequestQueue.task_id == task.id)
+        )
+        assert [request.status for request in requests] == [ManualRequestStatus.DONE]
+
     @pytest.mark.parametrize(
         ("command", "final_status", "resume_at"),
         [

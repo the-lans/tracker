@@ -46,15 +46,19 @@ async def test_pause_does_not_override_requested_stop(redis_client: Redis) -> No
     assert await read_task_control(redis_client, task_id) is TaskControlCommand.STOP
 
 
-async def test_consume_takes_only_the_expected_command(redis_client: Redis) -> None:
-    task_id = uuid.uuid4()
-    await request_task_control(redis_client, task_id, TaskControlCommand.PAUSE)
-    await request_task_control(redis_client, task_id, TaskControlCommand.STOP)
+class TestConsumeControl:
+    @pytest.mark.parametrize("expected", [TaskControlCommand.PAUSE, TaskControlCommand.INTERRUPT])
+    async def test_consume_expected(
+        self, redis_client: Redis, expected: TaskControlCommand
+    ) -> None:
+        task_id = uuid.uuid4()
+        await request_task_control(redis_client, task_id, expected)
+        await request_task_control(redis_client, task_id, TaskControlCommand.STOP)
 
-    assert await consume_task_control(redis_client, task_id, TaskControlCommand.PAUSE) is False
-    assert await read_task_control(redis_client, task_id) is TaskControlCommand.STOP
-    assert await consume_task_control(redis_client, task_id, TaskControlCommand.STOP) is True
-    assert await read_task_control(redis_client, task_id) is None
+        assert await consume_task_control(redis_client, task_id, expected) is False
+        assert await read_task_control(redis_client, task_id) is TaskControlCommand.STOP
+        assert await consume_task_control(redis_client, task_id, TaskControlCommand.STOP) is True
+        assert await read_task_control(redis_client, task_id) is None
 
 
 async def test_manual_stop_flag_is_per_request(redis_client: Redis) -> None:

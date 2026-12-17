@@ -22,7 +22,7 @@ from clients.claude_client import ClaudeClient
 from clients.codex_agent import codex_failure
 from clients.codex_client import CodexClient
 from clients.host_tools import create_sdk_mcp_server, definitions, tool
-from clients.runtime_factory import read_command
+from services.plan_shell import is_plan_shell_read
 from tests.fakes import FakeClaudeAgentClient, make_result_message
 
 
@@ -134,7 +134,7 @@ class TestReadClassification:
         ],
     )
     def test_read(self, command: str, allowed: bool) -> None:
-        assert read_command(command) is allowed
+        assert is_plan_shell_read(command) is allowed
 
 
 class TestPolicyBridge:

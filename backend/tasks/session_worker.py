@@ -712,6 +712,13 @@ class _SessionControl:
         было исправить конфликт. При выполнении неразобранный конфликт — сбой.
         """
         await require_session_owner()
+        if status is TaskStatus.PAUSED:
+            # Выполнение уже приостановлено: interrupt подтверждён паузой.
+            # Только владелец сессии снимает его до ручных промптов (RR-21995).
+            # CAS не удалит более новую команду завершения STOP.
+            await consume_task_control(
+                self.redis_client, self.task.id, TaskControlCommand.INTERRUPT
+            )
         async with work_admission(wait=True) if status is TaskStatus.PAUSED else nullcontext():
             await self.reconnect_bridge_if_requested()
             await self.clone_added_repositories()
@@ -785,6 +792,10 @@ class _SessionControl:
                 )
                 continue
             command = await self._serve_between_nodes(status=TaskStatus.PAUSED)
+            if command is TaskControlCommand.INTERRUPT:
+                # Остановка могла прийти во время ручного запроса: подтвердим
+                # её в следующем проходе, не ожидая очередного сигнала/таймера.
+                continue
             if command is CheckpointDecision.FAIL:
                 return CheckpointDecision.FAIL
             if command is TaskControlCommand.STOP:

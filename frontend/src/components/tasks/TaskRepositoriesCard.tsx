@@ -1,14 +1,16 @@
 import { useState } from "react";
-import { GitBranch, Plus } from "lucide-react";
+import { Check, GitBranch, Plus } from "lucide-react";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { useRepositories } from "@/hooks/useRepositories";
-import { useRemoveTaskRepository, useTaskRepositories } from "@/hooks/useTasks";
+import { useRemoveTaskRepository, useTaskRepositories, useUpdateTaskRepository } from "@/hooks/useTasks";
 import { MergeStatus, type Task, type TaskRepository } from "@/lib/types";
 import { REPOSITORY_ROLE_LABEL } from "@/lib/labels";
 import { toastError } from "@/lib/errors";
-import { isReadOnly, isTaskRepositoryRemovable } from "@/lib/taskStatusTransitions";
+import { isReadOnly, isTaskRepositoryRemovable, isTaskRepositoryBranchEditable } from "@/lib/taskStatusTransitions";
 import { ConfirmDeleteButton } from "@/components/common/actions/ConfirmDeleteButton";
 import { EmptyState } from "@/components/common/feedback/EmptyState";
 import { LoadingState } from "@/components/common/feedback/LoadingState";
@@ -31,6 +33,11 @@ function TaskRepositoryRow({
   name: string;
 }) {
   const removeRepository = useRemoveTaskRepository(task.id);
+  const updateRepository = useUpdateTaskRepository(task.id);
+  const [branch, setBranch] = useState<string | null>(null);
+  const editable = isTaskRepositoryBranchEditable(task, taskRepository);
+  const value = editable ? branch ?? taskRepository.base_branch : taskRepository.base_branch;
+  const fieldId = `repository-base-${taskRepository.id}`;
 
   return (
     <div className="flex flex-wrap items-center gap-2 border-t border-border py-2 first:border-t-0">
@@ -51,6 +58,28 @@ function TaskRepositoryRow({
           }
         />
       )}
+      <form className="flex w-full min-w-0 items-end gap-2" onSubmit={(event) => {
+        event.preventDefault();
+        if (!editable || updateRepository.isPending || !value.trim() || value.trim() === taskRepository.base_branch) return;
+        updateRepository.mutate({ id: taskRepository.id, base_branch: value.trim() }, {
+          onSuccess: () => setBranch(null),
+          onError: toastError("Не удалось изменить базовую ветку"),
+        });
+      }}>
+        <div className="min-w-0 flex-1">
+          <Label htmlFor={fieldId}>Базовая ветка</Label>
+          <Input id={fieldId} aria-label={`Базовая ветка ${name}`} value={value}
+            onChange={(event) => setBranch(event.target.value)}
+            disabled={!editable || updateRepository.isPending}
+            title={editable ? "Ветка, от которой начнётся работа задачи" : "Недоступно после начала работы с репозиторием"}
+          />
+        </div>
+        {editable && <Button type="submit" size="icon" variant="secondary"
+          aria-label={`Сохранить базовую ветку ${name}`} title="Сохранить базовую ветку"
+          disabled={updateRepository.isPending || !value.trim() || value.trim() === taskRepository.base_branch}>
+          <Check className="size-4" />
+        </Button>}
+      </form>
       <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 font-mono text-meta text-text-3">
         <GitBranch className="size-3 shrink-0" />
         <span className="min-w-0 [overflow-wrap:anywhere]">

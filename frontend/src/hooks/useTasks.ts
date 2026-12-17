@@ -451,6 +451,15 @@ export function useAddTaskRepositories(taskId: string) {
   );
 }
 
+/** Базовая ветка редактируется до начала работы с репозиторием. */
+export function useUpdateTaskRepository(taskId: string) {
+  return useInvalidatingMutation(
+    ({ id, base_branch }: { id: string; base_branch: string }) =>
+      api.patch<TaskRepository>(`/tasks/${taskId}/repositories/${id}`, { base_branch }),
+    [taskKeys.repositories(taskId)],
+  );
+}
+
 /** Раздел 3.2: убирается только ещё не склонированный репозиторий. */
 export function useRemoveTaskRepository(taskId: string) {
   return useInvalidatingMutation(

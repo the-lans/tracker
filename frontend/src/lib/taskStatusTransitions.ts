@@ -68,6 +68,11 @@ export function isDuplicable(task: Task): boolean {
  * Зеркало `remove_task_repository` backend (раздел 3.2): убрать можно ещё не
  * склонированный репозиторий, пока сессией задачи никто не владеет.
  */
+/** Зеркало проверки изменения базовой ветки в API. */
+export function isTaskRepositoryBranchEditable(task: Task, taskRepository: TaskRepository): boolean {
+  return taskRepository.cloned_at === null && isPreLaunch(task.status) && !task.chat_active;
+}
+
 export function isTaskRepositoryRemovable(task: Task, taskRepository: TaskRepository): boolean {
   return (
     taskRepository.cloned_at === null &&

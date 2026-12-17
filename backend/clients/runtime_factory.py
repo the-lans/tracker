@@ -7,7 +7,6 @@ from __future__ import annotations
 import copy
 import json
 import re
-import shlex
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,44 +23,14 @@ from clients.codex_client import CodexClient
 from clients.codex_prompts import workspace_instructions
 from clients.host_tools import HostTool, definitions
 from prompts.agent import PLAN_ACCEPTED_MESSAGE
+from services.plan_shell import is_plan_shell_read
 
 if TYPE_CHECKING:
     from clients.claude_agent import ClaudeAgentClientProtocol
 
-_READ_PROGRAMS = frozenset({"pwd", "cat", "head", "tail", "wc", "ls"})
-_RG_FLAGS = frozenset(
-    {"-n", "-i", "-l", "-S", "-s", "-F", "--files", "--hidden", "--glob", "-g", "--"}
-)
-_SED_MIN_ARGS = 4
 _PATCH_PATHS = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE
 )
-_SHELL_SYNTAX = re.compile(r"[;&|<>`$\n\r]")
-
-
-def read_command(command: str) -> bool:
-    """
-    Только простое чтение: неизвестные команды не получают льготных прав.
-    """
-    if _SHELL_SYNTAX.search(command):
-        return False
-    try:
-        argv = shlex.split(command)
-    except ValueError:
-        return False
-    if not argv or "/" in argv[0]:
-        return False
-    if argv[0] in _READ_PROGRAMS:
-        return True
-    if argv[0] == "rg":
-        return all(not arg.startswith("-") or arg in _RG_FLAGS for arg in argv[1:])
-    if argv[0] == "sed":
-        return (
-            len(argv) >= _SED_MIN_ARGS
-            and argv[1] == "-n"
-            and bool(re.fullmatch(r"\d+(?:,\d+)?p", argv[2]))
-        )
-    return False
 
 
 def patch_command(command: str) -> str | None:
@@ -103,26 +72,19 @@ class RuntimeFactory:
         if name in {"exec_command", "shell_command", "shell"}:
             name = "Bash"
             args = {**args, "command": args.get("command", args.get("cmd", ""))}
-        elif name == "write_stdin":
-            name = "Bash"
-            args = {**args, "command": args.get("chars", "")}
         elif name == "apply_patch":
             args = {
                 **args,
                 "command": args.get("command", args.get("input", args.get("patch", ""))),
             }
-        if name == "Bash" and original_name != "write_stdin":
+        if name == "Bash":
             command = str(args.get("command", ""))
             patch = patch_command(command)
             if patch is not None:
                 name, args = "apply_patch", {"command": patch}
             elif re.match(r"apply_patch(?:\s|$)", command.lstrip()):
                 return ToolDecision(False, "Для patch разрешён только один quoted heredoc")
-        if (
-            name == "Bash"
-            and original_name != "write_stdin"
-            and read_command(str(args.get("command", "")))
-        ):
+        if name == "Bash" and is_plan_shell_read(str(args.get("command", ""))):
             name = "Read"
         if name in {"apply_patch", "Edit", "Write"} and "command" in args:
             paths = _PATCH_PATHS.findall(args["command"])

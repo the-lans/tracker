@@ -48,6 +48,12 @@ class TaskRepositoryAttachRequest(BaseModel):
     base_branch: str | None = None
 
 
+class TaskRepositoryUpdateRequest(BaseModel):
+    """Базовая ветка ещё не запущенного репозитория задачи."""
+
+    base_branch: str
+
+
 class TaskRepositoriesAddRequest(BaseModel):
     """Раздел 3.2: репозитории, добавляемые к уже созданной задаче."""
 

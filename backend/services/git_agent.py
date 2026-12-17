@@ -49,6 +49,7 @@ from services.git_ops import (
     trusted_repository_env,
 )
 from services.git_snapshot import GitSnapshot
+from services.plan_tools import plan_tool_permission
 from services.redis_connection import redis_connection
 from services.repository_validation import validate_branch_name
 from services.session_heartbeat import require_session_owner
@@ -540,7 +541,9 @@ async def _execute_operation(
     if current.status not in MANUAL_REQUEST_STATUSES:
         raise ConflictError("Задача больше не принимает операции сессии")
     if current.current_permission_mode is PermissionMode.PLAN:
-        raise ForbiddenError("Git-операции запрещены в режиме планирования")
+        decision = plan_tool_permission(f"mcp__tracker-git__{name}", args)
+        if not decision.allow:
+            raise ForbiddenError(decision.message)
     async with (
         redis_connection() as redis,
         acquire_task_operation_lock(

@@ -22,6 +22,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -56,6 +57,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine  # noqa: E4
 from sqlalchemy.orm import Session, SessionTransaction  # noqa: E402
 
 from services import container_monitor  # noqa: E402
+from services.plan_mode import ActiveNodeContext, _PermissionCallback  # noqa: E402
 from tests.cliproxy_support import FakeCliproxy  # noqa: E402
 from tests.worker_support import WorkerEnv, install_worker_env  # noqa: E402
 
@@ -471,3 +473,16 @@ def isolated_disk_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         path = tmp_path / name
         path.mkdir(parents=True, exist_ok=True)
         monkeypatch.setenv(key, str(path))
+
+
+@pytest.fixture
+def planning_permissions() -> _PermissionCallback:
+    """
+    Активный ход плана: политика не должна обращаться к БД для классификации.
+    """
+    return _PermissionCallback(
+        context=ActiveNodeContext(task_id=uuid.uuid4(), node_log_id=uuid.uuid4(), plan_mode=True),
+        session_factory=Mock(side_effect=AssertionError("Политика открыла соединение с БД")),
+        redis_client=AsyncMock(),
+        decision_wait_timeout_seconds=None,
+    )
