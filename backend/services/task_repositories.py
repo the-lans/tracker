@@ -134,3 +134,21 @@ async def remove_task_repository(
         )
     await db_session.delete(task_repository)
     await db_session.commit()
+
+
+async def update_task_repository_branch(
+    db_session: AsyncSession, *, task: Task, task_repository_id: uuid.UUID, base_branch: str
+) -> TaskRepository:
+    """
+    Менять базу можно до клонирования, без гонки с захватом задачи воркером.
+    """
+    await lock_task_row(db_session, task.id)
+    attached = await db_session.get(TaskRepository, task_repository_id, populate_existing=True)
+    if attached is None or attached.task_id != task.id:
+        raise NotFoundError("Репозиторий задачи не найден")
+    if task.status not in PRE_LAUNCH_STATUSES or task.chat_active or attached.cloned_at is not None:
+        raise ConflictError("Базовую ветку можно изменить только до начала работы с репозиторием")
+    validate_branch_name(base_branch)
+    attached.base_branch = base_branch
+    await db_session.commit()
+    return attached

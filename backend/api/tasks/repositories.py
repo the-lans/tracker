@@ -9,7 +9,11 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
-from api.schemas import TaskRepositoriesAddRequest, TaskRepositoryResponse
+from api.schemas import (
+    TaskRepositoriesAddRequest,
+    TaskRepositoryResponse,
+    TaskRepositoryUpdateRequest,
+)
 from api.tasks.common import TASKS_PREFIX, TASKS_TAGS, get_task_or_404, publish_signal
 from db.models.tasks import TaskRepository
 from db.models.users import User
@@ -18,6 +22,7 @@ from services.task_repositories import (
     RepositoryAttachment,
     add_task_repositories,
     remove_task_repository,
+    update_task_repository_branch,
 )
 
 router = APIRouter(prefix=TASKS_PREFIX, tags=TASKS_TAGS)
@@ -62,3 +67,17 @@ async def remove_repository(
 ) -> None:
     task = await get_task_or_404(db_session, task_id, current_user)
     await remove_task_repository(db_session, task=task, task_repository_id=task_repository_id)
+
+
+@router.patch("/{task_id}/repositories/{task_repository_id}", response_model=TaskRepositoryResponse)
+async def update_repository_branch(
+    task_id: uuid.UUID,
+    task_repository_id: uuid.UUID,
+    body: TaskRepositoryUpdateRequest,
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> TaskRepository:
+    task = await get_task_or_404(db_session, task_id, current_user)
+    return await update_task_repository_branch(
+        db_session, task=task, task_repository_id=task_repository_id, base_branch=body.base_branch
+    )

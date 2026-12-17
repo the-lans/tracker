@@ -61,7 +61,6 @@ from prompts.agent import (
     NO_QUESTIONS_DENIED,
     PLAN_ACCEPTED_MESSAGE,
     PLAN_ACCEPTED_TOOL_DENIED,
-    PLAN_MODE_WRITE_DENIED,
     PLAN_REVISE_DENIED,
     PLANNING_NOT_ACTIVE_DENIED,
     TOOL_DENIED_BY_USER,
@@ -70,6 +69,7 @@ from services.access import get_task_record_or_404
 from services.errors import ConflictError, ValidationError
 from services.maintenance import wait_for_maintenance_end
 from services.plan_execution import accept_plan_execution
+from services.plan_tools import plan_tool_permission
 from services.session_heartbeat import require_session_owner
 from services.task_signal import (
     TaskSignalSubscription,
@@ -659,9 +659,6 @@ def build_can_use_tool_callback(
     return callback.can_use_tool
 
 
-_PLAN_INFORMATION_TOOLS = frozenset({"mcp__tracker-git__readiness", "mcp__tracker-tests__profiles"})
-
-
 PermissionResult = PermissionResultAllow | PermissionResultDeny
 
 
@@ -708,12 +705,13 @@ class _PermissionCallback:
             if tool_name == EXIT_PLAN_MODE_TOOL:
                 return await self._review_plan(tool_input)
             return await self._answer_questions(tool_input)
+        if context.plan_mode:
+            decision = plan_tool_permission(tool_name, tool_input)
+            if decision.allow:
+                return PermissionResultAllow()
+            return PermissionResultDeny(message=decision.message, interrupt=False)
         if tool_name in {"Read", "Glob", "Grep"}:
             return PermissionResultAllow()
-        if context.plan_mode:
-            if tool_name in _PLAN_INFORMATION_TOOLS:
-                return PermissionResultAllow()
-            return PermissionResultDeny(message=PLAN_MODE_WRITE_DENIED, interrupt=False)
         if not active:
             return PermissionResultAllow()
         assert context.task_id is not None

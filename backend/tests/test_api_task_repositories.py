@@ -240,3 +240,95 @@ class TestRemoveRepository:
         response = await authed_client.delete(f"/tasks/{task.id}/repositories/{attached.id}")
 
         assert response.status_code == 404
+
+
+class TestUpdateBaseBranch:
+    @pytest.mark.parametrize("status", [TaskStatus.NEW, TaskStatus.REFINING, TaskStatus.DEFINED])
+    async def test_updates_before_start(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+        status: TaskStatus,
+    ) -> None:
+        task = await make_task(db_session, created_by=current_user.id, status=status)
+        attached = await _attach(
+            db_session, task=task, repository=await make_repository(db_session)
+        )
+        original_work_branch = attached.branch_name
+        result = await authed_client.patch(
+            f"/tasks/{task.id}/repositories/{attached.id}", json={"base_branch": "release/1.2"}
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["base_branch"] == "release/1.2"
+        await db_session.refresh(attached)
+        assert attached.base_branch == "release/1.2"
+        assert attached.branch_name == original_work_branch
+
+    @pytest.mark.parametrize(
+        ("status", "cloned", "chat_active"),
+        [
+            (TaskStatus.NEW, True, False),
+            (TaskStatus.REFINING, False, True),
+            (TaskStatus.QUEUED, False, False),
+            (TaskStatus.IN_PROGRESS, False, False),
+            (TaskStatus.PAUSED, False, False),
+            (TaskStatus.FAILED, False, False),
+            (TaskStatus.DONE, False, False),
+        ],
+    )
+    async def test_locked_after_start(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+        status: TaskStatus,
+        cloned: bool,
+        chat_active: bool,
+    ) -> None:
+        task = await make_task(
+            db_session, created_by=current_user.id, status=status, chat_active=chat_active
+        )
+        attached = await _attach(
+            db_session, task=task, repository=await make_repository(db_session), cloned=cloned
+        )
+        original = attached.base_branch
+        result = await authed_client.patch(
+            f"/tasks/{task.id}/repositories/{attached.id}", json={"base_branch": "dev"}
+        )
+        assert result.status_code == 409, result.text
+        await db_session.refresh(attached)
+        assert attached.base_branch == original
+
+    @pytest.mark.parametrize("branch", ["", "-unsafe", "a..b", "dev; touch file"])
+    async def test_invalid_branch_rejected(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+        branch: str,
+    ) -> None:
+        task = await make_task(db_session, created_by=current_user.id)
+        attached = await _attach(
+            db_session, task=task, repository=await make_repository(db_session)
+        )
+        result = await authed_client.patch(
+            f"/tasks/{task.id}/repositories/{attached.id}", json={"base_branch": branch}
+        )
+        assert result.status_code == 422, result.text
+
+    async def test_foreign_binding_rejected(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+    ) -> None:
+        task = await make_task(db_session, created_by=current_user.id)
+        other = await make_task(db_session, created_by=current_user.id)
+        attached = await _attach(
+            db_session, task=other, repository=await make_repository(db_session)
+        )
+        result = await authed_client.patch(
+            f"/tasks/{task.id}/repositories/{attached.id}", json={"base_branch": "dev"}
+        )
+        assert result.status_code == 404

@@ -103,4 +103,52 @@ describe("TaskRepositoriesCard", () => {
       { method: "DELETE", path: "/tasks/t1/repositories/tr1", body: undefined },
     ]);
   });
+
+  test("сохраняет базовую ветку до запуска", async ({ api }) => {
+    let attached = makeTaskRepository({ id: "tr1", repository_id: "r1", base_branch: "master", cloned_at: null });
+    api.respond("GET /tasks/t1/repositories", () => [attached]);
+    api.respond("GET /repositories", [makeRepository({ id: "r1", name: "backend" })]);
+    api.respond("PATCH /tasks/t1/repositories/tr1", () => {
+      attached = { ...attached, base_branch: "dev" };
+      return attached;
+    });
+    const { user } = renderCard({ status: TaskStatus.NEW });
+    const field = await screen.findByRole("textbox", { name: "Базовая ветка backend" });
+    await user.clear(field);
+    await user.type(field, "dev");
+    await user.click(screen.getByRole("button", { name: "Сохранить базовую ветку backend" }));
+    expect(api.mutations()).toEqual([{ method: "PATCH", path: "/tasks/t1/repositories/tr1", body: { base_branch: "dev" } }]);
+    expect(await screen.findByDisplayValue("dev")).toBeEnabled();
+  });
+
+  test.for([
+    { status: TaskStatus.QUEUED, cloned: false, chat: false },
+    { status: TaskStatus.IN_PROGRESS, cloned: false, chat: false },
+    { status: TaskStatus.PAUSED, cloned: false, chat: false },
+    { status: TaskStatus.FAILED, cloned: false, chat: false },
+    { status: TaskStatus.NEW, cloned: true, chat: false },
+    { status: TaskStatus.REFINING, cloned: false, chat: true },
+  ])("блокирует базовую ветку: $status / cloned=$cloned / chat=$chat", async ({ status, cloned, chat }, { api }) => {
+    api.respond("GET /tasks/t1/repositories", [makeTaskRepository({ id: "tr1", repository_id: "r1", cloned_at: cloned ? "2026-12-17T00:00:00Z" : null })]);
+    api.respond("GET /repositories", [makeRepository({ id: "r1", name: "backend" })]);
+    renderCard({ status, chat_active: chat });
+    expect(await screen.findByRole("textbox", { name: "Базовая ветка backend" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Сохранить базовую ветку backend" })).not.toBeInTheDocument();
+  });
+
+
+  test("блокирует поле при старте и показывает сохранённую ветку вместо черновика", async ({ api }) => {
+    const task = makeTask({ id: "t1", status: TaskStatus.NEW });
+    api.respond("GET /tasks/t1/repositories", [makeTaskRepository({ id: "tr1", repository_id: "r1", base_branch: "master", cloned_at: null })]);
+    api.respond("GET /repositories", [makeRepository({ id: "r1", name: "backend" })]);
+    const { user, rerender } = renderWithProviders(<TaskRepositoriesCard task={task} />);
+    const field = await screen.findByRole("textbox", { name: "Базовая ветка backend" });
+    await user.clear(field);
+    await user.type(field, "unsaved");
+    rerender(<TaskRepositoriesCard task={{ ...task, status: TaskStatus.QUEUED }} />);
+    expect(field).toBeDisabled();
+    expect(field).toHaveValue("master");
+    expect(api.mutations()).toEqual([]);
+  });
+
 });

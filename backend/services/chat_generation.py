@@ -175,7 +175,9 @@ def output_permission(
     async def can_use_tool(
         tool_name: str, tool_input: dict[str, Any], _context: ToolPermissionContext
     ) -> PermissionResultAllow | PermissionResultDeny:
-        if tool_name in {"Read", "Glob", "Grep", "Bash"} or tool_name.startswith("mcp__"):
+        if tool_name in {"Read", "Glob", "Grep", "Bash", "write_stdin"} or tool_name.startswith(
+            "mcp__"
+        ):
             return PermissionResultAllow()
         if tool_name in {"Write", "Edit"}:
             raw = tool_input.get("file_path")
@@ -753,6 +755,7 @@ async def _execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> d
             "chat_generation_failed", chat_id=str(chat_id), generation_id=str(generation_id)
         )
         from services.disk_monitor import disk_error_message
+
         message = disk_error_message(exc) or (
             exc.message
             if isinstance(

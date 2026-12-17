@@ -21,6 +21,7 @@ from clients.agent_permissions import PolicyServer, ToolDecision
 from clients.claude_agent import TrackerSdkClient
 from clients.runtime_factory import RuntimeFactory
 from services.chat_generation import output_permission
+from services.plan_mode import _PermissionCallback
 
 HOOK = Path(__file__).resolve().parents[2] / "runners/tracker-session/policy_hook.py"
 
@@ -84,6 +85,8 @@ class TestChatImagePolicy:
         "tool,arguments,allowed",
         [
             ("view_image", {"path": "incoming/screenshot.jpg"}, True),
+            ("write_stdin", {"session_id": 1, "chars": ""}, True),
+            ("write_stdin", {"session_id": 1, "chars": "answer\n"}, True),
             ("Read", {"file_path": "incoming/screenshot.jpg"}, True),
             ("Write", {"file_path": "output/result.txt"}, True),
             ("Write", {"file_path": "incoming/result.txt"}, False),
@@ -105,6 +108,56 @@ class TestChatImagePolicy:
             cwd=str(tmp_path), can_use_tool=output_permission(output, tmp_path)
         )
         factory = RuntimeFactory(TrackerSdkClient(options=options), ClientCallbacks())
+        server = PolicyServer(socket_path, factory.authorize)
+        await server.start()
+        try:
+            result = await invoke_hook(socket_path, server.token, tool=tool, arguments=arguments)
+            if allowed:
+                assert result == {}
+            else:
+                assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+        finally:
+            await server.close()
+
+
+class TestPlanningPolicyHook:
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "allowed"),
+        [
+            ("exec_command", {"cmd": "rg --files .; sed -n '1,100p' README.md"}, True),
+            ("exec_command", {"cmd": "rg -n 'def .*' ."}, True),
+            ("exec_command", {"cmd": "find . -name '*.py' -print"}, True),
+            (
+                "exec_command",
+                {
+                    "cmd": "git --no-pager --no-optional-locks -c core.fsmonitor=false "
+                    "diff -- README.md --no-ext-diff --no-textconv"
+                },
+                False,
+            ),
+            ("mcp__atlassian__confluence_get_page", {"page_id": "1"}, True),
+            ("mcp__tracker-knowledge__read", {"entry_id": "1"}, True),
+            ("write_stdin", {"session_id": 1, "chars": ""}, True),
+            ("write_stdin", {"session_id": 1, "chars": "rg --files"}, False),
+            ("exec_command", {"cmd": "sed -n '1p' -f commands README.md"}, False),
+            ("mcp__tracker-knowledge__write", {}, False),
+            ("mcp__unknown__read", {}, False),
+        ],
+    )
+    async def test_real_hook(
+        self,
+        socket_path: Path,
+        planning_permissions: _PermissionCallback,
+        tool: str,
+        arguments: dict[str, Any],
+        allowed: bool,
+    ) -> None:
+        factory = RuntimeFactory(
+            TrackerSdkClient(
+                options=ClaudeAgentOptions(can_use_tool=planning_permissions.can_use_tool)
+            ),
+            ClientCallbacks(),
+        )
         server = PolicyServer(socket_path, factory.authorize)
         await server.start()
         try:

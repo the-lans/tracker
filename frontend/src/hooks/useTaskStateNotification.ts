@@ -13,8 +13,13 @@ const messages: Partial<Record<TaskStatus, string>> = {
   [TaskStatus.FAILED]: "Задача завершилась с ошибкой",
 };
 
-/** Отмечает новые изменения, а не статус при первоначальном открытии задачи. */
+const attentionStatuses = new Set<TaskStatus>([
+  TaskStatus.PAUSED, TaskStatus.PLAN_REVIEW, TaskStatus.AWAITING_INPUT, TaskStatus.REBASE_CONFLICT,
+]);
+
+/** Отмечает требующие внимания переходы, а не первоначальное открытие задачи. */
 export function useTaskStateNotification(task: Task | undefined) {
+  const clearNotification = useRef<(() => void) | undefined>(undefined);
   const previous = useRef<{ id: string; status: TaskStatus } | undefined>(undefined);
   useEffect(() => {
     const title = document.title;
@@ -33,12 +38,14 @@ export function useTaskStateNotification(task: Task | undefined) {
         else icon.setAttribute(name, value);
       }
     };
+    clearNotification.current = clear;
     const acknowledge = () => {
       if (document.visibilityState === "visible") clear();
     };
     document.addEventListener("pointerdown", acknowledge);
     document.addEventListener("keydown", acknowledge);
     return () => {
+      clearNotification.current = undefined;
       clear();
       if (!existing) icon.remove();
       document.removeEventListener("pointerdown", acknowledge);
@@ -57,6 +64,10 @@ export function useTaskStateNotification(task: Task | undefined) {
       classNames: { description: "line-clamp-2 break-words" },
       id: `task-state-${task.id}`,
     });
+    if (!attentionStatuses.has(task.status)) {
+      clearNotification.current?.();
+      return;
+    }
     document.title = `${task.code} — ${message}`;
     const icon = document.querySelector<HTMLLinkElement>('link[rel~="icon"]');
     if (icon) {

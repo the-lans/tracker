@@ -9,7 +9,7 @@ vi.mock("sonner", () => ({ toast: vi.fn() }));
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); document.head.innerHTML = ""; document.title = ""; });
 
 describe("task state notifications", () => {
-  it.each([TaskStatus.PAUSED, TaskStatus.PLAN_REVIEW, TaskStatus.AWAITING_INPUT, TaskStatus.DONE, TaskStatus.FAILED])("отмечает %s, не дублирует и снимает отметку при возвращении", (status) => {
+  it.each([TaskStatus.PAUSED, TaskStatus.PLAN_REVIEW, TaskStatus.AWAITING_INPUT, TaskStatus.REBASE_CONFLICT])("отмечает %s, не дублирует и снимает отметку при возвращении", (status) => {
     document.title = "Tracker";
     document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="/favicon.svg">');
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
@@ -50,7 +50,7 @@ describe("task state notifications", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const task = makeTask({ status: TaskStatus.IN_PROGRESS });
     const { rerender } = renderHook(({ value }) => useTaskStateNotification(value), { initialProps: { value: task } });
-    rerender({ value: { ...task, status: TaskStatus.DONE } });
+    rerender({ value: { ...task, status: TaskStatus.PLAN_REVIEW } });
     expect(toast).toHaveBeenCalledTimes(1);
     expect(document.title).toContain(task.code);
     expect(document.title).not.toContain("🔴");
@@ -101,4 +101,26 @@ describe("task state notifications", () => {
     rerender({ value: { ...task, id: "other", status: TaskStatus.FAILED } });
     expect(toast).toHaveBeenCalledTimes(1);
   });
+
+  it.each([TaskStatus.IN_PROGRESS, TaskStatus.QUEUED, TaskStatus.AWAITING_LIMIT, TaskStatus.DONE, TaskStatus.FAILED])("не отмечает %s и снимает прежнюю точку", (status) => {
+    document.title = "Tracker";
+    document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="/favicon.svg">');
+    const task = makeTask({ status: TaskStatus.IN_PROGRESS });
+    const { rerender } = renderHook(({ value }) => useTaskStateNotification(value), { initialProps: { value: task } });
+    rerender({ value: { ...task, status: TaskStatus.PAUSED } });
+    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon-unread.png");
+    rerender({ value: { ...task, status } });
+    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon.svg");
+    expect(document.title).toBe("Tracker");
+  });
+
+  it("при запуске из очереди уведомляет без красной точки", () => {
+    document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="/favicon.svg">');
+    const task = makeTask({ status: TaskStatus.QUEUED });
+    const { rerender } = renderHook(({ value }) => useTaskStateNotification(value), { initialProps: { value: task } });
+    rerender({ value: { ...task, status: TaskStatus.IN_PROGRESS } });
+    expect(toast).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('link[rel="icon"]')?.getAttribute("href")).toBe("/favicon.svg");
+  });
+
 });

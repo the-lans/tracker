@@ -60,6 +60,7 @@ from services.plan_mode import (
     parse_decision,
     record_user_decision,
 )
+from services.plan_tools import plan_tool_permission
 from services.task_signal import publish_task_signal
 from services.task_status import plan_accepted_in_run
 from tests.fakes import patch_plan_mode_signals
@@ -777,7 +778,7 @@ class TestOtherTools:
         assert result.behavior == behavior
         if behavior == "deny":
             assert isinstance(result, PermissionResultDeny)
-            assert result.message == PLAN_MODE_WRITE_DENIED
+            assert result.message == plan_tool_permission(tool_name, {}).message
 
     async def test_writes_denied_in_plan_mode(self, db_session: AsyncSession) -> None:
         """Раздел 9.1: в режиме планирования агент не меняет файлы."""

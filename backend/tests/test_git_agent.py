@@ -26,7 +26,7 @@ from db.models.enums import MergeStatus, PermissionMode, RepositoryRole, TaskSta
 from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from services import git_agent, git_ops, task_workspace
-from services.errors import ConflictError, ForbiddenError, ValidationError
+from services.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from services.git_credentials import GitlabApiAccess
 from services.nodes.dispatch import execute_llm_node
 from services.test_run_output import MCP_RESPONSE_BYTES
@@ -840,3 +840,50 @@ class TestSessionGit:
                 redis_client=AsyncMock(),
             )
         assert events == ["locked", "cancelled", "released"]
+
+
+class TestPlanningGitAccess:
+    @pytest.mark.parametrize("capability", ["git", "merge_request"])
+    async def test_access_check_keeps_repository_guard(
+        self,
+        git_workspace: WorkspaceValues,
+        monkeypatch: pytest.MonkeyPatch,
+        capability: str,
+    ) -> None:
+        _, repository, binding, _, task = git_workspace
+        task.current_permission_mode = PermissionMode.PLAN
+        db = AsyncMock()
+        execute = AsyncMock(return_value={"git_read": "passed", "git_write": "not_verified"})
+
+        @asynccontextmanager
+        async def redis() -> AsyncIterator[AsyncMock]:
+            yield AsyncMock()
+
+        @asynccontextmanager
+        async def lock(*args: Any, **kwargs: Any) -> AsyncIterator[None]:
+            yield
+
+        monkeypatch.setattr(git_agent, "redis_connection", redis)
+        monkeypatch.setattr(git_agent, "acquire_task_operation_lock", lock)
+        monkeypatch.setattr(git_agent, "repository_operation", execute)
+        args = {"repository_id": str(repository.id), "capability": capability}
+        result = await git_agent._execute_operation(
+            db=db,
+            current=task,
+            repositories=[(binding, repository)],
+            name="check_access",
+            args=args,
+        )
+        assert json.loads(result["content"][0]["text"])["git_read"] == "passed"
+        execute.assert_awaited_once()
+        db.commit.assert_not_awaited()
+        execute.reset_mock()
+        with pytest.raises(NotFoundError):
+            await git_agent._execute_operation(
+                db=db, current=task, repositories=[], name="check_access", args=args
+            )
+        with pytest.raises(ForbiddenError):
+            await git_agent._execute_operation(
+                db=db, current=task, repositories=[(binding, repository)], name="push", args=args
+            )
+        execute.assert_not_awaited()
