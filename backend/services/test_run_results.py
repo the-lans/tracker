@@ -17,6 +17,19 @@ RESULT_WRITE_RETRY_DELAY_SECONDS = 0.5
 FINALIZATION_WARNING_TTL_SECONDS = 1800
 
 
+class PytestSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    passed: int = Field(ge=0)
+    failed: int = Field(ge=0)
+    errors: int = Field(ge=0)
+    coverage_failed: bool
+
+    @property
+    def tests_passed(self) -> bool:
+        return self.passed > 0 and self.failed == 0 and self.errors == 0
+
+
 class ExecutionResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -27,6 +40,7 @@ class ExecutionResult(BaseModel):
     ]
     exit_code: int | None = None
     command_started: bool
+    pytest_summary: PytestSummary | None = None
     termination_reason: str | None = None
     error: str | None = Field(default=None, max_length=RESULT_ERROR_CHARS)
     phase: Literal["diagnostics", "reports", "cleanup", "done"] = "diagnostics"

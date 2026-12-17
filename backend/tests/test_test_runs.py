@@ -31,6 +31,7 @@ from services.distributed_lock import lock_key
 from services.errors import ConflictError, ValidationError
 from services.test_profile import detect_directory
 from services.test_run_metrics import ContainerResources, RunResources, TestRunMonitor
+from services.tracker_pytest_reporter import START_PREFIX, SUMMARY_PREFIX
 from tasks import test_runs as jobs
 from tasks.test_runs import cleanup_test_run
 from tests.factories import make_task
@@ -321,13 +322,13 @@ class TestComposeIsolation:
 
     async def test_prepare_preserves_compose_dollar_escaping(
         self,
-        tmp_path: Path,
+        repos_root: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
 
-        directory = tmp_path / "task" / ".tracker-test-runs" / str(uuid.uuid4())
+        directory = repos_root / "task" / ".tracker-test-runs" / str(uuid.uuid4())
         directory.mkdir(parents=True)
-        repo = tmp_path / "task" / "repo"
+        repo = repos_root / "task" / "repo"
         (repo / ".git").mkdir(parents=True)
         (repo / "compose.yml").write_text("services: {}")
         run = TestRun(
@@ -1423,12 +1424,19 @@ class TestMetricFailureIsolation:
             ),
         )
 
+    @pytest.mark.parametrize(
+        ("coverage_failed", "command_failed"), [(False, True), (True, False), (True, True)]
+    )
     async def test_result_and_cleanup(
         self,
+        *,
         configured_task: tuple[Task, Repository],
         db_session: AsyncSession,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        authed_client: AsyncClient,
+        coverage_failed: bool,
+        command_failed: bool,
     ) -> None:
 
         task, repository = configured_task
@@ -1452,11 +1460,28 @@ class TestMetricFailureIsolation:
 
         monkeypatch.setattr(test_runs, "update_run", update)
         monkeypatch.setattr(test_runs, "prepare", AsyncMock())
-        monkeypatch.setattr(
-            test_runs.ComposeExecutor,
-            "command",
-            AsyncMock(side_effect=test_runs.ComposeFailed(1, "test failed")),
-        )
+
+        async def command(executor: test_runs.ComposeExecutor, *args: Any, **kwargs: Any) -> str:
+            if coverage_failed:
+                executor.pytest_failures.feed(
+                    START_PREFIX
+                    + "{}\n"
+                    + SUMMARY_PREFIX
+                    + json.dumps(
+                        {
+                            "passed": 24,
+                            "failed": 0,
+                            "errors": 0,
+                            "coverage_failed": True,
+                        }
+                    )
+                    + "\n"
+                )
+                if not command_failed:
+                    return "tests passed; coverage below threshold"
+            raise test_runs.ComposeFailed(1, "test failed")
+
+        monkeypatch.setattr(test_runs.ComposeExecutor, "command", command)
         monkeypatch.setattr(TestRunMonitor, "sample", AsyncMock(return_value=RunResources()))
         monkeypatch.setattr(
             TestRunMonitor, "finish", AsyncMock(side_effect=RuntimeError("diagnostic failed"))
@@ -1466,7 +1491,26 @@ class TestMetricFailureIsolation:
         monkeypatch.setattr(test_runs, "cleanup_run", cleanup)
         await test_runs.execute_run(run.id)
         await db_session.refresh(run)
-        assert run.status == "failed" and run.exit_code == 1
+        assert run.status == ("failed" if command_failed else "passed")
+        assert run.exit_code == (1 if command_failed else 0)
+        assert run.execution_result is not None
+        assert run.error == ("Проверки не прошли (код 1)" if command_failed else None)
+        if coverage_failed:
+            assert run.execution_result["pytest_summary"]["passed"] == 24
+        else:
+            assert run.execution_result["pytest_summary"] is None
+        listing = await authed_client.get(f"/tasks/{task.id}/test-runs")
+        assert listing.status_code == 200
+        assert (
+            listing.json()[0]["execution_result"]["pytest_summary"]
+            == run.execution_result["pytest_summary"]
+        )
+        detail = await authed_client.get(f"/tasks/{task.id}/test-runs/{run.id}")
+        assert detail.status_code == 200
+        assert (
+            detail.json()["execution_result"]["pytest_summary"]
+            == run.execution_result["pytest_summary"]
+        )
         assert run.finished_at is not None
         assert RunResources.model_validate(run.resource_usage).finalized
         cleanup.assert_awaited_once()

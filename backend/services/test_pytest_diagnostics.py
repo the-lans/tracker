@@ -9,8 +9,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from services.docker_mounts import mapped_mount_args
-from services.tracker_pytest_reporter import PREFIX
+from services.test_run_results import PytestSummary
+from services.tracker_pytest_reporter import PREFIX, START_PREFIX, SUMMARY_PREFIX
 
 MAX_RECORDS = 10
 MAX_LINE = 48_000
@@ -61,6 +64,9 @@ class FailureStream:
         self.discarding = False
         self.failures: list[dict[str, str]] = []
         self.count = 0
+        self.summary: PytestSummary | None = None
+        self.sessions_started = 0
+        self.sessions_completed = 0
 
     def feed(self, text: str) -> None:
         # Не сохраняем произвольные длинные строки и не парсим их хвост как маркер.
@@ -78,6 +84,12 @@ class FailureStream:
                 self.discarding = False
 
     def _line(self, line: str) -> None:
+        if line == START_PREFIX + "{}":
+            self.sessions_started += 1
+            return
+        if line.startswith(SUMMARY_PREFIX):
+            self._summary(line[len(SUMMARY_PREFIX) :])
+            return
         if not line.startswith(PREFIX):
             return
         try:
@@ -99,3 +111,27 @@ class FailureStream:
             }
         )
         del self.failures[:-MAX_RECORDS]
+
+    def _summary(self, record: str) -> None:
+        try:
+            summary = PytestSummary.model_validate_json(record)
+        except ValidationError:
+            return
+        self.sessions_completed += 1
+        previous = self.summary
+        if previous is not None:
+            summary.passed += previous.passed
+            summary.failed += previous.failed
+            summary.errors += previous.errors
+            summary.coverage_failed |= previous.coverage_failed
+        self.summary = summary
+
+    @property
+    def completed_summary(self) -> PytestSummary | None:
+        if (
+            self.count
+            or not self.sessions_started
+            or self.sessions_started != self.sessions_completed
+        ):
+            return None
+        return self.summary

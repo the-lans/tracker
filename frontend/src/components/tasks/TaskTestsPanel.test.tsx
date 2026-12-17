@@ -211,3 +211,37 @@ for (const phase of ["diagnostics", "reports", "cleanup", "done"] as const) {
     expect(screen.getAllByText("Ошибка отчёта")).toHaveLength(1);
   });
 }
+
+const coverageCases = [
+  { name: "успех тестов при провале покрытия", passed: 24, failed: 0, errors: 0, coverage_failed: true, showCoverage: true },
+  { name: "падение теста", passed: 23, failed: 1, errors: 0, coverage_failed: true, showCoverage: false },
+  { name: "ошибка фикстуры", passed: 23, failed: 0, errors: 1, coverage_failed: true, showCoverage: false },
+  { name: "нет выполненных тестов", passed: 0, failed: 0, errors: 0, coverage_failed: true, showCoverage: false },
+  { name: "другая ошибка команды", passed: 24, failed: 0, errors: 0, coverage_failed: false, showCoverage: false },
+  { name: "ошибка следующей команды при провале покрытия", passed: 24, failed: 0, errors: 0, coverage_failed: true, showCoverage: false },
+];
+for (const { name, showCoverage, ...summary } of coverageCases) {
+  test(`итог покрытия: ${name}`, async ({ api }) => {
+    api.respond("GET /tasks/task/test-runs", [{
+      id: "run", task_id: "task", repository_id: "repo", check: "integration", source: "manual",
+      status: showCoverage ? "passed" : "failed", cleanup_status: "done", cleanup_error: null,
+      exit_code: showCoverage ? 0 : 1, logs: "", error: null, report_files: [],
+      created_at: "2026-12-17T12:00:00Z", started_at: "2026-12-17T12:00:00Z", finished_at: "2026-12-17T12:01:00Z",
+      execution_result: { status: showCoverage ? "passed" : "failed", command_started: true, phase: "done", exit_code: showCoverage ? 0 : 1,
+        attempt_started_at: "2026-12-17T12:00:00Z", completed_at: "2026-12-17T12:01:00Z",
+        pytest_summary: summary },
+    }]);
+    renderWithProviders(<TaskTestsPanel taskId="task" />);
+    await screen.findByText(/Код завершения/);
+    if (showCoverage) {
+      expect(screen.getByText("Успешно")).toBeInTheDocument();
+      expect(screen.getAllByText(/Тесты прошли/).length).toBeGreaterThan(0);
+      expect(screen.getByText("Порог покрытия не достигнут")).toBeInTheDocument();
+      expect(screen.queryByText("Тесты не прошли")).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText("Тесты не прошли")).toBeInTheDocument();
+      expect(screen.queryByText("Порог покрытия не достигнут")).not.toBeInTheDocument();
+      expect(screen.queryByText(/Тесты прошли/)).not.toBeInTheDocument();
+    }
+  });
+}
