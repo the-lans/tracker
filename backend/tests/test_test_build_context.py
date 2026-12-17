@@ -229,13 +229,13 @@ class TestBuildContext:
 
     async def test_runtime_manifest(
         self,
-        tmp_path: Path,
+        repos_root: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
 
-        directory = tmp_path / "task" / ".tracker-test-runs" / str(uuid.uuid4())
+        directory = repos_root / "task" / ".tracker-test-runs" / str(uuid.uuid4())
         directory.mkdir(parents=True)
-        repo = tmp_path / "task" / "repo"
+        repo = repos_root / "task" / "repo"
         (repo / ".git").mkdir(parents=True)
         (repo / "compose.yml").write_text("services: {}")
         run = TestRun(
