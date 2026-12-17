@@ -230,14 +230,14 @@ class TestLintPreparation:
     @pytest.mark.parametrize("combined_limit", [False, True])
     async def test_selected_services(
         self,
-        tmp_path: Path,
+        repos_root: Path,
         monkeypatch: pytest.MonkeyPatch,
         dependencies: bool,
         combined_limit: bool,
     ) -> None:
-        repository = tmp_path / "repository"
+        repository = repos_root / "repository"
         (repository / ".git").mkdir(parents=True)
-        directory = tmp_path / "runs" / "run"
+        directory = repos_root / "runs" / "run"
         directory.mkdir(parents=True)
         run = TestRun(
             id=uuid.uuid4(),
@@ -417,37 +417,43 @@ class TestBuilderDiagnosticOrder:
         ("shop-service", True, False),
         ("shop-service", False, False),
         ("master-api", False, False),
+        ("generic", False, False),
         (None, False, True),
         (None, True, True),
     ],
 )
 @pytest.mark.parametrize("named_volume", [False, True])
+@pytest.mark.parametrize("check", ["unit", "focused", "lint"])
 async def test_pool_adapter_preserves_unknown_contract(
     *,
-    tmp_path: Path,
+    repos_root: Path,
     monkeypatch: pytest.MonkeyPatch,
     adapter: str | None,
     custom: bool,
     legacy: bool,
     named_volume: bool,
+    check: str,
 ) -> None:
-    monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path))
-    repository = tmp_path / "repository"
+    repository = repos_root / "repository"
     (repository / ".git").mkdir(parents=True)
     (repository / "compose.yml").write_text("services: {}")
     if legacy:
         settings = repository / "app/shop_service/settings.py"
         settings.parent.mkdir(parents=True)
         settings.touch()
-    directory = tmp_path / "runs" / "run"
+    directory = repos_root / "runs" / "run"
     directory.mkdir(parents=True)
     run = TestRun(
         id=uuid.uuid4(),
         task_id=uuid.uuid4(),
         logs="",
-        check="unit",
+        check=check,
         repository_name="repository",
-        profile={"pool_adapter": adapter, "commands": {"unit": "true"}},
+        profile={
+            "pool_adapter": adapter,
+            "commands": {check: "true"},
+            "start_dependencies": {check: True},
+        },
     )
     executor = test_runs.ComposeExecutor(run, directory)
     executor.admission = {"slot": 0, "memory": 2048 * MIB}
@@ -462,7 +468,7 @@ async def test_pool_adapter_preserves_unknown_contract(
     }
     monkeypatch.setattr(executor, "command", AsyncMock(return_value=json.dumps(config)))
     mount = (
-        docker_mounts.RootMount("volume", "tracker_task_repos", str(tmp_path))
+        docker_mounts.RootMount("volume", "tracker_task_repos", str(repos_root))
         if named_volume
         else None
     )
@@ -470,7 +476,7 @@ async def test_pool_adapter_preserves_unknown_contract(
     monkeypatch.setattr(docker_mounts, "resolve_root_mount", AsyncMock(return_value=mount))
     monkeypatch.setattr(test_runs, "prepare_local_base_images", AsyncMock())
     monkeypatch.setattr(test_runs, "update_run", AsyncMock())
-    monkeypatch.setattr(test_service_pool, "resolve_repos_root", lambda: tmp_path)
+    monkeypatch.setattr(test_service_pool, "resolve_repos_root", lambda: repos_root)
     provision = AsyncMock(return_value={"POSTGRES_HOST": "pooled"})
     monkeypatch.setattr(test_service_pool, "provision", provision)
     monkeypatch.setattr(test_service_pool, "attach_network", AsyncMock())
@@ -478,22 +484,22 @@ async def test_pool_adapter_preserves_unknown_contract(
     monkeypatch.setattr(test_admission, "reserve_pool", AsyncMock(return_value=2048 * MIB))
     await test_runs.prepare(executor)
     result = json.loads((directory / "compose.json").read_text())
-    if executor.pytest_reporter:
-        reporter = next(
-            volume
-            for volume in result["services"]["app"]["volumes"]
-            if volume["target"] == "/opt/tracker-pytest"
-        )
-        assert reporter["read_only"] is True
-        if named_volume:
-            assert reporter["type"] == "volume"
-            assert result["volumes"][reporter["source"]] == {
-                "external": True,
-                "name": "tracker_task_repos",
-            }
-            assert reporter["volume"]["subpath"] == "runs/run/pytest-reporter"
-        else:
-            assert reporter["type"] == "bind"
+    assert executor.pytest_reporter
+    reporter = next(
+        volume
+        for volume in result["services"]["app"]["volumes"]
+        if volume["target"] == "/opt/tracker-pytest"
+    )
+    assert reporter["read_only"] is True
+    if named_volume:
+        assert reporter["type"] == "volume"
+        assert result["volumes"][reporter["source"]] == {
+            "external": True,
+            "name": "tracker_task_repos",
+        }
+        assert reporter["volume"]["subpath"] == "runs/run/pytest-reporter"
+    else:
+        assert reporter["type"] == "bind"
     if (adapter is None and not legacy) or custom:
         provision.assert_not_awaited()
         assert "db" in result["services"]
@@ -503,7 +509,8 @@ async def test_pool_adapter_preserves_unknown_contract(
         provision.assert_awaited_once()
         assert "db" not in result["services"]
         assert run.profile["pool_adapter"] == (adapter or "shop-service")
-        assert result["services"]["app"]["environment"]["PYTEST_WORKERS"] == "1"
+        if adapter != "generic":
+            assert result["services"]["app"]["environment"]["PYTEST_WORKERS"] == "1"
 
 
 class TestCombinedLimits:

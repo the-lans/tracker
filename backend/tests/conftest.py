@@ -462,6 +462,13 @@ def container_prefixes(monkeypatch: pytest.MonkeyPatch) -> ContainerPrefixes:
 
 
 @pytest.fixture
+def repos_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Временный корень, доступный проверкам монтирования каталогов задачи."""
+    monkeypatch.setenv("TRACKER_REPOS_ROOT", str(tmp_path))
+    return tmp_path
+
+
+@pytest.fixture
 def isolated_disk_roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Live-воркеры измеряют реальные файловые системы, поэтому пути должны существовать.

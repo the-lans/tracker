@@ -152,7 +152,7 @@ class TestCommandChecks:
         configured_task: tuple[Task, Repository],
         db_session: AsyncSession,
         monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Path,
+        repos_root: Path,
         services: list[str],
     ) -> None:
         task, repository = configured_task
@@ -161,7 +161,7 @@ class TestCommandChecks:
         run = await create_command_run(
             db_session, task=task, request=command_request(repository, services=services)
         )
-        directory = tmp_path / "task" / ".tracker-test-runs" / str(run.id)
+        directory = repos_root / "task" / ".tracker-test-runs" / str(run.id)
         directory.mkdir(parents=True)
         source = directory.parent.parent / repository.name
         (source / ".git").mkdir(parents=True)
@@ -172,6 +172,15 @@ class TestCommandChecks:
         executor.command = AsyncMock(return_value="")  # type: ignore[method-assign]
         await test_runs.prepare(executor)
         manifest = json.loads((directory / "compose.json").read_text())
+        assert run.profile["pool_adapter"] == "generic"
+        assert executor.pytest_reporter
+        reporter = next(
+            volume
+            for volume in manifest["services"]["app"]["volumes"]
+            if volume["target"] == "/opt/tracker-pytest"
+        )
+        assert reporter["read_only"] is True
+        assert (directory / "pytest-reporter" / "tracker_pytest_reporter.py").is_file()
         assert set(manifest["services"]) == {"app", *("test-" + name for name in services)}
         runner = manifest["services"]["app"]
         assert runner["working_dir"] == "/workspace/repository"

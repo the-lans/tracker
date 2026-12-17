@@ -49,11 +49,17 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
       {!available.length && <p>Профиль тестирования не настроен. Агент может запускать точечные проверки встроенным инструментом.</p>}
       {isLoading && <p>Загрузка прогонов…</p>}
       {error && <p role="alert">Не удалось загрузить прогоны</p>}
-      {runs?.map((run) => <article key={run.id} className="rounded border border-border p-3">
+      {runs?.map((run) => {
+        const summary = run.execution_result?.pytest_summary;
+        const coverageFailed = run.execution_result?.command_started && run.execution_result.status === "passed"
+          && run.execution_result.exit_code === 0 && summary?.coverage_failed
+          && summary.passed > 0 && summary.failed === 0 && summary.errors === 0;
+        return <article key={run.id} className="rounded border border-border p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <strong className="min-w-0 break-words">{repositories?.find((r) => r.id === run.repository_id)?.name} · {run.source === "ci-agent" && run.check === "unit" ? "unit + lint" : run.check}</strong>
           <div className="flex min-w-0 flex-wrap gap-1.5">
             <StatusBadge status={run.status} labels={TEST_RUN_STATUS_LABEL} tones={TEST_RUN_STATUS_TONE} />
+            {coverageFailed && <StatusBadge status="check_error" labels={{ check_error: "Порог покрытия не достигнут" }} tones={TEST_RUN_STATUS_TONE} />}
             <StatusBadge status={run.cleanup_status} labels={TEST_CLEANUP_STATUS_LABEL} tones={TEST_CLEANUP_STATUS_TONE} />
           </div>
           {["queued", "awaiting_limit", "agent", "preparing", "running", "retrying"].includes(run.status) && <Button variant="secondary" disabled={action.isPending || run.cancel_requested}
@@ -112,7 +118,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
             {path.split("/").at(-1)}
           </a>)}
         </div>}
-      </article>)}
+      </article>; })}
       {runs?.length === 0 && <p>Проверки ещё не запускались.</p>}
     </div>
   </section>;

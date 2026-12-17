@@ -1076,15 +1076,14 @@ async def prepare(executor: ComposeExecutor) -> None:
                 for key, value in run.profile.get("environment", {}).items()
             },
         }
-    if profile.pool_adapter in {"shop-service", "master-api"} and run.check != "lint":
-        volume = await reporter_volume(
-            executor.directory, resolve_repos_root(), volumes=config.setdefault("volumes", {})
-        )
-        app = config["services"][profile.service]
-        if any(value.get("target") == "/opt/tracker-pytest" for value in app.get("volumes", [])):
-            raise ValidationError("Путь /opt/tracker-pytest зарезервирован для диагностики")
-        app.setdefault("volumes", []).append(volume)
-        executor.pytest_reporter = True
+    volume = await reporter_volume(
+        executor.directory, resolve_repos_root(), volumes=config.setdefault("volumes", {})
+    )
+    app = config["services"][profile.service]
+    if any(value.get("target") == "/opt/tracker-pytest" for value in app.get("volumes", [])):
+        raise ValidationError("Путь /opt/tracker-pytest зарезервирован для диагностики")
+    app.setdefault("volumes", []).append(volume)
+    executor.pytest_reporter = True
     await prepare_local_base_images(config, executor.directory, docker_command, executor.command)
     manifest = executor.directory / "compose.json"
     manifest.touch(mode=0o600)
@@ -2290,6 +2289,7 @@ async def _execute_owned_attempt(
             exit_code=exit_code,
             termination_reason=termination_reason,
         )
+        pytest_summary = executor.pytest_failures.completed_summary
         result = ExecutionResult.model_validate(
             dict(
                 attempt_started_at=run.started_at,
@@ -2297,6 +2297,7 @@ async def _execute_owned_attempt(
                 status=status,
                 exit_code=exit_code,
                 command_started=executing,
+                pytest_summary=pytest_summary,
                 termination_reason=termination_reason,
                 error=redact(error, run.profile.get("environment", {}))[:RESULT_ERROR_CHARS]
                 if error

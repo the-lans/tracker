@@ -1249,6 +1249,7 @@ export interface RunResources {
 }
 
 export interface TestExecutionResult {
+  pytest_summary?: { passed: number; failed: number; errors: number; coverage_failed: boolean } | null;
   attempt_started_at: string;
   completed_at: string;
   status: string;
