@@ -124,3 +124,18 @@ test("сохраняет бюджет завершения и многостро
     }) },
   })));
 });
+
+test("настройки GitLab сохраняют явные соответствия jobs", async ({ api }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={repository} />);
+  await user.click(screen.getByRole("switch", { name: "Использовать существующие runners" }));
+  const project = screen.getByLabelText("Project ID");
+  await user.clear(project);
+  await user.type(project, "33");
+  const unit = screen.getByLabelText("Jobs: Unit-тесты");
+  await user.clear(unit);
+  await user.type(unit, "backend-tests");
+  await user.click(screen.getByRole("button", { name: /Сохранить/ }));
+  await waitFor(() => expect(api.mutations()).toContainEqual(expect.objectContaining({
+    method: "PATCH", body: expect.objectContaining({ test_profile: expect.objectContaining({ gitlab: expect.objectContaining({ project_id: 33, jobs: expect.objectContaining({ unit: ["backend-tests"] }) }) }) }),
+  })));
+});

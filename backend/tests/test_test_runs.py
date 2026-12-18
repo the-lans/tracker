@@ -73,6 +73,51 @@ async def configured_task(
     return task, repository
 
 
+class TestRunOrdering:
+    @pytest.mark.parametrize("insert_order", [(1, 2, 3), (3, 2, 1)])
+    async def test_newest_first_and_stable_on_updates(
+        self,
+        configured_task: tuple[Task, Repository],
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        insert_order: tuple[int, ...],
+    ) -> None:
+        task, repository = configured_task
+        created = datetime(2026, 12, 19, tzinfo=UTC)
+        runs = {
+            number: TestRun(
+                id=uuid.UUID(int=number),
+                task_id=task.id,
+                repository_id=repository.id,
+                idempotency_key=uuid.uuid4(),
+                check="unit",
+                source="manual",
+                profile={},
+                repository_name=repository.name,
+                created_at=created + timedelta(hours=number > 1),
+            )
+            for number in insert_order
+        }
+        db_session.add_all(runs.values())
+        await db_session.commit()
+        path = f"/tasks/{task.id}/test-runs"
+        expected = [str(runs[number].id) for number in (3, 2, 1)]
+        before = await authed_client.get(path)
+        assert before.status_code == 200
+        assert [row["id"] for row in before.json()] == expected
+
+        runs[2].status = "running"
+        runs[2].started_at = created + timedelta(hours=10)
+        runs[1].status = "passed"
+        runs[1].started_at = created + timedelta(hours=11)
+        runs[1].finished_at = created + timedelta(hours=12)
+        await db_session.commit()
+        after = await authed_client.get(path)
+        assert after.status_code == 200
+        assert [row["id"] for row in after.json()] == expected
+        assert after.json()[1]["status"] == "running"
+
+
 class TestManualRuns:
     async def test_manual_retry_preserves_run(
         self,
@@ -80,11 +125,12 @@ class TestManualRuns:
         authed_client: AsyncClient,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr("api.tasks.test_runs.execute_test_run.delay", lambda _: None)
+        monkeypatch.setattr("tasks.test_runs.execute_test_run.delay", lambda _: None)
         task, repository = configured_task
         body = {
             "repository_id": str(repository.id),
             "check": "unit",
+            "scope": "targeted",
             "idempotency_key": str(uuid.uuid4()),
         }
         first = await authed_client.post(f"/tasks/{task.id}/test-runs", json=body)
@@ -103,7 +149,7 @@ class TestManualRuns:
         authed_client: AsyncClient,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr("api.tasks.test_runs.execute_test_run.delay", lambda _: None)
+        monkeypatch.setattr("tasks.test_runs.execute_test_run.delay", lambda _: None)
         task, repository = configured_task
         created = await authed_client.post(
             f"/tasks/{task.id}/test-runs",
@@ -470,6 +516,7 @@ class TestAgentChecks:
             {
                 "repository_id": str(repository.id),
                 "check": "unit",
+                "scope": "targeted",
                 "idempotency_key": str(uuid.uuid4()),
             }
         )
@@ -493,88 +540,38 @@ class TestAgentChecks:
         result = await tools["get_check_result"].handler({"run_id": run_id})
         assert result["is_error"]
 
-    async def test_ci_checks_are_split_and_idempotent(
+    @pytest.mark.parametrize(
+        "profile",
+        [
+            None,
+            {
+                "commands": {
+                    "unit": "echo unit",
+                    "lint": "echo lint",
+                    "integration": "echo integration",
+                }
+            },
+        ],
+    )
+    async def test_full_ci_requires_gitlab_without_model_probe(
         self,
         configured_task: tuple[Task, Repository],
         db_session: AsyncSession,
         monkeypatch: pytest.MonkeyPatch,
+        profile: dict[str, Any] | None,
     ) -> None:
-
         task, repository = configured_task
-        repository.test_profile = Profile(
-            commands={
-                "unit": "sh unit.sh",
-                "lint": "sh lint.sh",
-                "integration": "sh integration.sh",
-            }
-        ).model_dump()
+        repository.test_profile = profile
         await db_session.commit()
-
-        async def route(_owner_id: uuid.UUID) -> None:
-            return None
-
-        monkeypatch.setattr(test_agent, "ci_agent_route", route)
-        monkeypatch.setattr("tasks.test_runs.execute_test_run.delay", lambda _: None)
-        key = uuid.uuid4()
-        runs = await test_agent.create_ci_runs(
-            db_session,
-            task=task,
-            repository_id=repository.id,
-            key=key,
-        )
-        repeated = await test_agent.create_ci_runs(
-            db_session,
-            task=task,
-            repository_id=repository.id,
-            key=key,
-        )
-        assert [run["id"] for run in runs] == [run["id"] for run in repeated]
-        assert {run["check"] for run in runs} == {"unit", "integration"}
-        assert len({run["id"] for run in runs}) == 2
-
-    async def test_ci_retry_uses_saved_profile_without_model_probe(
-        self,
-        configured_task: tuple[Task, Repository],
-        db_session: AsyncSession,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-
-        task, repository = configured_task
-        repository.test_profile = Profile(
-            commands={
-                "unit": "echo unit",
-                "lint": "echo lint",
-                "integration": "echo integration",
-            }
-        ).model_dump()
-        await db_session.commit()
-
-        async def available(_owner: uuid.UUID) -> None:
-            return None
-
-        monkeypatch.setattr(test_agent, "ci_agent_route", available)
-        monkeypatch.setattr("tasks.test_runs.execute_test_run.delay", lambda _: None)
-        key = uuid.uuid4()
-        first = await test_agent.create_ci_runs(
-            db_session,
-            task=task,
-            repository_id=repository.id,
-            key=key,
-        )
 
         async def unavailable(_owner: uuid.UUID) -> None:
-            raise ValidationError("Лимит исчерпан")
+            raise AssertionError("GitLab не должен вызывать LLM-агента")
 
         monkeypatch.setattr(test_agent, "ci_agent_route", unavailable)
-        repository.test_profile = None
-        await db_session.commit()
-        second = await test_agent.create_ci_runs(
-            db_session,
-            task=task,
-            repository_id=repository.id,
-            key=key,
-        )
-        assert {r["id"] for r in first} == {r["id"] for r in second}
+        with pytest.raises(ValidationError, match="GitLab"):
+            await test_agent.create_ci_runs(
+                db_session, task=task, repository_id=repository.id, key=uuid.uuid4()
+            )
 
     async def test_ci_reservations_exclude_current_agent(self, redis_client: Redis) -> None:
 

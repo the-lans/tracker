@@ -46,6 +46,7 @@ from services.errors import ConflictError, NotFoundError, ValidationError
 from services.redis_connection import redis_connection
 from services.task_artifacts import resolve_user_files_root, task_artifacts_dir
 from services.task_workspace import prepare_task_workspace, resolve_repos_root, task_repos_path
+from services.test_attempts import attempt_number, report_directory
 from services.test_build_cache import build_cache
 from services.test_build_context import prepare_local_base_images
 from services.test_command_checks import session_check_config
@@ -68,6 +69,7 @@ from services.test_run_metrics import (
     diagnose_result,
     stop_sampling,
 )
+from services.test_run_queries import identical_run
 from services.test_run_recovery import (
     INFRA_RETRY_DELAY_SECONDS,
     MAX_INFRA_RETRIES,
@@ -76,6 +78,7 @@ from services.test_run_recovery import (
     transient_infrastructure_error,
 )
 from services.test_run_results import (
+    ACTIVE_RUN_STATUSES,
     FINALIZATION_TIMEOUT_SECONDS,
     FINALIZATION_WARNING_TTL_SECONDS,
     MAX_FINALIZATION_TIMEOUT_SECONDS,
@@ -190,7 +193,7 @@ BUILD_FIELDS = frozenset(
 
 logger = get_logger("test_runs")
 
-ACTIVE_STATUSES = ("queued", "awaiting_limit", "agent", "preparing", "running", "retrying")
+ACTIVE_STATUSES = ACTIVE_RUN_STATUSES
 MAX_LOG_BYTES = 1_000_000
 RUN_DIRECTORY = ".tracker-test-runs"
 STALE_SECONDS = 120
@@ -244,6 +247,9 @@ async def create_run(
     idempotency_key: uuid.UUID,
     commit: bool = True,
     profile_snapshot: dict[str, Any] | None = None,
+    identity: str | None = None,
+    revision: str | None = None,
+    provider: str = "tracker",
 ) -> TestRun:
     existing = await db.scalar(
         sa.select(TestRun).where(
@@ -253,7 +259,8 @@ async def create_run(
     )
     if existing is not None:
         if (
-            existing.repository_id != repository_id
+            existing.provider != provider
+            or existing.repository_id != repository_id
             or existing.check != check
             or existing.profile.get("command_request")
             != (profile_snapshot or {}).get("command_request")
@@ -268,6 +275,12 @@ async def create_run(
     )
     if locked is None:
         raise NotFoundError("Задача не найдена")
+    if identity is not None:
+        duplicate = await db.scalar(identical_run(task.id, identity))
+        if duplicate is not None:
+            if commit:
+                await db.commit()
+            return duplicate
     if source != "manual" and locked.status in (TaskStatus.DONE, TaskStatus.ARCHIVED):
         raise ConflictError("Автоматический запуск проверки у завершённой задачи недоступен")
     repository = await db.scalar(
@@ -298,8 +311,11 @@ async def create_run(
         )
     # Новый ручной прогон может создать артефакты уже очищенной архивной задачи.
     locked.artifacts_cleaned_at = None
-    values = dict(
+    values: dict[str, Any] = dict(
         id=uuid.uuid4(),
+        identity=identity,
+        revision=revision,
+        provider=provider,
         task_id=task.id,
         repository_id=repository.id,
         idempotency_key=idempotency_key,
@@ -330,7 +346,8 @@ async def create_run(
     )
     assert result is not None
     if (
-        result.repository_id != repository_id
+        result.provider != provider
+        or result.repository_id != repository_id
         or result.check != check
         or result.profile.get("command_request") != (profile_snapshot or {}).get("command_request")
     ):
@@ -385,7 +402,7 @@ class ComposeExecutor:
     @property
     def log_artifact(self) -> str | None:
         if self.archive_created and not self.archive_failed:
-            return log_relative(self.run.id)
+            return log_relative(self.run.id, attempt_number(self.run))
         return None
 
     async def command(self, args: list[str], *, capture: bool = False) -> str:
@@ -393,7 +410,10 @@ class ComposeExecutor:
         if self.task_code:
             try:
                 archive = LogWriter(
-                    self.task_code, self.run.id, self.run.profile.get("environment", {})
+                    self.task_code,
+                    self.run.id,
+                    self.run.profile.get("environment", {}),
+                    attempt=attempt_number(self.run),
                 )
                 self.archive_created = True
             except OSError:
@@ -1478,13 +1498,14 @@ async def save_reports(
     diagnostics: list[str] | None = None,
 ) -> list[str]:
     reports: list[str] = []
-    artifacts = task_artifacts_dir(task.code) / "test-runs" / str(run.id)
+    prefix = report_directory(run)
+    artifacts = task_artifacts_dir(task.code) / prefix
     for relative in run.profile.get("report_paths", []):
         source = inside(directory / "source", relative)
         destination = inside(artifacts, relative)
         destination.parent.mkdir(parents=True, exist_ok=True)
         if not container_expected and destination.is_file():
-            reports.append(f"test-runs/{run.id}/{relative}")
+            reports.append(f"{prefix}/{relative}")
             continue
         temporary = destination.with_name(".tracker-upload-report-" + uuid.uuid4().hex)
         try:
@@ -1518,7 +1539,7 @@ async def save_reports(
                 )
             else:
                 temporary.unlink(missing_ok=True)
-        reports.append(f"test-runs/{run.id}/{relative}")
+        reports.append(f"{prefix}/{relative}")
     return reports
 
 
@@ -2143,7 +2164,9 @@ async def _execute_owned_attempt(
         )
         run.logs = (run.logs + header)[-MAX_LOG_BYTES:]
         with contextlib.closing(
-            LogWriter(task.code, run.id, run.profile.get("environment", {}))
+            LogWriter(
+                task.code, run.id, run.profile.get("environment", {}), attempt=attempt_number(run)
+            )
         ) as writer:
             writer.write(header, final=True)
         await update_run(run_id, logs=run.logs)
@@ -2370,6 +2393,12 @@ async def _warn_overdue_finalization(run_id: uuid.UUID) -> None:
 async def recover_lost_run(run_id: uuid.UUID, threshold: datetime) -> None:
     from tasks.test_runs import cleanup_test_run
 
+    async with async_session_factory() as remote_db:
+        if (
+            await remote_db.scalar(sa.select(TestRun.provider).where(TestRun.id == run_id))
+            == "gitlab"
+        ):
+            return
     with execution_lock(run_id) as owned:
         if not owned:
             await _warn_overdue_finalization(run_id)
@@ -2433,6 +2462,9 @@ async def recover_lost_run(run_id: uuid.UUID, threshold: datetime) -> None:
 
 async def recover_stale_runs() -> None:
     """Лёгкий проход: без полного обхода Docker и завершённых прогонов."""
+    from services.gitlab_test_runs import recover_remote_runs
+
+    await recover_remote_runs()
     threshold = datetime.now(UTC) - timedelta(seconds=STALE_SECONDS)
     cursor: uuid.UUID | None = None
     # Ограничены размер пачки и объём одного прохода; следующий проход
@@ -2440,6 +2472,7 @@ async def recover_stale_runs() -> None:
     for _ in range(RECOVERY_MAX_BATCHES):
         async with async_session_factory() as db:
             query = sa.select(TestRun.id).where(
+                TestRun.provider == "tracker",
                 TestRun.status.in_(EXECUTING_STATUSES),
                 sa.or_(
                     TestRun.execution_result.is_not(None),
@@ -2471,11 +2504,12 @@ async def recover_runs() -> None:
             (
                 await db.scalars(
                     sa.select(TestRun).where(
+                        TestRun.provider == "tracker",
                         sa.or_(
                             TestRun.status.in_(ACTIVE_STATUSES),
                             TestRun.cleanup_status.in_(("pending", "failed", "running")),
                             TestRun.profile["infrastructure_retry_pending"].as_boolean().is_(True),
-                        )
+                        ),
                     )
                 )
             ).all()
@@ -2586,7 +2620,7 @@ async def recover_runs() -> None:
 
 
 async def cancel_task_runs(db: AsyncSession, task_id: uuid.UUID) -> None:
-    from tasks.test_runs import execute_test_run
+    from services.test_dispatch import dispatch_test
 
     changed = await db.execute(
         sa.update(TestRun)
@@ -2595,12 +2629,16 @@ async def cancel_task_runs(db: AsyncSession, task_id: uuid.UUID) -> None:
             TestRun.status.in_(ACTIVE_STATUSES),
         )
         .values(cancel_requested=True)
-        .returning(TestRun.id, TestRun.status)
+        .returning(TestRun)
     )
-    waiting = [row.id for row in changed if row.status == "awaiting_limit"]
+    waiting = [
+        run
+        for run in changed.scalars()
+        if run.provider == "gitlab" or run.status == "awaiting_limit"
+    ]
     await db.commit()
-    for run_id in waiting:
-        execute_test_run.delay(str(run_id))
+    for run in waiting:
+        dispatch_test(run)
 
 
 async def execute_node_check(
@@ -2609,7 +2647,8 @@ async def execute_node_check(
     node: Node,
     node_log_id: uuid.UUID,
 ) -> tuple[bool, str, int | None, str | None]:
-    from tasks.test_runs import execute_test_run
+    from services.gitlab_test_runs import create_gitlab_run
+    from services.test_dispatch import dispatch_test
 
     if node.test_repository_id is None or node.test_check is None:
         raise ValidationError("Для проверки выберите репозиторий и команду")
@@ -2618,7 +2657,7 @@ async def execute_node_check(
         raise NotFoundError("Запись выполнения ноды не найдена")
     task = await db.get(Task, log.task_id)
     assert task is not None
-    run = await create_run(
+    run = await create_gitlab_run(
         db=db,
         task=task,
         repository_id=node.test_repository_id,
@@ -2626,7 +2665,7 @@ async def execute_node_check(
         source="node",
         idempotency_key=node_log_id,
     )
-    execute_test_run.delay(str(run.id))
+    dispatch_test(run)
     try:
         while True:
             async with async_session_factory() as read_db:

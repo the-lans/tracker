@@ -1,4 +1,6 @@
-"""Точечные команды проходят тот же жизненный цикл, что проверки профиля."""
+"""
+Точечные команды проходят тот же жизненный цикл, что проверки профиля.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import sqlalchemy as sa
 from httpx import AsyncClient
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +23,7 @@ from db.models.tasks import Task
 from db.models.test_runs import TestRun
 from services import docker_image_protection, test_agent, test_runs
 from services.errors import ConflictError, NotFoundError, ValidationError
+from services.task_workspace import task_repos_path
 from services.test_command_checks import CommandCheckRequest, create_command_run
 from tests.test_plan_mode import _non_closing_session_factory
 from tests.test_test_runs import configured_task as configured_task
@@ -268,6 +272,7 @@ class TestCommandChecks:
                 "repository_id": str(repository.id),
                 "name": repository.name,
                 "checks": [],
+                "full_runner": None,
                 "environment": "tracker_session",
                 "working_directory": "/workspace/repository",
             }
@@ -304,3 +309,88 @@ class TestCommandChecks:
             mcp_servers={"tracker-tests": create_sdk_mcp_server(name="tracker-tests", tools=[])},
         )
         assert "run_command" not in str(options.system_prompt)
+
+
+class TestLocalSnapshots:
+    async def test_deduplicates_snapshot(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        repos_root: Path,
+    ) -> None:
+        task, repository = configured_task
+        source = Path(task_repos_path(task)) / repository.name
+        (source / ".git").mkdir(parents=True)
+        file = source / "test.py"
+        file.write_text("first")
+        first = await create_command_run(db_session, task=task, request=command_request(repository))
+        duplicate = await create_command_run(
+            db_session, task=task, request=command_request(repository)
+        )
+        assert duplicate.id == first.id
+        checkpoint = test_runs.run_directory(task, first.id) / "checkpoint"
+        file.write_text("second")
+        assert (checkpoint / "test.py").read_text() == "first"
+        changed = await create_command_run(
+            db_session, task=task, request=command_request(repository)
+        )
+        assert changed.id != first.id
+        assert changed.revision != first.revision
+
+    async def test_retry_history(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        repos_root: Path,
+    ) -> None:
+        task, repository = configured_task
+        source = Path(task_repos_path(task)) / repository.name
+        (source / ".git").mkdir(parents=True)
+        (source / "test.py").write_text("same")
+        run = await create_command_run(db_session, task=task, request=command_request(repository))
+        run.status, run.cleanup_status = "failed", "done"
+        await db_session.commit()
+        repeated = await create_command_run(
+            db_session, task=task, request=command_request(repository, retry=True)
+        )
+        assert repeated.id == run.id and repeated.status == "queued"
+        assert repeated.attempts[0]["status"] == "failed"
+
+    async def test_original_request_key(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+    ) -> None:
+        task, repository = configured_task
+        request = command_request(repository)
+        run = await create_command_run(db_session, task=task, request=request)
+        assert "retry" not in run.profile["command_request"]
+        replay = await create_command_run(db_session, task=task, request=request)
+        assert replay.id == run.id
+
+    async def test_retry_refreshes_stale_identity_map(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        repos_root: Path,
+    ) -> None:
+        task, repository = configured_task
+        source = Path(task_repos_path(task)) / repository.name
+        (source / ".git").mkdir(parents=True)
+        (source / "test.py").write_text("same")
+        run = await create_command_run(db_session, task=task, request=command_request(repository))
+        run.status, run.cleanup_status = "failed", "done"
+        await db_session.commit()
+        await db_session.execute(
+            sa.update(TestRun)
+            .where(TestRun.id == run.id)
+            .values(status="running")
+            .execution_options(synchronize_session=False)
+        )
+        await db_session.commit()
+        assert run.status == "failed"  # Имитируем объект, прочитанный до запуска воркера.
+        repeated = await create_command_run(
+            db_session, task=task, request=command_request(repository, retry=True)
+        )
+        assert repeated.status == "running"
+        assert not repeated.attempts

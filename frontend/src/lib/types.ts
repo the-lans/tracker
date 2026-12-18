@@ -1156,7 +1156,24 @@ export interface ApiErrorBody {
 }
 
 
+export interface GitlabTestConfig {
+  project_id: number;
+  configuration_version: string;
+  jobs: { preparation?: string[]; unit: string[]; lint: string[]; integration: string[] };
+  timeout_seconds?: number;
+}
+
+export interface GitlabRemoteCheck {
+  ref: string; sha: string; pipeline_id: number | null; web_url: string;
+  warning: string | null; poll_errors: number;
+  api_errors?: number; poll_count?: number; last_poll_duration_seconds?: number; last_success_at?: string;
+  jobs: { coverage_failed?: boolean; id: number; name: string; status: string; web_url: string; failure_reason: string | null; duration: number | null; queued_duration: number | null }[];
+  preparation_jobs?: GitlabRemoteCheck["jobs"];
+  report: { total_count: number; success_count: number; failed_count: number; error_count: number; failures?: { name: string; system_output: string }[] } | null;
+}
+
 export interface TestProfile {
+  gitlab?: GitlabTestConfig | null;
   pool_adapter?: "shop-service" | "master-api" | "generic" | null;
   shared_services?: boolean;
   memory_reservation_mb?: number;
@@ -1261,6 +1278,10 @@ export interface TestExecutionResult {
 }
 
 export interface TestRun {
+  provider?: "tracker" | "gitlab";
+  revision?: string | null;
+  remote?: GitlabRemoteCheck | null;
+  attempts?: { status: string; remote?: { web_url?: string | null }; log_artifact?: string | null; report_files?: string[] }[];
   execution_result?: TestExecutionResult | null;
   resource_usage?: RunResources | null;
   id: string;

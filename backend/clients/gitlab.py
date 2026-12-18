@@ -9,7 +9,10 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncGenerator
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -23,6 +26,18 @@ _API_BASE_PATH = "/api/v4"
 _MERGE_REQUEST_PAGE_SIZE = 100
 
 
+TEST_PIPELINE_PAGE_SIZE = 20
+TEST_JOB_PAGE_SIZE = 100
+MAX_TEST_JOB_PAGES = 5
+MAX_OPEN_TEST_MERGE_REQUESTS = 10
+TEST_STREAM_CHUNK_BYTES = 64 * 1024
+MAX_TEST_REPORT_BYTES = 4 * 1024 * 1024
+MAX_TEST_LOG_BYTES = 2 * 1024 * 1024
+MAX_TEST_ARTIFACT_BYTES = 16 * 1024
+DEFAULT_RETRY_AFTER_SECONDS = 15
+MAX_RETRY_AFTER_SECONDS = 3600
+
+
 class GitlabAccessDeniedError(ExternalServiceError):
     """
     GitLab отклонил токен (401/403): неверный или просроченный токен — сбой
@@ -31,6 +46,18 @@ class GitlabAccessDeniedError(ExternalServiceError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, is_transient=False)
+
+
+class GitlabRequestRejectedError(ExternalServiceError):
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message, is_transient=False)
+        self.status_code = status_code
+
+
+class GitlabRateLimitError(ExternalServiceError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("GitLab ограничил частоту запросов (429)", is_transient=True)
+        self.retry_after_seconds = retry_after_seconds
 
 
 def project_path_from_git_url(git_url: str) -> str:
@@ -92,18 +119,28 @@ class GitlabClient:
             message = "Сетевая ошибка обращения к GitLab"
             raise ExternalServiceError(message, is_transient=True) from exc
 
+        self._check_status(response, path)
+        return response
+
+    @staticmethod
+    def _check_status(response: httpx.Response, path: str) -> None:
         status = response.status_code
         failure = classify_status(status)
+        if status == 429:
+            try:
+                retry_after = int(response.headers.get("Retry-After", "15"))
+            except ValueError:
+                retry_after = DEFAULT_RETRY_AFTER_SECONDS
+            raise GitlabRateLimitError(max(1, min(retry_after, MAX_RETRY_AFTER_SECONDS)))
         if failure is HttpFailure.TRANSIENT:
             raise ExternalServiceError(f"GitLab вернул {status} для {path}", is_transient=True)
         if failure is HttpFailure.ACCESS_DENIED:
             raise GitlabAccessDeniedError(f"GitLab отклонил токен API ({status})")
         if failure is HttpFailure.CLIENT_ERROR:
             message = f"GitLab вернул {status} для {path}"
-            raise ExternalServiceError(message, is_transient=False)
+            raise GitlabRequestRejectedError(message, status)
         if response.is_redirect:
             raise ExternalServiceError("GitLab перенаправил запрос API", is_transient=False)
-        return response
 
     @staticmethod
     def _json(response: httpx.Response) -> Any:
@@ -181,7 +218,9 @@ class GitlabClient:
         title: str,
         description: str,
     ) -> dict[str, Any]:
-        """Повтор использует существующий открытый MR для той же пары веток."""
+        """
+        Повтор использует существующий открытый MR для той же пары веток.
+        """
         project = await self.get_project(project_path)
         project_id = project["id"]
         path = f"/projects/{_encode_path(project_path)}/merge_requests"
@@ -220,7 +259,9 @@ class GitlabClient:
             raise
 
     async def get_project(self, project_path: str) -> dict[str, Any]:
-        """Проект по пути `group/project`: проверка, что токен видит репозиторий."""
+        """
+        Проект по пути `group/project`: проверка, что токен видит репозиторий.
+        """
         project: dict[str, Any] = await self._get(f"/projects/{_encode_path(project_path)}")
         return project
 
@@ -230,7 +271,9 @@ class GitlabClient:
         project_path: str,
         source_branch: str,
     ) -> str | None:
-        """Состояние (`opened`/`closed`/`merged`) самого свежего MR для ветки, либо `None`."""
+        """
+        Состояние (`opened`/`closed`/`merged`) самого свежего MR для ветки, либо `None`.
+        """
         merge_requests = await self._get(
             f"/projects/{_encode_path(project_path)}/merge_requests",
             params={"source_branch": source_branch, "order_by": "updated_at", "sort": "desc"},
@@ -238,3 +281,200 @@ class GitlabClient:
         if not merge_requests:
             return None
         return str(merge_requests[0]["state"])
+
+    async def branch(self, project_id: int, ref: str) -> dict[str, Any]:
+
+        return dict(
+            await self._get(f"/projects/{project_id}/repository/branches/{quote(ref, safe='')}")
+        )
+
+    async def test_pipelines(self, project_id: int, *, ref: str, sha: str) -> list[dict[str, Any]]:
+        data = await self._get(
+            f"/projects/{project_id}/pipelines",
+            params={
+                "ref": ref,
+                "sha": sha,
+                "per_page": str(TEST_PIPELINE_PAGE_SIZE),
+                "order_by": "id",
+                "sort": "desc",
+            },
+        )
+        return list(data)
+
+    async def test_pipeline(self, project_id: int, pipeline_id: int) -> dict[str, Any]:
+        return dict(await self._get(f"/projects/{project_id}/pipelines/{pipeline_id}"))
+
+    async def test_jobs(self, project_id: int, pipeline_id: int) -> list[dict[str, Any]]:
+        jobs: list[dict[str, Any]] = []
+        for page in range(1, MAX_TEST_JOB_PAGES + 1):
+            data = await self._get(
+                f"/projects/{project_id}/pipelines/{pipeline_id}/jobs",
+                params={
+                    "per_page": str(TEST_JOB_PAGE_SIZE),
+                    "page": str(page),
+                    "include_retried": "false",
+                },
+            )
+            jobs.extend(data)
+            if len(data) < TEST_JOB_PAGE_SIZE:
+                return jobs
+        raise ExternalServiceError(
+            "Pipeline содержит больше 500 jobs; список не обработан полностью", is_transient=False
+        )
+
+    async def start_test_pipeline(
+        self, project_id: int, ref: str, profile: str, configuration_version: str | None = None
+    ) -> dict[str, Any]:
+        if profile not in {"unit_lint", "integration"}:
+            raise ValueError("Неизвестный профиль GitLab")
+        return dict(
+            await self._request(
+                "POST",
+                f"/projects/{project_id}/pipeline",
+                payload={
+                    "ref": ref,
+                    "variables": [
+                        {"key": "TEST_ONLY", "value": "1", "variable_type": "env_var"},
+                        {"key": "TEST_PROFILE", "value": profile, "variable_type": "env_var"},
+                        *(
+                            [
+                                {
+                                    "key": "TEST_CONFIGURATION_VERSION",
+                                    "value": configuration_version,
+                                    "variable_type": "env_var",
+                                }
+                            ]
+                            if configuration_version
+                            else []
+                        ),
+                    ],
+                },
+            )
+        )
+
+    async def test_pipeline_variables(self, project_id: int, pipeline_id: int) -> dict[str, str]:
+        values = await self._get(f"/projects/{project_id}/pipelines/{pipeline_id}/variables")
+        return {
+            item["key"]: item["value"]
+            for item in values
+            if item.get("key") in {"TEST_ONLY", "TEST_PROFILE", "TEST_CONFIGURATION_VERSION"}
+        }
+
+    async def cancel_test_pipeline(self, project_id: int, pipeline_id: int) -> None:
+        await self._request("POST", f"/projects/{project_id}/pipelines/{pipeline_id}/cancel")
+
+    async def test_report(self, project_id: int, pipeline_id: int) -> dict[str, Any]:
+        return dict(
+            await self._bounded_test_json(
+                f"/projects/{project_id}/pipelines/{pipeline_id}/test_report"
+            )
+        )
+
+    async def _test_bytes(self, path: str, *, limit: int) -> bytes:
+        url = f"{self._base_url}{_API_BASE_PATH}{path}"
+        chunks = bytearray()
+        try:
+            async with self._http_client.stream(
+                "GET",
+                url,
+                headers={"PRIVATE-TOKEN": self._token},
+                follow_redirects=False,
+            ) as response:
+                self._check_status(response, path)
+                async for chunk in response.aiter_bytes(chunk_size=TEST_STREAM_CHUNK_BYTES):
+                    if len(chunks) + len(chunk) > limit:
+                        raise ExternalServiceError(
+                            "Ответ GitLab превышает лимит загрузки; откройте отчёт в GitLab",
+                            is_transient=False,
+                        )
+                    chunks.extend(chunk)
+        except httpx.TransportError as exc:
+            raise ExternalServiceError(
+                "Не удалось загрузить отчёт GitLab", is_transient=True
+            ) from exc
+        return bytes(chunks)
+
+    async def _bounded_test_json(self, path: str) -> Any:
+
+        try:
+            return json.loads(await self._test_bytes(path, limit=MAX_TEST_REPORT_BYTES))
+        except ValueError as exc:
+            raise ExternalServiceError(
+                "Отчёт GitLab содержит неверный JSON", is_transient=False
+            ) from exc
+
+    async def test_trace(
+        self, project_id: int, job_id: int, *, limit: int = MAX_TEST_LOG_BYTES
+    ) -> bytes:
+        value = await self._test_bytes(f"/projects/{project_id}/jobs/{job_id}/trace", limit=limit)
+        return value.replace(self._token.encode(), b"[REDACTED]") if self._token else value
+
+    async def merge_request_test_pipelines(self, project_id: int, ref: str) -> list[dict[str, Any]]:
+        mrs = await self._get(
+            f"/projects/{project_id}/merge_requests",
+            params={
+                "source_branch": ref,
+                "state": "opened",
+                "per_page": str(MAX_OPEN_TEST_MERGE_REQUESTS),
+            },
+        )
+        if len(mrs) >= MAX_OPEN_TEST_MERGE_REQUESTS:
+            raise ExternalServiceError(
+                "Найдено слишком много MR ветки; поиск ограничен", is_transient=False
+            )
+        candidates: list[dict[str, Any]] = []
+        for mr in mrs:
+            if mr.get("source_project_id") != project_id:
+                continue
+            values = await self._get(
+                f"/projects/{project_id}/merge_requests/{mr['iid']}/pipelines",
+                params={"per_page": str(TEST_PIPELINE_PAGE_SIZE)},
+            )
+            candidates.extend(values)
+        return candidates
+
+    async def coverage_only_result(self, project_id: int, job_id: int) -> Any:
+
+        path = f"/projects/{project_id}/jobs/{job_id}/artifacts/tracker-test-result.json"
+        return json.loads(await self._test_bytes(path, limit=MAX_TEST_ARTIFACT_BYTES))
+
+    async def test_report_summary(self, project_id: int, pipeline_id: int) -> dict[str, Any]:
+        return dict(
+            await self._bounded_test_json(
+                f"/projects/{project_id}/pipelines/{pipeline_id}/test_report_summary"
+            )
+        )
+
+    async def test_contract(self, project_id: int, job_id: int) -> Any:
+
+        path = f"/projects/{project_id}/jobs/{job_id}/artifacts/tracker-test-contract.json"
+        return json.loads(await self._test_bytes(path, limit=MAX_TEST_ARTIFACT_BYTES))
+
+    def log_environment(self, environment: dict[str, str]) -> dict[str, str]:
+        """
+        Добавить токен API только в серверную маску секретов, без изменения окружения.
+        """
+        key = "_GITLAB_API_TOKEN"
+        while key in environment:
+            key += "_"
+        return {**environment, key: self._token}
+
+    async def iter_test_trace(self, project_id: int, job_id: int) -> AsyncGenerator[bytes, None]:
+        """
+        Поток для записи через LogWriter: секреты скрываются до сохранения артефакта.
+        """
+        url = f"{self._base_url}{_API_BASE_PATH}/projects/{project_id}/jobs/{job_id}/trace"
+        try:
+            async with self._http_client.stream(
+                "GET",
+                url,
+                headers={"PRIVATE-TOKEN": self._token},
+                follow_redirects=False,
+            ) as response:
+                self._check_status(response, f"/projects/{project_id}/jobs/{job_id}/trace")
+                async for chunk in response.aiter_bytes(chunk_size=TEST_STREAM_CHUNK_BYTES):
+                    yield chunk
+        except httpx.TransportError as exc:
+            raise ExternalServiceError(
+                "Не удалось загрузить журнал GitLab", is_transient=True
+            ) from exc

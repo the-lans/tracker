@@ -10,6 +10,8 @@ import os
 import re
 import stat
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import BinaryIO
 
 from services.task_artifacts import task_artifacts_dir
@@ -21,38 +23,68 @@ MIN_SECRET_LENGTH = 4
 TRUNCATION_LOOKAHEAD = len("...") - 1
 
 
-def log_relative(run_id: uuid.UUID) -> str:
-    return f"{LOG_DIRECTORY}/{run_id}.log"
+def log_relative(run_id: uuid.UUID, attempt: int = 1) -> str:
+    if attempt < 1:
+        raise ValueError("Номер попытки должен быть положительным")
+    suffix = "" if attempt == 1 else f"-attempt-{attempt}"
+    return f"{LOG_DIRECTORY}/{run_id}{suffix}.log"
 
 
-def open_log(task_code: str, run_id: uuid.UUID, *, write: bool = False) -> BinaryIO:
+@contextmanager
+def log_directory(task_code: str, *, create: bool = False) -> Iterator[int]:
     # Не разыменовываем ссылки, которые мог создать агент в артефактах.
     root = os.open(task_artifacts_dir(task_code), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        if write:
+        if create:
             try:
                 os.mkdir(LOG_DIRECTORY, mode=LOG_DIRECTORY_MODE, dir_fd=root)
             except FileExistsError:
                 pass
         folder = os.open(LOG_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
         try:
-            flags = (
-                os.O_NOFOLLOW
-                | os.O_NONBLOCK
-                | (os.O_WRONLY | os.O_CREAT | os.O_APPEND if write else os.O_RDONLY)
-            )
-            fd = os.open(f"{run_id}.log", flags, LOG_FILE_MODE, dir_fd=folder)
-            try:
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    raise OSError(errno.EINVAL, "Журнал должен быть обычным файлом")
-                return os.fdopen(fd, "ab" if write else "rb")
-            except BaseException:
-                os.close(fd)
-                raise
+            yield folder
         finally:
             os.close(folder)
     finally:
         os.close(root)
+
+
+def open_log(
+    task_code: str,
+    run_id: uuid.UUID,
+    *,
+    write: bool = False,
+    attempt: int = 1,
+) -> BinaryIO:
+    with log_directory(task_code, create=write) as folder:
+        flags = (
+            os.O_NOFOLLOW
+            | os.O_NONBLOCK
+            | (os.O_WRONLY | os.O_CREAT | os.O_APPEND if write else os.O_RDONLY)
+        )
+        fd = os.open(
+            log_relative(run_id, attempt).split("/")[-1], flags, LOG_FILE_MODE, dir_fd=folder
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "Журнал должен быть обычным файлом")
+            return os.fdopen(fd, "ab" if write else "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+
+def replace_log(task_code: str, temporary_id: uuid.UUID, log_id: uuid.UUID) -> None:
+    with log_directory(task_code) as folder:
+        os.replace(f"{temporary_id}.log", f"{log_id}.log", src_dir_fd=folder, dst_dir_fd=folder)
+
+
+def remove_log(task_code: str, log_id: uuid.UUID) -> None:
+    with log_directory(task_code) as folder:
+        try:
+            os.unlink(f"{log_id}.log", dir_fd=folder)
+        except FileNotFoundError:
+            pass
 
 
 def secret_values(environment: dict[str, str]) -> list[str]:
@@ -110,8 +142,10 @@ class LogWriter:
     Скрывает секреты, включая значения на границах чанков, до записи на диск.
     """
 
-    def __init__(self, task_code: str, run_id: uuid.UUID, environment: dict[str, str]) -> None:
-        self.file = open_log(task_code, run_id, write=True)
+    def __init__(
+        self, task_code: str, run_id: uuid.UUID, environment: dict[str, str], *, attempt: int = 1
+    ) -> None:
+        self.file = open_log(task_code, run_id, write=True, attempt=attempt)
         self.secrets = secret_values(environment)
         self.pattern = re.compile("|".join(map(re.escape, self.secrets))) if self.secrets else None
         # Держим также три символа многоточия, чтобы не выпустить усечённый секрет.

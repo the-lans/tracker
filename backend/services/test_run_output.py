@@ -13,6 +13,7 @@ from typing import Any
 from db.models.test_runs import TestRun
 from services.ci_log_files import open_log, redact
 from services.errors import ValidationError
+from services.test_attempts import attempt_number
 
 MCP_RESPONSE_BYTES = 64 * 1024
 LOG_PAGE_BYTES = 8192
@@ -47,6 +48,38 @@ def log_excerpt(logs: str) -> str:
     return clip(logs, LOG_HEAD_BYTES) + "\n[…]\n" + errors + "\n[…]\n" + tail
 
 
+def compact_remote(remote: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Статус и прогресс без объёмных jobs и traceback; детали доступны через API."""
+    if not remote:
+        return None
+    jobs = remote.get("jobs", [])
+    report = remote.get("report") or {}
+    return {
+        "pipeline_id": remote.get("pipeline_id"),
+        "web_url": clip(remote.get("web_url", ""), SHORT_TEXT_BYTES),
+        "ref": clip(remote.get("ref", ""), NAME_BYTES),
+        "sha": clip(remote.get("sha", ""), CHECK_BYTES),
+        "state": clip(remote.get("state", ""), CHECK_BYTES),
+        "job_count": len(jobs),
+        "preparation_job_count": len(remote.get("preparation_jobs", [])),
+        "successful_jobs": sum(job.get("status") == "success" for job in jobs),
+        "failed_jobs": sum(job.get("status") == "failed" for job in jobs),
+        "running_jobs": sum(job.get("status") == "running" for job in jobs),
+        "report": {
+            key: report.get(key, 0)
+            for key in (
+                "total_count",
+                "success_count",
+                "failed_count",
+                "error_count",
+                "skipped_count",
+            )
+        }
+        if report
+        else None,
+    }
+
+
 def compact_result(run: TestRun) -> dict[str, Any]:
     environment = run.profile.get("environment", {})
     logs = redact(run.logs or "", environment)
@@ -56,6 +89,10 @@ def compact_result(run: TestRun) -> dict[str, Any]:
         "repository_name": clip(run.repository_name, NAME_BYTES),
         "check": clip(run.check, CHECK_BYTES),
         "source": run.source,
+        "provider": run.provider,
+        "revision": run.revision,
+        "remote": compact_remote(run.remote),
+        "attempt_count": len(run.attempts or []),
         "infrastructure_attempts": run.profile.get("infrastructure_attempts", []),
         "started_at": run.started_at.isoformat() if run.started_at else None,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
@@ -107,15 +144,10 @@ def compact_result(run: TestRun) -> dict[str, Any]:
 def log_page(
     run: TestRun, *, offset: str, limit: str, version: str, task_code: str | None = None
 ) -> dict[str, Any]:
-    try:
-        start, size = int(offset), int(limit)
-    except (TypeError, ValueError) as exc:
-        raise ValidationError("offset и limit должны быть целыми числами") from exc
-    if start < 0 or not 1 <= size <= LOG_PAGE_BYTES:
-        raise ValidationError("offset >= 0; limit от 1 до 8192 байт")
+    start, size = log_page_bounds(offset, limit)
     if run.log_artifact and task_code:
         try:
-            with open_log(task_code, run.id) as file:
+            with open_log(task_code, run.id, attempt=attempt_number(run)) as file:
                 state = os.fstat(file.fileno())
                 current = f"{state.st_ino}:{state.st_size}:{state.st_mtime_ns}"
                 if version and version != current:
@@ -167,3 +199,13 @@ def log_page(
         "log_complete": False,
         "source": "database_tail",
     }
+
+
+def log_page_bounds(offset: str, limit: str) -> tuple[int, int]:
+    try:
+        start, size = int(offset), int(limit)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("offset и limit должны быть целыми числами") from exc
+    if start < 0 or not 1 <= size <= LOG_PAGE_BYTES:
+        raise ValidationError("offset >= 0; limit от 1 до 8192 байт")
+    return start, size

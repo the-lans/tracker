@@ -1,9 +1,12 @@
+import { taskArtifactUrl } from "@/lib/taskArtifacts";
+import { TestRunAttempts } from "@/components/tasks/TestRunAttempts";
+import { GitlabTestRunDetails } from "@/components/tasks/GitlabTestRunDetails";
 import { CompactDiagnostic } from "@/components/common/feedback/CompactDiagnostic";
 import { TestRunResources } from "@/components/tasks/TestRunResources";
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/ui/status-badge";
-import { TEST_TERMINATION_REASON_LABEL, TEST_RUN_STATUS_LABEL, TEST_RUN_STATUS_TONE, TEST_CLEANUP_STATUS_LABEL, TEST_CLEANUP_STATUS_TONE } from "@/lib/labels";
+import { TEST_RUN_ACTIVE_STATUSES, TEST_TERMINATION_REASON_LABEL, TEST_RUN_STATUS_LABEL, TEST_RUN_STATUS_TONE, TEST_CLEANUP_STATUS_LABEL, TEST_CLEANUP_STATUS_TONE } from "@/lib/labels";
 import { Label } from "@/components/ui/label";
 import { useRepositories } from "@/hooks/useRepositories";
 import { useTaskRepositories } from "@/hooks/useTasks";
@@ -27,7 +30,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
   const available = (repositories ?? []).filter((repository) =>
     repository.test_profile && taskRepositories?.some((item) => item.repository_id === repository.id));
   const selected = available.find((item) => item.id === repositoryId) ?? available[0];
-  const checks = Object.keys(selected?.test_profile?.commands ?? {});
+  const checks = ["unit_lint", "integration"];
   const selectedCheck = checks.includes(check) ? check : (checks[0] ?? "");
   return <section className="flex min-h-0 min-w-0 w-full flex-col">
     <div className="border-b border-border p-3">{header}</div>
@@ -42,10 +45,11 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
           <select id="test-check" className="rounded border border-border bg-surface p-2" value={selectedCheck} onChange={(e) => setCheck(e.target.value)}>
             {checks.map((name) => <option key={name} value={name}>{name}</option>)}
           </select></div>
-        <Button disabled={!selected || !selectedCheck || start.isPending} onClick={() => selected && start.mutate({
-          repository_id: selected.id, check: selectedCheck, idempotency_key: crypto.randomUUID(),
-        }, { onError: toastError("Не удалось запустить проверку") })}>Запустить тесты</Button>
+        <Button disabled={!selected?.test_profile?.gitlab || !selectedCheck || start.isPending} onClick={() => selected && start.mutate({
+          repository_id: selected.id, check: selectedCheck, idempotency_key: crypto.randomUUID(), scope: "full",
+        }, { onError: toastError("Не удалось запустить проверку") })}>Запустить полную проверку</Button>
       </div>
+      {selected && !selected.test_profile?.gitlab && <p className="text-small text-text-3">Для полного прогона настройте GitLab в репозитории. Точечные проверки доступны через диалог задачи.</p>}
       {!available.length && <p>Профиль тестирования не настроен. Агент может запускать точечные проверки встроенным инструментом.</p>}
       {isLoading && <p>Загрузка прогонов…</p>}
       {error && <p role="alert">Не удалось загрузить прогоны</p>}
@@ -60,9 +64,9 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
           <div className="flex min-w-0 flex-wrap gap-1.5">
             <StatusBadge status={run.status} labels={TEST_RUN_STATUS_LABEL} tones={TEST_RUN_STATUS_TONE} />
             {coverageFailed && <StatusBadge status="check_error" labels={{ check_error: "Порог покрытия не достигнут" }} tones={TEST_RUN_STATUS_TONE} />}
-            <StatusBadge status={run.cleanup_status} labels={TEST_CLEANUP_STATUS_LABEL} tones={TEST_CLEANUP_STATUS_TONE} />
+            {run.provider !== "gitlab" && <StatusBadge status={run.cleanup_status} labels={TEST_CLEANUP_STATUS_LABEL} tones={TEST_CLEANUP_STATUS_TONE} />}
           </div>
-          {["queued", "awaiting_limit", "agent", "preparing", "running", "retrying"].includes(run.status) && <Button variant="secondary" disabled={action.isPending || run.cancel_requested}
+          {TEST_RUN_ACTIVE_STATUSES.includes(run.status) && <Button variant="secondary" disabled={action.isPending || run.cancel_requested}
             onClick={() => action.mutate({ runId: run.id, action: "stop" }, { onError: toastError("Не удалось остановить прогон") })}>{run.cancel_requested || (action.isPending && action.variables?.runId === run.id && action.variables?.action === "stop")
               ? "Останавливается…" : "Остановить"}</Button>}
           {run.cleanup_status === "failed" && <Button variant="secondary" disabled={action.isPending}
@@ -106,15 +110,18 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
         {run.error && <CompactDiagnostic role="alert" text={run.error} />}
         {run.cleanup_error && <CompactDiagnostic role="alert" text={run.cleanup_error} />}
         {run.log_artifact && <a className="text-accent underline" download
-          href={`/api/tasks/${taskId}/artifacts/${run.log_artifact.split("/").map(encodeURIComponent).join("/")}`}>
+          href={taskArtifactUrl(taskId, run.log_artifact)}>
           Скачать полный журнал
         </a>}
         {run.resource_usage?.wait_reason && <p role="status" className="text-small text-text-3">{run.resource_usage.wait_reason}</p>}
-        <TestRunResources resources={run.resource_usage} taskId={taskId} runId={run.id} />
-        <TestRunLogs taskId={taskId} runId={run.id} />
+        {run.provider === "gitlab" ? <GitlabTestRunDetails run={run} /> : <>
+          <TestRunResources resources={run.resource_usage} taskId={taskId} runId={run.id} />
+          <TestRunLogs taskId={taskId} runId={run.id} />
+        </>}
+        <TestRunAttempts run={run} pending={action.isPending} retry={() => action.mutate({ runId: run.id, action: "retry" }, { onError: toastError("Не удалось повторить проверку") })} />
         {run.report_files.length > 0 && <div className="flex flex-wrap gap-3 text-small">
           {run.report_files.map((path) => <a key={path} className="text-accent underline" download
-            href={`/api/tasks/${taskId}/artifacts/${path.split("/").map(encodeURIComponent).join("/")}`}>
+            href={taskArtifactUrl(taskId, path)}>
             {path.split("/").at(-1)}
           </a>)}
         </div>}

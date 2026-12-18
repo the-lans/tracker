@@ -276,3 +276,107 @@ class TestApiSafety:
         with pytest.raises(error_type) as error:
             await client.get_project("group/project")
         assert "echoed-secret-token" not in str(error.value)
+
+
+class TestRemoteChecks:
+    async def test_creation_variables(
+        self,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.method == "POST"
+            body = json.loads(request.content)
+            assert body == {
+                "ref": "feature/test",
+                "variables": [
+                    {"key": "TEST_ONLY", "value": "1", "variable_type": "env_var"},
+                    {"key": "TEST_PROFILE", "value": "unit_lint", "variable_type": "env_var"},
+                ],
+            }
+            return httpx.Response(201, json={"id": 42})
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        assert await client.start_test_pipeline(33, "feature/test", "unit_lint") == {"id": 42}
+        with pytest.raises(ValueError):
+            await client.start_test_pipeline(33, "feature/test", "deploy")
+
+    async def test_rejects_partial_job_list(
+        self,
+    ) -> None:
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request.url.params["page"])
+            return httpx.Response(200, json=[{"id": 1}] * 100)
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        with pytest.raises(ExternalServiceError, match="500"):
+            await client.test_jobs(33, 42)
+        assert len(calls) == 5
+
+    async def test_trace_limit(
+        self,
+    ) -> None:
+        client = _client_with_handler(
+            httpx.MockTransport(lambda _: httpx.Response(200, content=b"x" * 1024))
+        )
+        with pytest.raises(ExternalServiceError, match="лимит"):
+            await client.test_trace(33, 1, limit=100)
+
+    async def test_trace_redirect_is_rejected(
+        self,
+    ) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.host == "gitlab.example.com"
+            return httpx.Response(302, headers={"Location": "https://external.example/"})
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        with pytest.raises(ExternalServiceError, match="перенаправил"):
+            await client.test_trace(33, 1)
+
+    async def test_rate_limit_backoff(
+        self,
+    ) -> None:
+        from clients.gitlab import GitlabRateLimitError
+
+        client = _client_with_handler(
+            httpx.MockTransport(lambda _: httpx.Response(429, headers={"Retry-After": "120"}))
+        )
+        with pytest.raises(GitlabRateLimitError) as failure:
+            await client.test_pipeline(33, 42)
+        assert failure.value.retry_after_seconds == 120
+
+
+class TestTraceStreaming:
+    @pytest.mark.parametrize("status", [200, 302, 403, 500])
+    async def test_stream_checks_status(self, status: int) -> None:
+        requests = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            assert request.headers["PRIVATE-TOKEN"] == "secret-token"
+            return httpx.Response(
+                status,
+                content=b"x" * (3 * 1024 * 1024),
+                headers={"Location": "https://external.example/"},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = GitlabClient(
+                base_url="https://gitlab.example", token="secret-token", http_client=http
+            )
+            if status == 200:
+                chunks = [chunk async for chunk in client.iter_test_trace(33, 1)]
+                assert sum(map(len, chunks)) == 3 * 1024 * 1024
+                assert max(map(len, chunks)) <= 65536
+            else:
+                with pytest.raises(ExternalServiceError):
+                    async for _ in client.iter_test_trace(33, 1):
+                        pytest.fail("Ответ с ошибкой не должен выдаваться как журнал")
+            assert len(requests) == 1
+
+    def test_mask_preserves_environment(self) -> None:
+        client = _client_with_handler(httpx.MockTransport(lambda _: httpx.Response(200)))
+        environment = {"_GITLAB_API_TOKEN": "repository-secret"}
+        values = client.log_environment(environment)
+        assert environment == {"_GITLAB_API_TOKEN": "repository-secret"}
+        assert set(values.values()) == {"repository-secret", "secret-token"}

@@ -1,3 +1,4 @@
+import { GitlabTestingSettings } from "@/components/repositories/GitlabTestingSettings";
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -34,7 +35,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
       branch: repository.default_branch,
     }),
     onSuccess: (value) => {
-      setProfile(value);
+      setProfile({ ...value, gitlab: profile.gitlab });
       setFailureCodes(Object.fromEntries(Object.entries(value.failure_exit_codes ?? {}).map(([key, codes]) => [key, codes.join(", ")])));
       setFiles(value.compose_files.join("\n"));
       setReports(value.report_paths.join("\n"));
@@ -112,6 +113,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
         onChange={(e) => setProfile({ ...profile, memory_reservation_mb: Number(e.target.value) })} />
       <p className="text-small text-text-3">По умолчанию 256 МиБ. Стартовая оценка уточняется по истории и текущим замерам. Память приложения этим значением не ограничивается.</p>
     </div>
+    <GitlabTestingSettings repositoryName={repository.name} value={profile.gitlab} onChange={gitlab => setProfile({ ...profile, gitlab })} />
     <div><Label htmlFor="check-service">Сервис выполнения</Label>
       <Input id="check-service" value={profile.service} onChange={(e) => setProfile({ ...profile, service: e.target.value })} /></div>
     <div><Label htmlFor="check-workdir">Рабочая директория в контейнере</Label>

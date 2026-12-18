@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from services.gitlab_test_contract import GitlabTestConfig
 from services.test_run_results import (
     FINALIZATION_TIMEOUT_SECONDS,
     MAX_FINALIZATION_TIMEOUT_SECONDS,
@@ -29,6 +30,8 @@ _CHECK_NAME_PATTERN = r"[a-z][a-z0-9_-]{0,63}"
 
 class TestProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    gitlab: GitlabTestConfig | None = None
 
     compose_files: list[str] = Field(default_factory=lambda: ["compose.yml"], min_length=1)
     service: str = Field(default="app", min_length=1)

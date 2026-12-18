@@ -341,3 +341,5 @@ export const TEST_TERMINATION_REASON_LABEL: Record<string, string> = {
   agent_error: "Сбой сессии CI-агента",
   report_error: "Не удалось сохранить отчёты",
 };
+
+export const TEST_RUN_ACTIVE_STATUSES = ["queued", "awaiting_limit", "agent", "preparing", "running", "retrying"];
