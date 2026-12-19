@@ -220,7 +220,7 @@ async def live_run(
     def send(run_id: str) -> None:
         sender.send_task("execute_test_run", args=[run_id], queue=queue)
 
-    monkeypatch.setattr(api_runs, "execute_test_run", SimpleNamespace(delay=send))
+    monkeypatch.setattr("tasks.test_runs.execute_test_run", SimpleNamespace(delay=send))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
