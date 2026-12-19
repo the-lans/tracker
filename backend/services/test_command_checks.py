@@ -88,14 +88,16 @@ async def create_command_run(
     )
     if repository is None:
         raise NotFoundError("Репозиторий не привязан к задаче")
-    configured = repository.test_profile is not None
+    profile = TestProfile.model_validate(repository.test_profile or {})
+    configured = repository.test_profile is not None and profile.local_runner == "compose"
     if configured and request.services:
         raise ValidationError(
             "Для профиля репозитория сервисы задаются в Compose; используйте start_dependencies"
         )
     if not configured and request.start_dependencies:
-        raise ValidationError("Без профиля перечислите необходимые сервисы в services")
-    profile = TestProfile.model_validate(repository.test_profile or {})
+        raise ValidationError(
+            "Для общего образа перечислите необходимые сервисы в services вместо start_dependencies"
+        )
     profile.commands[request.check] = request.command
     profile.start_dependencies[request.check] = (
         request.start_dependencies if configured else bool(request.services)
@@ -109,7 +111,7 @@ async def create_command_run(
         profile.timeout_seconds = request.timeout_seconds
     if not configured:
         profile.pool_adapter = "generic"
-        profile.environment = connection_environment(request.services)
+        profile.environment = {**profile.environment, **connection_environment(request.services)}
     snapshot = TestExecutionProfile(
         **profile.model_dump(),
         runner_image=None
@@ -201,6 +203,8 @@ async def create_profile_check(
         check=check,
         command=profile.commands[check],
         idempotency_key=idempotency_key,
-        start_dependencies=profile.start_dependencies.get(check, check != "lint"),
+        start_dependencies=profile.start_dependencies.get(
+            check, profile.local_runner == "compose" and check != "lint"
+        ),
     )
     return await create_command_run(db, task=task, request=request, source=source)

@@ -24,7 +24,13 @@ from db.models.test_runs import TestRun
 from services import docker_image_protection, test_agent, test_runs
 from services.errors import ConflictError, NotFoundError, ValidationError
 from services.task_workspace import task_repos_path
-from services.test_command_checks import CommandCheckRequest, create_command_run
+from services.test_command_checks import (
+    CommandCheckRequest,
+    create_command_run,
+    create_profile_check,
+)
+from services.test_profile_types import TestExecutionProfile as ExecutionProfile
+from services.test_profile_types import TestProfile as Profile
 from tests.test_plan_mode import _non_closing_session_factory
 from tests.test_test_runs import configured_task as configured_task
 
@@ -68,6 +74,49 @@ class TestCommandChecks:
                     "idempotency_key": str(uuid.uuid4()),
                     **invalid,
                 }
+            )
+
+    @pytest.mark.parametrize("runner", ["compose", "session"])
+    @pytest.mark.parametrize("check", ["unit", "lint"])
+    async def test_preset_dependencies(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        runner: str,
+        check: str,
+    ) -> None:
+        task, repository = configured_task
+        repository.test_profile = {"local_runner": runner, "commands": {check: "true"}}
+        await db_session.commit()
+        run = await create_profile_check(
+            db=db_session,
+            task=task,
+            repository_id=repository.id,
+            check=check,
+            idempotency_key=uuid.uuid4(),
+        )
+        assert run.profile["start_dependencies"][check] is (runner == "compose" and check != "lint")
+        assert bool(run.profile["runner_image"]) is (runner == "session")
+
+    async def test_session_dependencies(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+    ) -> None:
+        task, repository = configured_task
+        repository.test_profile = {
+            "local_runner": "session",
+            "commands": {"unit": "true"},
+            "start_dependencies": {"unit": True},
+        }
+        await db_session.commit()
+        with pytest.raises(ValidationError, match="services вместо start_dependencies"):
+            await create_profile_check(
+                db=db_session,
+                task=task,
+                repository_id=repository.id,
+                check="unit",
+                idempotency_key=uuid.uuid4(),
             )
 
     async def test_profile_snapshot(
@@ -128,6 +177,36 @@ class TestCommandChecks:
             await create_command_run(
                 db_session, task=task, request=request.model_copy(update={"services": []})
             )
+
+    @pytest.mark.parametrize("services", [[], ["redis"]])
+    async def test_session_profile(
+        self,
+        configured_task: tuple[Task, Repository],
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        services: list[str],
+    ) -> None:
+        task, repository = configured_task
+        original = {
+            "local_runner": "session",
+            "environment": {"EXAMPLE_TEST_FLAG": "yes"},
+            "gitlab": {"project_id": 77, "configuration_version": "test-only-v1.7.0"},
+        }
+        repository.test_profile = original
+        await db_session.commit()
+        monkeypatch.setenv("TRACKER_SESSION_IMAGE", "tracker-session:recorded")
+        run = await create_command_run(
+            db_session, task=task, request=command_request(repository, services=services)
+        )
+        assert run.provider == "tracker"
+        assert run.profile["runner_image"] == "tracker-session:recorded"
+        assert run.profile["pool_adapter"] == "generic"
+        assert run.profile["environment"]["EXAMPLE_TEST_FLAG"] == "yes"
+        assert run.profile["services"] == services
+        assert run.profile["gitlab"]["project_id"] == 77
+        assert run.profile["start_dependencies"]["focused"] is bool(services)
+        await db_session.refresh(repository)
+        assert repository.test_profile == original
 
     async def test_scope_and_dependency_arguments(
         self, configured_task: tuple[Task, Repository], db_session: AsyncSession
@@ -394,3 +473,24 @@ class TestLocalSnapshots:
         )
         assert repeated.status == "running"
         assert not repeated.attempts
+
+
+class TestSavedExecutionProfile:
+    @pytest.mark.parametrize("requested", [False, True])
+    def test_execution_flag(self, requested: bool) -> None:
+        profile = ExecutionProfile.model_validate({"ci_agent_execution_requested": requested})
+        assert profile.ci_agent_execution_requested is requested
+        assert profile.model_dump().get("ci_agent_execution_requested", False) is requested
+        if not requested:
+            assert "ci_agent_execution_requested" not in profile.model_dump()
+        with pytest.raises(PydanticValidationError):
+            Profile.model_validate({"ci_agent_execution_requested": requested})
+
+    @pytest.mark.parametrize("value", ["true", 1, None])
+    def test_flag_type(self, value: Any) -> None:
+        with pytest.raises(PydanticValidationError):
+            ExecutionProfile.model_validate({"ci_agent_execution_requested": value})
+
+    def test_unknown_fields_are_rejected(self) -> None:
+        with pytest.raises(PydanticValidationError):
+            ExecutionProfile.model_validate({"unknown_saved_flag": True})

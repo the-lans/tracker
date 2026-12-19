@@ -366,10 +366,12 @@ class TestComposeIsolation:
         )
         assert config["services"]["app"]["deploy"] == {"resources": resources}
 
+    @pytest.mark.parametrize("legacy_profile", [False, True])
     async def test_prepare_preserves_compose_dollar_escaping(
         self,
         repos_root: Path,
         monkeypatch: pytest.MonkeyPatch,
+        legacy_profile: bool,
     ) -> None:
 
         directory = repos_root / "task" / ".tracker-test-runs" / str(uuid.uuid4())
@@ -383,6 +385,8 @@ class TestComposeIsolation:
             logs="",
             profile=Profile(commands={"unit": "true"}).model_dump(),
         )
+        if legacy_profile:
+            run.profile = {**run.profile, "ci_agent_execution_requested": True}
         executor = test_runs.ComposeExecutor(run, directory)
         original = ["sh", "-c", "echo $$HOSTNAME"]
 
@@ -1421,6 +1425,7 @@ class TestMetricFailureIsolation:
             ),
         )
 
+    @pytest.mark.parametrize("legacy_profile", [False, True])
     @pytest.mark.parametrize(
         ("coverage_failed", "command_failed"), [(False, True), (True, False), (True, True)]
     )
@@ -1434,6 +1439,7 @@ class TestMetricFailureIsolation:
         authed_client: AsyncClient,
         coverage_failed: bool,
         command_failed: bool,
+        legacy_profile: bool,
     ) -> None:
 
         task, repository = configured_task
@@ -1456,6 +1462,9 @@ class TestMetricFailureIsolation:
                 await original_update(run_id, **values)
 
         monkeypatch.setattr(test_runs, "update_run", update)
+        if legacy_profile:
+            run.profile = {**run.profile, "ci_agent_execution_requested": True}
+            await db_session.commit()
         monkeypatch.setattr(test_runs, "prepare", AsyncMock())
 
         async def command(executor: test_runs.ComposeExecutor, *args: Any, **kwargs: Any) -> str:

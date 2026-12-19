@@ -1173,6 +1173,7 @@ export interface GitlabRemoteCheck {
 }
 
 export interface TestProfile {
+  local_runner?: "compose" | "session";
   gitlab?: GitlabTestConfig | null;
   pool_adapter?: "shop-service" | "master-api" | "generic" | null;
   shared_services?: boolean;
