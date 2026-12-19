@@ -460,6 +460,48 @@ class TestConfiguredProtection:
         refs = await protection.protected_references(db_session)
         assert {"custom-runner:stable", "custom-session:stable", "postgres:15-alpine"} <= refs
 
+    async def test_session_images(
+        self,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        db_session.add(
+            Repository(
+                name="go-service",
+                git_url="https://git.example.com/go.git",
+                test_profile={"local_runner": "session", "commands": {"unit": "go test ./..."}},
+            )
+        )
+        await db_session.flush()
+        clone = AsyncMock(side_effect=AssertionError("session must not clone"))
+        render = AsyncMock(side_effect=AssertionError("session must not render Compose"))
+        monkeypatch.setattr(protection, "_run_git", clone)
+        monkeypatch.setattr(protection, "render_snapshot_images", render)
+        monkeypatch.setenv("TRACKER_SESSION_IMAGE", "custom-session:stable")
+        refs = await protection.protected_references(db_session)
+        assert "custom-session:stable" in refs
+        clone.assert_not_awaited()
+        render.assert_not_awaited()
+
+    async def test_invalid_compose(
+        self,
+        db_session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        db_session.add(
+            Repository(
+                name="broken",
+                git_url="https://git.example.com/broken.git",
+                test_profile={"service": "app"},
+            )
+        )
+        await db_session.flush()
+        monkeypatch.setattr(
+            protection, "_run_git", AsyncMock(side_effect=RuntimeError("invalid Compose"))
+        )
+        with pytest.raises(RuntimeError, match="защищённые образы профиля"):
+            await protection.protected_references(db_session)
+
     async def test_active_profile_images(
         self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -559,6 +601,34 @@ class TestActiveRunProtection:
         run.status = "success"
         await db_session.flush()
         assert project_name(run.id) not in await protection.active_run_projects(db_session)
+
+    async def test_gitlab_run(
+        self,
+        db_session: AsyncSession,
+        current_user: User,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repository = Repository(name="remote", git_url="https://git.example.com/remote.git")
+        db_session.add(repository)
+        await db_session.flush()
+        task = await make_task(db_session, created_by=current_user.id)
+        db_session.add(
+            TestRun(
+                task_id=task.id,
+                repository_id=repository.id,
+                idempotency_key=uuid.uuid4(),
+                check="unit",
+                source="agent",
+                provider="gitlab",
+                profile={},
+                repository_name=repository.name,
+            )
+        )
+        await db_session.flush()
+        resolve = AsyncMock(side_effect=AssertionError("GitLab does not use local Compose"))
+        monkeypatch.setattr(protection, "profile_images", resolve)
+        await protection.protected_references(db_session)
+        resolve.assert_not_awaited()
 
     async def test_completed_project_expires(
         self, db_session: AsyncSession, docker_fake: AsyncMock

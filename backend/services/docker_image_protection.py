@@ -62,6 +62,8 @@ async def profile_images(
     воркера. Никаких build/up/pull; ошибка запрещает удаление образов.
     """
     profile = profile or TestProfile.model_validate(repository.test_profile)
+    if profile.local_runner == "session":
+        return {os.environ.get(SESSION_IMAGE_ENV, DEFAULT_SESSION_IMAGE)}
     branch = branch or repository.default_branch
     validate_git_url(repository.git_url)
     validate_branch_name(branch)
@@ -237,7 +239,7 @@ async def protected_references(db: AsyncSession) -> set[str]:
         sa.select(TestRun, Task, Repository)
         .join(Task, Task.id == TestRun.task_id)
         .join(Repository, Repository.id == TestRun.repository_id)
-        .where(TestRun.status.in_(ACTIVE_STATUSES))
+        .where(TestRun.status.in_(ACTIVE_STATUSES), TestRun.provider == "tracker")
     )
     for run, task, repository in runs:
         source = task_root(resolve_repos_root(), task) / repository.name

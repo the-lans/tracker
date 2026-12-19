@@ -9,6 +9,7 @@ import concurrent.futures
 import json
 import re
 import threading
+import traceback
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextvars import copy_context
@@ -21,9 +22,13 @@ from openai_codex.client import CodexClient as CodexSdkClient
 from openai_codex.client import CodexConfig
 from openai_codex.generated.v2_all import TurnSteerResponse
 
+from app_logging.config import get_logger
 from clients.agent_permissions import PermissionCallback, PolicyServer, ToolDecision
 from clients.agent_types import AgentError, AgentEvent, AgentFailure, failure_from_status
 from clients.host_tools import HostTool
+
+logger = get_logger("codex_tools")
+MAX_TRACEBACK_FRAMES = 10
 
 POLICY_DEADLINE_SECONDS = 610
 COMPACT_TIMEOUT_SECONDS = 600
@@ -38,13 +43,28 @@ _HOST_TOOL_PREFIX = "tracker_"
 
 def _request_failure(method: str) -> dict[str, Any]:
     if method == "item/tool/call":
-        return {
-            "success": False,
-            "contentItems": [{"type": "inputText", "text": "Вызов инструмента прерван"}],
-        }
+        return _tool_error("Вызов инструмента отменён")
     if method == "item/tool/requestUserInput":
         return {"answers": {}}
     return {"decision": "decline"}
+
+
+def _tool_error(message: str) -> dict[str, Any]:
+    return {"success": False, "contentItems": [{"type": "inputText", "text": message}]}
+
+
+def _validation_error(error: jsonschema.ValidationError) -> str:
+    # Не используем str(error): он содержит значения аргументов, включая секреты.
+    if error.validator == "required":
+        missing = [key for key in error.validator_value if key not in error.instance]
+        return "Не заполнены обязательные поля: " + ", ".join(missing)
+    field = ".".join(str(part) for part in error.absolute_path) or "запрос"
+    reason = {
+        "enum": "недопустимое значение",
+        "type": "неверный тип",
+        "additionalProperties": "переданы неизвестные поля",
+    }.get(error.validator, "нарушено правило " + str(error.validator))
+    return f"Некорректные аргументы инструмента: {field} — {reason}"
 
 
 @dataclass(kw_only=True)
@@ -389,8 +409,14 @@ class CodexRuntime:
         return await self.config.authorize(name, args)
 
     def _request(self, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
-        if self._loop is None or self._closing:
+        if self._closing:
             return _request_failure(method)
+        if self._loop is None:
+            return (
+                _tool_error("Исполнитель инструмента ещё не готов")
+                if method == "item/tool/call"
+                else _request_failure(method)
+            )
         future = self._owner_context.copy().run(
             asyncio.run_coroutine_threadsafe,
             self._tracked_request(method, params or {}),
@@ -400,24 +426,63 @@ class CodexRuntime:
             self._requests.add(future)
         try:
             return future.result(timeout=POLICY_DEADLINE_SECONDS + CLIENT_CLOSE_TIMEOUT_SECONDS)
-        except Exception:
-            future.cancel()
+        except concurrent.futures.CancelledError:
             return _request_failure(method)
+        except TimeoutError:
+            future.cancel()
+            self._owner_context.copy().run(logger.warning, "codex_tool_timeout", method=method)
+            return (
+                _tool_error(
+                    "Истекло время выполнения инструмента; результат операции не подтверждён"
+                )
+                if method == "item/tool/call"
+                else _request_failure(method)
+            )
+        except Exception as exc:
+            future.cancel()
+            if self._closing:
+                return _request_failure(method)
+            return self._request_error(method, exc)
         finally:
             with self._requests_lock:
                 self._requests.discard(future)
 
+    def _request_error(self, method: str, exc: Exception) -> dict[str, Any]:
+        error_id = uuid.uuid4().hex[:INSTANCE_ID_LENGTH]
+        # Записываем место ошибки без аргументов, текста исключения и локальных переменных.
+        frames = traceback.extract_tb(exc.__traceback__)[-MAX_TRACEBACK_FRAMES:]
+        self._owner_context.copy().run(
+            logger.error,
+            "codex_tool_failed",
+            method=method,
+            error_id=error_id,
+            error_type=type(exc).__name__,
+            traceback_frames=[f"{frame.filename}:{frame.lineno}:{frame.name}" for frame in frames],
+        )
+        return (
+            _tool_error(f"Ошибка выполнения инструмента ({type(exc).__name__}). Код: {error_id}")
+            if method == "item/tool/call"
+            else _request_failure(method)
+        )
+
     async def _handle_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "item/tool/call":
-            name = self._tool_names.get(params.get("tool", ""), params.get("tool", ""))
+            requested = params.get("tool")
+            if not isinstance(requested, str):
+                return _tool_error("Некорректное имя инструмента")
+            name = self._tool_names.get(requested, requested)
             tool = self.config.host_tools.get(name)
             if tool is None:
-                return _request_failure(method)
+                return _tool_error("Инструмент недоступен в текущей сессии")
             arguments = params.get("arguments", {})
             if not isinstance(arguments, dict):
-                return _request_failure(method)
+                return _tool_error("Аргументы инструмента должны быть объектом")
             # Проверяем аргументы в воркере независимо от схемы, полученной моделью.
-            jsonschema.validate(arguments, tool.schema())
+            try:
+                jsonschema.validate(arguments, tool.schema())
+            except jsonschema.ValidationError as exc:
+                logger.warning("codex_tool_invalid_arguments", tool=name, rule=exc.validator)
+                return _tool_error(_validation_error(exc))
             if name not in {"tracker_submit_plan", "tracker_ask_questions"}:
                 decision = await self.config.authorize(name, arguments)
                 if not decision.allow:

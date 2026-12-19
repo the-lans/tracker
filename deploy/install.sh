@@ -945,7 +945,16 @@ step_wait_idle() {
 # здесь возвращает код на прежний коммит — сервер не изменён.
 _reset_unknown_task_statuses() {
   local commit="$1" previous="$2" query=""
-  # Прежний TestProfile запрещает незнакомые поля JSON.
+  # Резервная копия живёт в БД вместе с профилем, включая секретные переменные.
+  # Обе стороны преобразования сохраняются: изменения администратора при откате
+  # не должны быть перезаписаны при следующем обновлении.
+  if ! git -C "${INSTALL_DIR}" grep -q 'local_runner' "${commit}" -- backend/services/test_profile_types.py; then
+    query+="CREATE TABLE IF NOT EXISTS deploy_test_profile_backups (repository_id uuid PRIMARY KEY, original_profile jsonb NOT NULL, compatible_profile jsonb); "
+    query+="LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE; "
+    query+="INSERT INTO deploy_test_profile_backups SELECT id, test_profile, CASE WHEN test_profile->>'local_runner' = 'session' THEN NULL ELSE test_profile - 'local_runner' END FROM repositories WHERE test_profile ? 'local_runner' ON CONFLICT (repository_id) DO NOTHING; "
+    query+="UPDATE repositories SET test_profile = CASE WHEN test_profile->>'local_runner' = 'session' THEN NULL ELSE test_profile - 'local_runner' END WHERE test_profile ? 'local_runner'; "
+    query+="UPDATE test_runs SET profile = profile - 'local_runner' WHERE profile ? 'local_runner'; "
+  fi
   if ! git -C "${INSTALL_DIR}" grep -q 'failure_exit_codes' "${commit}" -- backend/services/test_profile_types.py; then
     query+="UPDATE repositories SET test_profile = test_profile - 'failure_exit_codes' WHERE test_profile ? 'failure_exit_codes'; "
     query+="UPDATE test_runs SET profile = profile - 'failure_exit_codes' WHERE profile ? 'failure_exit_codes'; "
@@ -1089,6 +1098,18 @@ _finish_update() {
   _clear_maintenance_flag
 }
 
+# Выполняется кодом новой версии после resume: старый установщик не знает
+# о сохранённых профилях и не может восстановить их до передачи управления.
+step_restore_test_profiles() {
+  git -C "${INSTALL_DIR}" grep -q 'local_runner' HEAD -- backend/services/test_profile_types.py || return 0
+  local query="CREATE TABLE IF NOT EXISTS deploy_test_profile_backups (repository_id uuid PRIMARY KEY, original_profile jsonb NOT NULL, compatible_profile jsonb); "
+  query+="LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE; "
+  query+="UPDATE repositories SET test_profile = deploy_test_profile_backups.original_profile FROM deploy_test_profile_backups WHERE repositories.id = deploy_test_profile_backups.repository_id AND repositories.test_profile IS NOT DISTINCT FROM deploy_test_profile_backups.compatible_profile; "
+  query+="DELETE FROM deploy_test_profile_backups; "
+  (cd "${INSTALL_DIR}" && docker compose exec -T postgres \
+    sh -c 'psql -v ON_ERROR_STOP=1 -1 -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "${query}")
+}
+
 run_update() {
   trap _finish_update EXIT
   if [ -z "${!UPDATE_RESUME_FLAG:-}" ]; then
@@ -1109,6 +1130,7 @@ run_update() {
   step_suspend_waiting_sessions
   step_dump_database
   step_run_migrations
+  step_restore_test_profiles
   _seed_periodic_tasks
   step_migrate_sessions
   step_start_app_services

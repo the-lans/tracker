@@ -138,7 +138,10 @@ class TestRequestLifecycle:
         config.host_tools = {"write": HostTool("write", "Запись", {}, handler)}
         runtime = CodexRuntime(config)
         runtime._loop = asyncio.get_running_loop()
-        assert not (await reader_request(runtime))["success"]
+        result = await reader_request(runtime)
+        assert not result["success"]
+        assert "время" in result["contentItems"][0]["text"]
+        assert "отменён" not in result["contentItems"][0]["text"]
         await asyncio.wait_for(cleaned.wait(), 1)
         await runtime.close()
         release.set()
@@ -153,6 +156,93 @@ class TestRequestLifecycle:
         result = await runtime._handle_request("item/tool/call", {"tool": "write", "arguments": {}})
         assert not result["success"]
         handler.assert_not_awaited()
+
+
+class TestHostToolFailures:
+    @pytest.mark.parametrize("closing", [False, True])
+    def test_runtime_unavailable(self, config: CodexRuntimeConfig, closing: bool) -> None:
+        runtime = CodexRuntime(config)
+        runtime._closing = closing
+        result = runtime._request("item/tool/call", {"tool": "write", "arguments": {}})
+        assert not result["success"]
+        text = result["contentItems"][0]["text"]
+        assert ("отменён" in text) if closing else ("ещё не готов" in text)
+
+    @pytest.mark.parametrize("arguments", [{}, {"scope": "private-secret"}, []])
+    async def test_invalid_arguments(
+        self, config: CodexRuntimeConfig, arguments: Any, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        handler = AsyncMock()
+        config.host_tools = {
+            "write": HostTool(
+                "write",
+                "Проверка",
+                {
+                    "type": "object",
+                    "properties": {"scope": {"enum": ["full", "targeted"]}},
+                    "required": ["scope"],
+                    "additionalProperties": False,
+                },
+                handler,
+            )
+        }
+        runtime = CodexRuntime(config)
+        result = await runtime._handle_request(
+            "item/tool/call", {"tool": "write", "arguments": arguments}
+        )
+        assert not result["success"]
+        text = result["contentItems"][0]["text"]
+        assert "прерван" not in text and "отменён" not in text
+        assert "private-secret" not in text
+        assert "scope" in text if isinstance(arguments, dict) else "объектом" in text
+        handler.assert_not_awaited()
+        captured = capsys.readouterr()
+        assert "private-secret" not in captured.out + captured.err
+
+    async def test_safe_error_reference(
+        self, config: CodexRuntimeConfig, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        config.host_tools = {
+            "write": HostTool(
+                "write", "Проверка", {}, AsyncMock(side_effect=RuntimeError("private-secret"))
+            )
+        }
+        runtime = CodexRuntime(config)
+        runtime._loop = asyncio.get_running_loop()
+        result = await reader_request(runtime)
+        assert not result["success"]
+        text = result["contentItems"][0]["text"]
+        assert "RuntimeError" in text and "Код:" in text
+        assert "private-secret" not in text
+        assert "прерван" not in text and "отменён" not in text
+        captured = capsys.readouterr()
+        assert "private-secret" not in captured.out + captured.err
+        assert "codex_tool_failed" in captured.out
+        await runtime.close()
+
+    async def test_cancellation(self, config: CodexRuntimeConfig) -> None:
+        entered, cleaned = asyncio.Event(), asyncio.Event()
+
+        async def handler(arguments: dict[str, Any]) -> dict[str, Any]:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+                return {"content": []}
+            finally:
+                cleaned.set()
+
+        config.host_tools = {"write": HostTool("write", "Проверка", {}, handler)}
+        runtime = CodexRuntime(config)
+        runtime._loop = asyncio.get_running_loop()
+        pending = asyncio.create_task(reader_request(runtime))
+        await asyncio.wait_for(entered.wait(), 1)
+        await runtime.interrupt()
+        result = await pending
+        assert not result["success"]
+        assert "отменён" in result["contentItems"][0]["text"]
+        assert cleaned.is_set()
+        assert not runtime._requests and not runtime._request_tasks
+        await runtime.close()
 
 
 class TestSessionRecovery:

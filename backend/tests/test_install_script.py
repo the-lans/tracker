@@ -887,7 +887,11 @@ class TestUpdate:
         assert result.returncode == 0, result.stdout + result.stderr
         calls = _calls(stubs)
         assert any("cat-file -e" in call for call in calls)
-        resets_seen = [call for call in calls if "psql" in call and "UPDATE" in call]
+        resets_seen = [
+            call
+            for call in calls
+            if "psql" in call and ("UPDATE tasks" in call or "UPDATE nodes" in call)
+        ]
         assert len(resets_seen) == int(
             limit_reset or pre_launch_reset or library_reset or archive_reset,
         )
@@ -1051,6 +1055,33 @@ class TestUpdate:
         calls = "\n".join(_calls(stubs))
         assert "UPDATE repositories SET test_profile = test_profile - 'failure_exit_codes'" in calls
         assert "UPDATE test_runs SET profile = profile - 'failure_exit_codes'" in calls
+
+    @pytest.mark.parametrize("resumed", [False, True])
+    def test_profile_restore_order(
+        self,
+        stubs: Path,
+        install_dir: Path,
+        resumed: bool,
+    ) -> None:
+        prefix = "export TRACKER_UPDATE_FETCHED=1\n" if resumed else ""
+        result = _run_bash(
+            prefix + f'exec bash "{_INSTALL_SCRIPT}" "$@"',
+            "--update",
+            stubs=stubs,
+            install_dir=install_dir,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        calls = _calls(stubs)
+        _assert_in_order(
+            calls,
+            [
+                "alembic upgrade head",
+                "deploy_test_profile_backups.original_profile",
+                "up -d cliproxy llm-gateway backend",
+            ],
+        )
+        if resumed:
+            assert not any("fetch origin" in call for call in calls)
 
     def test_first_update_bypasses_migrating_entrypoint(
         self, stubs: Path, install_dir: Path
