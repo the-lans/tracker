@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -6,8 +7,12 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import sqlalchemy as sa
 
+from clients.agent_permissions import ToolDecision
+from clients.codex_agent import CodexRuntime, CodexRuntimeConfig
 from clients.gitlab import GitlabAccessDeniedError
+from db.models.test_runs import TestRun
 from services import test_agent
 from services.errors import ConflictError, ExternalServiceError, ValidationError
 from services.gitlab_test_contract import RemoteCheck
@@ -632,3 +637,62 @@ class TestReportSecrets:
         result = await authed_client.get(f"/tasks/{env.task.id}/test-runs/{run.id}")
         assert result.status_code == 200 and result.json()["status"] == "failed"
         assert repository_secret not in result.text and api_secret not in result.text
+
+
+class TestLegacyToolContract:
+    @pytest.mark.parametrize("scope", [None, "full", "targeted", "private-secret"])
+    async def test_old_session_reaches_shared_runner_without_duplicate(
+        self,
+        *,
+        gitlab_environment: Any,
+        gitlab_tools: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+        scope: str | None,
+    ) -> None:
+        env = gitlab_environment
+        env.repository.test_profile = {**env.repository.test_profile, "commands": {"unit": "true"}}
+        await env.db.commit()
+        monkeypatch.setattr(test_agent, "dispatch_test", lambda _: None)
+        host = gitlab_tools["run_check"]
+        runtime = CodexRuntime(
+            CodexRuntimeConfig(
+                cwd=str(tmp_path),
+                config_dir=tmp_path,
+                cli_path=None,
+                env={},
+                authorize=AsyncMock(return_value=ToolDecision(True)),
+                resume="existing-session",
+                host_tools={"mcp__tracker-tests__run_check": host},
+            )
+        )
+        runtime._loop = asyncio.get_running_loop()
+        arguments = {
+            "repository_id": str(env.repository.id),
+            "check": "unit",
+            "idempotency_key": str(uuid.uuid4()),
+        }
+        if scope is not None:
+            arguments["scope"] = scope
+        params = {"tool": next(iter(runtime._tool_names)), "arguments": arguments}
+        first = await asyncio.to_thread(runtime._request, "item/tool/call", params)
+        if scope == "private-secret":
+            assert not first["success"]
+            text = first["contentItems"][0]["text"]
+            assert "scope" in text and "private-secret" not in text
+            assert await env.db.scalar(sa.select(sa.func.count()).select_from(TestRun)) == 0
+            await runtime.close()
+            return
+        assert first["success"], first
+        repeated = await asyncio.to_thread(runtime._request, "item/tool/call", params)
+        assert repeated["success"], repeated
+        result = json.loads(first["contentItems"][0]["text"])
+        assert json.loads(repeated["contentItems"][0]["text"])["id"] == result["id"]
+        assert result["provider"] == ("tracker" if scope == "targeted" else "gitlab")
+        assert await env.db.scalar(sa.select(sa.func.count()).select_from(TestRun)) == 1
+        if scope != "targeted":
+            assert not await poll_remote(uuid.UUID(result["id"]))
+            row = await env.db.get(TestRun, uuid.UUID(result["id"]))
+            await env.db.refresh(row)
+            assert row.status == "passed"
+        await runtime.close()

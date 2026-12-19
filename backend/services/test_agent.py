@@ -284,8 +284,19 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
             "run_check",
             "scope=full: полный профиль в GitLab, нужен опубликованный HEAD; "
             "существующие проверки переиспользуются. Для точечных тестов используй run_command. "
-            "scope=targeted: локальная проверка. Передай UUID idempotency_key.",
-            {"repository_id": str, "check": str, "idempotency_key": str, "scope": str},
+            "scope=targeted: локальная проверка. По умолчанию scope=full. "
+            "Передай UUID idempotency_key.",
+            {
+                "type": "object",
+                "properties": {
+                    "repository_id": {"type": "string"},
+                    "check": {"type": "string"},
+                    "idempotency_key": {"type": "string"},
+                    "scope": {"type": "string", "enum": ["full", "targeted"], "default": "full"},
+                },
+                "required": ["repository_id", "check", "idempotency_key"],
+                "additionalProperties": False,
+            },
         ),
         (
             "run_command",

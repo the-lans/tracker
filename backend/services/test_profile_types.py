@@ -32,6 +32,9 @@ class TestProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     gitlab: GitlabTestConfig | None = None
+    local_runner: Literal["compose", "session"] = Field(
+        default="compose", exclude_if=lambda value: value == "compose"
+    )
 
     compose_files: list[str] = Field(default_factory=lambda: ["compose.yml"], min_length=1)
     service: str = Field(default="app", min_length=1)
@@ -115,8 +118,13 @@ class TestProfile(BaseModel):
 
 
 class TestExecutionProfile(TestProfile):
-    """Внутренний снимок запуска; настройки репозитория не изменяются."""
+    """
+    Внутренний снимок запуска; настройки репозитория не изменяются.
+    """
 
+    ci_agent_execution_requested: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: value is False
+    )
     memory_history: dict[str, Any] = Field(default_factory=dict)
     runner_image: str | None = None
     services: list[Literal["mysql", "postgres", "redis"]] = Field(default_factory=list)
