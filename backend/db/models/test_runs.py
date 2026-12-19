@@ -17,6 +17,8 @@ class TestRun(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     __tablename__ = "test_runs"
     __table_args__ = (
         sa.UniqueConstraint("task_id", "idempotency_key"),
+        sa.UniqueConstraint("task_id", "identity", name="uq_test_runs_identity"),
+        sa.Index("ix_test_runs_remote_due", "provider", "status", "next_attempt_at"),
         sa.Index("ix_test_runs_status", "status", "cleanup_status"),
         sa.Index("ix_test_runs_queue_order", "status", "created_at", "id"),
     )
@@ -26,6 +28,11 @@ class TestRun(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     repository_id: Mapped[uuid.UUID] = mapped_column(sa.ForeignKey("repositories.id"))
     idempotency_key: Mapped[uuid.UUID]
     check: Mapped[str] = mapped_column(sa.String)
+    provider: Mapped[str] = mapped_column(sa.String, default="tracker", server_default="tracker")
+    identity: Mapped[str | None] = mapped_column(sa.String(64))
+    revision: Mapped[str | None] = mapped_column(sa.String(64))
+    remote: Mapped[JsonValue | None] = mapped_column(JSONB(none_as_null=True))
+    attempts: Mapped[list[JsonValue]] = mapped_column(JSONB, default=list, server_default="[]")
     source: Mapped[str] = mapped_column(sa.String)
     profile: Mapped[JsonValue] = mapped_column(JSONB)
     repository_name: Mapped[str] = mapped_column(sa.String)

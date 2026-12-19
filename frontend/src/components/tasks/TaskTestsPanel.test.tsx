@@ -245,3 +245,39 @@ for (const { name, showCoverage, ...summary } of coverageCases) {
     }
   });
 }
+
+test("удалённый прогон показывает jobs и повтор в общей карточке", async ({ api }) => {
+  api.respond("GET /tasks/task/test-runs", [{
+    id: "run", task_id: "task", repository_id: "repo", check: "unit_lint", source: "agent", provider: "gitlab",
+    revision: "a".repeat(40), status: "passed", cleanup_status: "done", cleanup_error: null,
+    exit_code: 0, logs: "", error: null, report_files: [], attempts: [],
+    created_at: "2026-12-18T12:00:00Z", started_at: null, finished_at: "2026-12-18T12:01:00Z",
+    remote: { ref: "feature/test", web_url: "https://gitlab.example/pipeline/42", poll_errors: 0, report: null, jobs: [
+      { id: 1, name: "test:unit", status: "success", duration: 12, queued_duration: 3, web_url: "https://gitlab.example/jobs/1" },
+    ] },
+  }]);
+  const { user } = renderWithProviders(<TaskTestsPanel taskId="task" />);
+  await screen.findByRole("link", { name: "Открыть pipeline" });
+  await user.click(screen.getByText("Проверки GitLab (1)"));
+  expect(screen.getByText("test:unit · Успешно")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Скачать журнал" })).toHaveAttribute("href", "/api/tasks/task/test-runs/run/gitlab/jobs/1/log");
+  expect(screen.queryByText("Логи", { exact: true })).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Повторить проверку" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual({ method: "POST", path: "/tasks/task/test-runs/run/retry", body: undefined }));
+});
+
+test("предыдущая попытка сохраняет отдельные ссылки на журнал и отчёт", async ({ api }) => {
+  api.respond("GET /tasks/task/test-runs", [{
+    id: "run", task_id: "task", repository_id: "repo", check: "unit", source: "agent",
+    status: "passed", cleanup_status: "done", exit_code: 0, logs: "", error: null,
+    report_files: ["test-runs/run/attempt-2/junit.xml"],
+    attempts: [{ status: "failed", log_artifact: "test-logs/run.log", report_files: ["test-runs/run/junit.xml"] }],
+    created_at: "2026-12-18T12:00:00Z", started_at: null, finished_at: null,
+  }]);
+  renderWithProviders(<TaskTestsPanel taskId="task" />);
+  await screen.findByText("Предыдущие попытки (1)");
+  expect(screen.getByRole("link", { name: "Журнал", hidden: true })).toHaveAttribute("href", "/api/tasks/task/artifacts/test-logs/run.log");
+  const reports = screen.getAllByRole("link", { name: "junit.xml", hidden: true });
+  expect(reports.map(link => link.getAttribute("href"))).toContain("/api/tasks/task/artifacts/test-runs/run/junit.xml");
+  expect(reports.map(link => link.getAttribute("href"))).toContain("/api/tasks/task/artifacts/test-runs/run/attempt-2/junit.xml");
+});

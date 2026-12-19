@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+ACTIVE_RUN_STATUSES = ("queued", "awaiting_limit", "agent", "preparing", "running", "retrying")
+
 FINALIZATION_TIMEOUT_SECONDS = 300
 MIN_FINALIZATION_TIMEOUT_SECONDS = 30
 MAX_FINALIZATION_TIMEOUT_SECONDS = 1800

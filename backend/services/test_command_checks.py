@@ -1,4 +1,6 @@
-"""Точечная проверка в общем журнале прогонов Tracker."""
+"""
+Точечная проверка в общем журнале прогонов Tracker.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ from db.models.test_runs import TestRun
 from services.errors import ConflictError, NotFoundError, ValidationError
 from services.session_container import DEFAULT_SESSION_IMAGE, SESSION_IMAGE_ENV
 from services.session_test_environment import SERVICES, connection_environment
+from services.test_check_snapshot import create_frozen_command
 from services.test_profile_types import (
     MAX_FAILURE_EXIT_CODE,
     MAX_TEST_TIMEOUT_SECONDS,
@@ -35,6 +38,7 @@ class CommandCheckRequest(BaseModel):
     repository_id: uuid.UUID
     command: str = Field(min_length=1, max_length=MAX_COMMAND_LENGTH)
     idempotency_key: uuid.UUID
+    retry: bool = False
     check: str = Field(default="focused", pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     start_dependencies: bool = Field(default=False, strict=True)
     services: list[Literal["mysql", "postgres", "redis"]] = Field(default_factory=list)
@@ -65,12 +69,9 @@ class CommandCheckRequest(BaseModel):
 
 
 async def create_command_run(
-    db: AsyncSession, *, task: Task, request: CommandCheckRequest
+    db: AsyncSession, *, task: Task, request: CommandCheckRequest, source: str = "agent"
 ) -> TestRun:
-    # Взаимная зависимость: test_runs использует session_check_config этого модуля.
-    from services.test_runs import create_run
-
-    fingerprint = request.model_dump(mode="json")
+    fingerprint = request.model_dump(mode="json", exclude={"retry"})
     existing = await db.scalar(
         sa.select(TestRun).where(
             TestRun.task_id == task.id, TestRun.idempotency_key == request.idempotency_key
@@ -117,14 +118,14 @@ async def create_command_run(
         services=request.services,
         command_request=fingerprint,
     )
-    return await create_run(
+
+    return await create_frozen_command(
         db=db,
         task=task,
-        repository_id=request.repository_id,
-        check=request.check,
-        source="agent",
-        idempotency_key=request.idempotency_key,
-        profile_snapshot=snapshot.model_dump(),
+        repository=repository,
+        request=request,
+        snapshot=snapshot,
+        initiator=source,
     )
 
 
@@ -161,3 +162,45 @@ def session_check_config(profile: TestExecutionProfile, snapshot: Path) -> dict[
             },
         }
     return config
+
+
+async def create_profile_check(
+    *,
+    db: AsyncSession,
+    task: Task,
+    repository_id: uuid.UUID,
+    check: str,
+    idempotency_key: uuid.UUID,
+    source: str = "agent",
+) -> TestRun:
+    existing = await db.scalar(
+        sa.select(TestRun).where(
+            TestRun.task_id == task.id, TestRun.idempotency_key == idempotency_key
+        )
+    )
+    if existing is not None:
+        if (
+            existing.provider != "tracker"
+            or existing.repository_id != repository_id
+            or existing.check != check
+        ):
+            raise ConflictError("Ключ повторного запуска уже используется другой проверкой")
+        return existing  # Повтор запроса использует исходный снимок профиля, включая старые записи.
+    repository = await db.scalar(
+        sa.select(Repository)
+        .join(TaskRepository, TaskRepository.repository_id == Repository.id)
+        .where(Repository.id == repository_id, TaskRepository.task_id == task.id)
+    )
+    if repository is None:
+        raise NotFoundError("Репозиторий не привязан к задаче")
+    profile = TestProfile.model_validate(repository.test_profile or {})
+    if check not in profile.commands:
+        raise ValidationError("Проверка отсутствует в профиле репозитория")
+    request = CommandCheckRequest(
+        repository_id=repository_id,
+        check=check,
+        command=profile.commands[check],
+        idempotency_key=idempotency_key,
+        start_dependencies=profile.start_dependencies.get(check, check != "lint"),
+    )
+    return await create_command_run(db, task=task, request=request, source=source)

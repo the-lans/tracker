@@ -61,6 +61,8 @@ from services.plan_mode import ActiveNodeContext, _PermissionCallback  # noqa: E
 from tests.cliproxy_support import FakeCliproxy  # noqa: E402
 from tests.worker_support import WorkerEnv, install_worker_env  # noqa: E402
 
+pytest_plugins = ["tests.gitlab_test_support"]
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # Свой compose-проект: `COMPOSE_PROJECT_NAME` из `.env` (например, стенд QA)
 # иначе дал бы тестовым контейнерам тома данных работающего стека.

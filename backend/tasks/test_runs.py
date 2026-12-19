@@ -28,6 +28,9 @@ def execute_test_run(run_id: str) -> None:
 async def _execute(run_id: uuid.UUID) -> None:
     async with async_session_factory() as db:
         run = await db.get(TestRun, run_id)
+    if run is not None and run.provider == "gitlab":
+        await _observe_gitlab(run_id)
+        return
     if (
         run is not None
         and run.status == "queued"
@@ -110,3 +113,22 @@ async def _cleanup_and_resume(run_id: uuid.UUID) -> None:
         raise RuntimeError("Очистка прогона ещё не подтверждена")
     if run.status == "queued":
         execute_test_run.delay(str(run_id))
+
+
+@celery_app.task(name="observe_gitlab_test")
+def observe_gitlab_test(run_id: str) -> None:
+    run_with_fresh_pool(_observe_gitlab(uuid.UUID(run_id)))
+
+
+async def _observe_gitlab(run_id: uuid.UUID) -> None:
+    from services.gitlab_test_runs import POLL_SECONDS, poll_remote
+
+    if await poll_remote(run_id):
+        async with async_session_factory() as db:
+            current = await db.get(TestRun, run_id)
+        delay = (
+            max((current.next_attempt_at - datetime.now(UTC)).total_seconds(), 1)
+            if current and current.next_attempt_at
+            else POLL_SECONDS
+        )
+        observe_gitlab_test.apply_async(args=[str(run_id)], countdown=delay)

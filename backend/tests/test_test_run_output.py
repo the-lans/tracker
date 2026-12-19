@@ -10,7 +10,7 @@ import pytest
 from db.models.test_runs import TestRun
 from services.errors import ValidationError
 from services.test_agent import response
-from services.test_run_output import MCP_RESPONSE_BYTES, compact_result, log_page
+from services.test_run_output import MCP_RESPONSE_BYTES, RESULT_JSON_BYTES, compact_result, log_page
 
 
 def make_run(logs: str) -> TestRun:
@@ -81,3 +81,37 @@ class TestRunOutput:
         assert not envelope["is_error"]
         assert len(envelope["content"][0]["text"].encode()) <= MCP_RESPONSE_BYTES
         assert payload["status"] == "failed"
+
+
+class TestRemoteResultSize:
+    @pytest.mark.parametrize("job_count", [0, 100, 500])
+    @pytest.mark.parametrize("text", ["Ошибка 🔥", '\x00"\\'])
+    def test_large_remote_result_preserves_status(self, job_count: int, text: str) -> None:
+        run = make_run(text * 10000)
+        run.remote = {
+            "pipeline_id": 42,
+            "web_url": "https://gitlab.example/42",
+            "sha": "a" * 40,
+            "ref": text * 200,
+            "state": "running",
+            "jobs": [{"id": i, "name": text * 200, "status": "running"} for i in range(job_count)],
+            "preparation_jobs": [{"id": 501, "status": "success"}],
+            "report": {
+                "total_count": 10,
+                "success_count": 0,
+                "failed_count": 10,
+                "failures": [{"name": text * 100, "system_output": text * 2000}] * 10,
+            },
+        }
+        original = json.dumps(run.remote)
+        payload = compact_result(run)
+        assert len(json.dumps(payload, ensure_ascii=False).encode()) <= RESULT_JSON_BYTES
+        envelope = response([payload, payload])
+        assert not envelope["is_error"]
+        assert payload["status"] == "failed" and payload["remote"]["pipeline_id"] == 42
+        assert payload["remote"]["job_count"] == job_count
+        assert payload["remote"]["running_jobs"] == job_count
+        assert payload["remote"]["report"]["failed_count"] == 10
+        assert "jobs" not in payload["remote"]
+        assert "failures" not in payload["remote"]["report"]
+        assert json.dumps(run.remote) == original

@@ -55,6 +55,8 @@ from services.ci_turn_gate import (
 from services.claude_config import session_config_dir
 from services.distributed_lock import wait_for_lock
 from services.errors import AppError, ConflictError, NotFoundError, ValidationError
+from services.gitlab_test_logs import remote_log_page
+from services.gitlab_test_runs import create_gitlab_run
 from services.llm_account_checks import require_login
 from services.llm_account_choice import (
     AccountView,
@@ -80,7 +82,12 @@ from services.session_test_environment_worker import (
 from services.system_settings import get_llm_week_threshold
 from services.task_artifacts import task_artifacts_dir
 from services.task_workspace import task_repos_path
-from services.test_command_checks import CommandCheckRequest, create_command_run
+from services.test_command_checks import (
+    CommandCheckRequest,
+    create_command_run,
+    create_profile_check,
+)
+from services.test_dispatch import dispatch_test
 from services.test_profile_types import TestExecutionProfile
 from services.test_resources import TestResourceBudget
 from services.test_run_lock import execution_lock
@@ -98,7 +105,6 @@ from services.test_runs import (
     CI_RETRY_MIN_SECONDS,
     cancelled,
     cleanup_run,
-    create_run,
     docker_command,
     execute_run,
     prepare_admission_profile,
@@ -134,7 +140,6 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
     task_id = task.id
 
     async def handle(name: str, args: dict[str, Any]) -> dict[str, Any]:
-        from tasks.test_runs import execute_test_run
 
         try:
             async with async_session_factory() as db:
@@ -178,6 +183,9 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                                 "repository_id": r.id,
                                 "name": r.name,
                                 "checks": list((r.test_profile or {}).get("commands", {})),
+                                "full_runner": "gitlab"
+                                if (r.test_profile or {}).get("gitlab")
+                                else None,
                                 "environment": "repository_profile"
                                 if r.test_profile is not None
                                 else "tracker_session",
@@ -192,7 +200,7 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                 if name == "run_command":
                     request = CommandCheckRequest.model_validate(args)
                     run = await create_command_run(db, task=current, request=request)
-                    execute_test_run.delay(str(run.id))
+                    dispatch_test(run)
                     return response(compact_result(run))
                 if name in ("run_check", "run_ci"):
                     repository_id = uuid.UUID(args["repository_id"])
@@ -206,7 +214,11 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                                 key=key,
                             )
                         )
-                    run = await create_run(
+                    scope = args.get("scope", "full")
+                    if scope not in {"targeted", "full"}:
+                        raise ValidationError("Область проверки: targeted или full")
+                    create = create_gitlab_run if scope == "full" else create_profile_check
+                    run = await create(
                         db=db,
                         task=current,
                         repository_id=repository_id,
@@ -214,7 +226,7 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                         source="agent",
                         idempotency_key=key,
                     )
-                    execute_test_run.delay(str(run.id))
+                    dispatch_test(run)
                 else:
                     found = await db.get(TestRun, uuid.UUID(args["run_id"]))
                     if found is None:
@@ -223,6 +235,16 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                     if run.task_id != task_id:
                         raise NotFoundError("Прогон не найден")
                     if name == "read_check_log":
+                        if run.provider == "gitlab":
+                            return response(
+                                await remote_log_page(
+                                    db,
+                                    run,
+                                    offset=args["offset"],
+                                    limit=args["limit"],
+                                    version=args["version"],
+                                )
+                            )
                         return response(
                             await asyncio.to_thread(
                                 log_page,
@@ -236,6 +258,8 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                     if name == "stop_check" and run.status in ACTIVE_STATUSES:
                         run.cancel_requested = True
                         await db.commit()
+                        if run.provider == "gitlab":
+                            dispatch_test(run)
                 return response(compact_result(run))
         except (AppError, ValueError, KeyError, TestEnvironmentError) as exc:
             return response(str(exc), error=True)
@@ -258,8 +282,10 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
         ),
         (
             "run_check",
-            "Запустить проверку. Передай новый UUID idempotency_key; повтори его при retry.",
-            {"repository_id": str, "check": str, "idempotency_key": str},
+            "scope=full: полный профиль в GitLab, нужен опубликованный HEAD; "
+            "существующие проверки переиспользуются. Для точечных тестов используй run_command. "
+            "scope=targeted: локальная проверка. Передай UUID idempotency_key.",
+            {"repository_id": str, "check": str, "idempotency_key": str, "scope": str},
         ),
         (
             "run_command",
@@ -272,14 +298,16 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
             "prepare_environment. В стандартном образе зависимости Python устанавливай "
             "из lock-файла через "
             "tracker-prepare-python в той же команде. Не передавай секреты в тексте команды. "
-            "Новый UUID idempotency_key для нового прогона; при retry сохрани все параметры. "
+            "Новый UUID idempotency_key для новой операции; при повторе запроса сохрани параметры. "
+            "retry=true задавай только для явно запрошенного повторного выполнения проверки. "
             "Дождись get_check_result и cleanup_status=done. Сбой профиля не обходи "
             "альтернативным окружением.",
             CommandCheckRequest.model_json_schema(),
         ),
         (
             "run_ci",
-            "Запустить двух агентов с моделью из профиля параллельно: unit+lint и integration. "
+            "Полный прогон unit+lint и integration в GitLab. Переиспользует "
+            "проверки текущего SHA или запускает TEST_ONLY. Перед запуском сделай commit и push. "
             "Возвращает ID прогонов. Дождись их результатов и cleanup_status=done.",
             {"repository_id": str, "idempotency_key": str},
         ),
@@ -476,68 +504,21 @@ async def create_ci_runs(
     repository_id: uuid.UUID,
     key: uuid.UUID,
 ) -> list[dict[str, Any]]:
-    from tasks.test_runs import execute_test_run
-
-    await db.execute(sa.select(Task.id).where(Task.id == task.id).with_for_update())
-    keys = [uuid.uuid5(key, check) for check in CI_CHECKS]
-    existing = list(
-        (
-            await db.scalars(
-                sa.select(TestRun).where(
-                    TestRun.task_id == task.id,
-                    TestRun.idempotency_key.in_(keys),
-                )
-            )
-        ).all()
-    )
-    for run in existing:
-        expected = "unit" if run.idempotency_key == keys[0] else "integration"
-        if run.repository_id != repository_id or run.check != expected or run.source != "ci-agent":
-            raise ConflictError("Ключ CI уже используется другой операцией")
-    if len(existing) == 2:
-        await db.commit()
-        for run in existing:
-            if run.status == "queued":
-                execute_test_run.delay(str(run.id))
-        return [
-            compact_result(run)
-            for run in sorted(existing, key=lambda item: item.check == "integration")
-        ]
-    snapshot = existing[0].profile if existing else None
-    if not existing:
-        with contextlib.suppress(CiLimitWaitError):
-            await ci_agent_route(task.created_by)
-    repository = await db.scalar(
-        sa.select(Repository)
-        .join(
-            TaskRepository,
-            TaskRepository.repository_id == Repository.id,
-        )
-        .where(Repository.id == repository_id, TaskRepository.task_id == task.id)
-    )
-    if repository is None or (snapshot is None and repository.test_profile is None):
-        raise ValidationError("У репозитория задачи отсутствует тестовый профиль")
-    profile = snapshot or repository.test_profile
-    assert profile is not None
-    commands = profile["commands"]
-    if not all(name in commands for name in ("unit", "lint", "integration")):
-        raise ValidationError("Для CI задайте проверки unit, lint и integration")
     results: list[dict[str, Any]] = []
-    for check in CI_CHECKS:
-        run = await create_run(
+    expected_revision = None
+    for profile in ("unit_lint", "integration"):
+        run = await create_gitlab_run(
             db=db,
             task=task,
             repository_id=repository_id,
-            check=check,
-            source="ci-agent",
-            idempotency_key=uuid.uuid5(key, check),
-            commit=False,
-            profile_snapshot=snapshot,
+            check=profile,
+            source="agent",
+            idempotency_key=uuid.uuid5(key, profile),
+            expected_revision=expected_revision,
         )
+        expected_revision = run.revision
+        dispatch_test(run)
         results.append(compact_result(run))
-    await db.commit()
-    for result in results:
-        execute_test_run.delay(str(result["id"]))
     return results
 
 

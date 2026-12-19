@@ -14,10 +14,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from db.models.tasks import Task
 from db.models.test_runs import TestRun
 from services import test_runs
 from services.ci_log_files import LogWriter, log_relative, open_log
 from services.errors import ValidationError
+from services.task_artifacts import task_artifacts_dir
 from services.test_run_output import log_page
 
 
@@ -204,3 +206,43 @@ class TestCaptureFailures:
                 3,
             )
         assert executor.log_artifact is None
+
+
+class TestAttemptArtifacts:
+    def test_separate_attempt_logs(
+        self,
+    ) -> None:
+        identifier = uuid.uuid4()
+        for number, content in ((1, "first"), (2, "second")):
+            writer = LogWriter("CI-attempts", identifier, {}, attempt=number)
+            writer.write(content)
+            writer.close()
+        with open_log("CI-attempts", identifier) as first:
+            assert first.read() == b"first"
+        with open_log("CI-attempts", identifier, attempt=2) as second:
+            assert second.read() == b"second"
+        assert log_relative(identifier) != log_relative(identifier, 2)
+
+    async def test_separate_attempt_reports(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        run = TestRun(id=uuid.uuid4(), profile={"report_paths": ["junit.xml"]}, attempts=[])
+        task = Task(code="CI-history")
+        counter = 0
+
+        async def copy_report(**kwargs: Any) -> None:
+            nonlocal counter
+            counter += 1
+            kwargs["destination"].write_text(str(counter))
+
+        monkeypatch.setattr(test_runs, "_copy_report", copy_report)
+        first = await test_runs.save_reports(run, task, tmp_path)
+        run.attempts = [{"status": "failed"}]
+        second = await test_runs.save_reports(run, task, tmp_path)
+
+        root = task_artifacts_dir(task.code)
+        assert first != second
+        assert (root / first[0]).read_text() == "1"
+        assert (root / second[0]).read_text() == "2"

@@ -1,4 +1,6 @@
-"""Ручной запуск, история и очистка проверок задачи."""
+"""
+Ручной запуск, история и очистка проверок задачи.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +9,9 @@ from typing import Annotated, Any
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.background import BackgroundTask
 
 from api.dependencies import get_current_user
 from api.schemas.test_runs import StartTestRunRequest, TestRunResponse
@@ -16,9 +20,17 @@ from db.models.test_runs import TestRun
 from db.models.users import User
 from db.session import get_session
 from services.errors import ConflictError, NotFoundError
+from services.gitlab_test_logs import log_chunks, open_remote_log
+from services.gitlab_test_runs import create_gitlab_run, retry_remote
 from services.maintenance import work_admission
-from services.test_runs import ACTIVE_STATUSES, create_run
-from tasks.test_runs import cleanup_test_run, execute_test_run
+from services.test_command_checks import (
+    CommandCheckRequest,
+    create_command_run,
+    create_profile_check,
+)
+from services.test_dispatch import dispatch_test
+from services.test_runs import ACTIVE_STATUSES
+from tasks.test_runs import cleanup_test_run
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 Db = Annotated[AsyncSession, Depends(get_session)]
@@ -41,7 +53,8 @@ async def start_test_run(
 ) -> TestRun:
     task = await get_task_or_404(db_session, task_id, current_user)
     async with work_admission():
-        run = await create_run(
+        create = create_gitlab_run if body.scope == "full" else create_profile_check
+        run = await create(
             db=db_session,
             task=task,
             repository_id=body.repository_id,
@@ -49,7 +62,7 @@ async def start_test_run(
             source="manual",
             idempotency_key=body.idempotency_key,
         )
-        execute_test_run.delay(str(run.id))
+        dispatch_test(run)
         return run
 
 
@@ -66,7 +79,7 @@ async def list_test_runs(
         .where(
             TestRun.task_id == task_id,
         )
-        .order_by(TestRun.created_at.desc())
+        .order_by(TestRun.created_at.desc(), TestRun.id.desc())
         .limit(100)
     )
     result = [dict(row) for row in rows.mappings()]
@@ -100,7 +113,7 @@ async def stop_test_run(
     if run.status in ACTIVE_STATUSES:
         run.cancel_requested = True
         await db_session.commit()
-        execute_test_run.delay(str(run.id))
+        dispatch_test(run)
     return run
 
 
@@ -115,4 +128,51 @@ async def retry_test_cleanup(
     run = await owned_run(db_session, task_id, run_id)
     if run.status in ACTIVE_STATUSES:
         raise ConflictError("Сначала остановите выполняющийся прогон")
-    cleanup_test_run.delay(str(run.id))
+    if run.provider != "gitlab":
+        cleanup_test_run.delay(str(run.id))
+
+
+@router.post("/{task_id}/test-runs/{run_id}/retry", response_model=TestRunResponse)
+async def retry_test_run(
+    task_id: uuid.UUID, run_id: uuid.UUID, db_session: Db, current_user: CurrentUser
+) -> TestRun:
+    await get_task_or_404(db_session, task_id, current_user)
+    run = await owned_run(db_session, task_id, run_id)
+    async with work_admission():
+        if run.provider == "gitlab":
+            return await retry_remote(db_session, run)
+
+        if not run.profile.get("command_request"):
+            raise ConflictError(
+                "Для старого прогона повторите команду через инструмент точечных проверок"
+            )
+        task = await get_task_or_404(db_session, task_id, current_user)
+        request = CommandCheckRequest.model_validate(
+            {**run.profile["command_request"], "idempotency_key": uuid.uuid4(), "retry": True}
+        )
+        repeated = await create_command_run(db_session, task=task, request=request)
+        dispatch_test(repeated)
+        return repeated
+
+
+@router.get(
+    "/{task_id}/test-runs/{run_id}/gitlab/jobs/{job_id}/log",
+    response_class=StreamingResponse,
+    responses={
+        200: {"content": {"text/plain": {"schema": {"type": "string", "format": "binary"}}}}
+    },
+)
+async def gitlab_job_log(
+    task_id: uuid.UUID, run_id: uuid.UUID, job_id: int, db_session: Db, current_user: CurrentUser
+) -> Any:
+    await get_task_or_404(db_session, task_id, current_user)
+    run = await owned_run(db_session, task_id, run_id)
+    if run.provider != "gitlab":
+        raise NotFoundError("Удалённая проверка не найдена")
+    file = await open_remote_log(db_session, run, job_id)
+    return StreamingResponse(
+        content=log_chunks(file),
+        background=BackgroundTask(file.close),
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="gitlab-job-{job_id}.log"'},
+    )

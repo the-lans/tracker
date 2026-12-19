@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
@@ -22,6 +22,7 @@ class DetectProfileRequest(BaseModel):
 
 class StartTestRunRequest(BaseModel):
     repository_id: uuid.UUID
+    scope: Literal["targeted", "full"] = "targeted"
     check: str = Field(min_length=1)
     idempotency_key: uuid.UUID = Field(default_factory=uuid.uuid4)
 
@@ -48,6 +49,10 @@ class TestRunResponse(BaseModel):
     def infrastructure_attempts(self) -> list[dict[str, Any]]:
         return list(self.profile.get("infrastructure_attempts", []))
 
+    provider: str = "tracker"
+    revision: str | None = None
+    remote: dict[str, Any] | None = None
+    attempts: list[dict[str, Any]] = Field(default_factory=list)
     source: str
     status: str
     cancel_requested: bool = False

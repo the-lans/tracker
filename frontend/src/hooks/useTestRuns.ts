@@ -13,14 +13,14 @@ export function useTestRuns(taskId: string) {
 }
 export function useStartTestRun(taskId: string) {
   return useInvalidatingMutation(
-    (body: { repository_id: string; check: string; idempotency_key: string }) =>
+    (body: { repository_id: string; check: string; idempotency_key: string; scope?: "targeted" | "full" }) =>
       api.post<TestRun>(`/tasks/${taskId}/test-runs`, body), [testRunsKey(taskId)],
   );
 }
 export function useTestRunAction(taskId: string) {
   const queryClient = useQueryClient();
   return useInvalidatingMutation(
-    async ({ runId, action }: { runId: string; action: "stop" | "cleanup" }) => {
+    async ({ runId, action }: { runId: string; action: "stop" | "cleanup" | "retry" }) => {
       const run = await api.post<TestRun | undefined>(`/tasks/${taskId}/test-runs/${runId}/${action}`);
       if (action === "stop" && run?.cancel_requested) {
         queryClient.setQueryData<TestRun[]>(testRunsKey(taskId), (runs) =>

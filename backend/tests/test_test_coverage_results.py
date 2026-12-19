@@ -13,7 +13,7 @@ import pytest
 
 from services.test_pytest_diagnostics import FailureStream, reporter_command
 from services.test_run_results import ExecutionResult, PytestSummary
-from services.tracker_pytest_reporter import START_PREFIX, SUMMARY_PREFIX
+from services.tracker_pytest_reporter import START_PREFIX, SUMMARY_PREFIX, finalize_ci_contract
 
 
 @pytest.fixture
@@ -109,6 +109,7 @@ class TestActualPytest:
             "PYTEST_PLUGINS": "tracker_pytest_reporter",
             "PYTEST_ADDOPTS": "",
             "COVERAGE_FILE": str(tmp_path / ".coverage"),
+            "TRACKER_PYTEST_RESULT_DIR": str(tmp_path / ".tracker-pytest-results"),
         }
         command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
         if coverage:
@@ -125,6 +126,11 @@ class TestActualPytest:
             check=False,
         )
         assert result.returncode == exit_code, result.stdout + result.stderr
+
+        finalize_ci_contract(tmp_path, "v2", "success" if result.returncode == 0 else "failed")
+        artifact = tmp_path / "tracker-test-result.json"
+        assert artifact.exists() is (coverage and scenario == "pass")
+
         stream = FailureStream()
         stream.feed(result.stdout + "\n" + result.stderr)
         # При реальном падении поток сохраняет traceback и не подтверждает успех.
@@ -152,3 +158,47 @@ class TestReporterCommand:
         )
         assert result.returncode == exit_code
         assert SUMMARY_PREFIX not in result.stdout + result.stderr
+
+
+class TestCiContract:
+    @pytest.mark.parametrize("job_status", ["success", "failed", "canceled"])
+    def test_job_status(self, tmp_path: Path, job_status: str) -> None:
+        records = tmp_path / ".tracker-pytest-results"
+        records.mkdir()
+        (records / "one.json").write_text(
+            json.dumps(
+                {
+                    "completed": True,
+                    "passed": 4,
+                    "failed": 0,
+                    "errors": 0,
+                    "coverage_failed": True,
+                }
+            )
+        )
+        finalize_ci_contract(tmp_path, "v2", job_status)
+        assert (tmp_path / "tracker-test-result.json").exists() == (job_status == "success")
+        assert (
+            json.loads((tmp_path / "tracker-test-contract.json").read_text())[
+                "configuration_version"
+            ]
+            == "v2"
+        )
+
+    def test_interrupted_session(self, tmp_path: Path) -> None:
+        records = tmp_path / ".tracker-pytest-results"
+        records.mkdir()
+        (records / "one.json").write_text(
+            json.dumps(
+                {
+                    "completed": True,
+                    "passed": 4,
+                    "failed": 0,
+                    "errors": 0,
+                    "coverage_failed": True,
+                }
+            )
+        )
+        (records / "two.json").write_text('{"completed": false}')
+        finalize_ci_contract(tmp_path, "v2", "success")
+        assert not (tmp_path / "tracker-test-result.json").exists()
