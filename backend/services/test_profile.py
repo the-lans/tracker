@@ -7,24 +7,48 @@ import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
+import httpx
 import yaml
 
+from clients.gitlab import GitlabClient, project_path_from_git_url
 from db.models.repositories import Repository
 from services.errors import ValidationError
+from services.git_credentials import gitlab_api_access
 from services.git_ops import _deploy_key_env, _run_git
+from services.gitlab_test_contract import GitlabChecks, GitlabTestConfig
+from services.gitlab_test_detection import SCRIPT_FILES, detect_test_only_contract, script_exists
 from services.repository_validation import validate_branch_name, validate_git_url
 from services.test_profile_types import TestProfile
 
 PROFILE_CLONE_TIMEOUT_SECONDS = 120
+PROFILE_HTTP_TIMEOUT_SECONDS = 15
+COMPOSE_FILENAMES = ("compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml")
+
+
+async def gitlab_project_id(repository: Repository) -> int:
+    validate_git_url(repository.git_url)
+    access = gitlab_api_access(repository.git_credential)
+    if access is None:
+        raise ValidationError("Для определения Project ID включите GitLab API в учётных данных Git")
+    async with httpx.AsyncClient(timeout=PROFILE_HTTP_TIMEOUT_SECONDS) as http_client:
+        client = GitlabClient(base_url=access.base_url, token=access.token, http_client=http_client)
+        project = await client.get_project(project_path_from_git_url(repository.git_url))
+    identifier = project.get("id")
+    if isinstance(identifier, bool) or not isinstance(identifier, int) or identifier <= 0:
+        raise ValidationError("GitLab API не вернул действительный Project ID")
+    return identifier
 
 
 def detect_directory(root: Path) -> TestProfile:
-    filenames = [
-        name
-        for name in ("compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml")
-        if (root / name).is_file()
-    ]
+    filenames = [name for name in COMPOSE_FILENAMES if (root / name).is_file()]
     if not filenames:
+        commands = {
+            check: f'CI_PROJECT_DIR="$PWD" sh scripts/{filename}'
+            for check, filename in SCRIPT_FILES.items()
+            if check != "integration" and script_exists(root, filename)
+        }
+        if commands:
+            return TestProfile(local_runner="session", commands=commands)
         raise ValidationError("В корне репозитория не найден Compose-файл")
     try:
         data: Any = yaml.safe_load((root / filenames[0]).read_text()) or {}
@@ -67,6 +91,7 @@ async def detect_remote(
     *,
     repository: Repository,
     branch: str,
+    detect_gitlab: bool = False,
 ) -> TestProfile:
     validate_git_url(repository.git_url)
     validate_branch_name(branch)
@@ -86,4 +111,24 @@ async def detect_remote(
                     cwd=root,
                     env=environment,
                 )
-        return detect_directory(root / "source")
+        source = root / "source"
+        contract = detect_test_only_contract(source) if detect_gitlab else None
+        if contract and not any((source / name).is_file() for name in COMPOSE_FILENAMES):
+            profile = TestProfile(
+                local_runner="session",
+                commands={
+                    check: f'CI_PROJECT_DIR="$PWD" sh scripts/{filename}'
+                    for check, filename in SCRIPT_FILES.items()
+                    if check != "integration" and script_exists(source, filename)
+                },
+            )
+        else:
+            profile = detect_directory(source)
+        if contract:
+            profile.gitlab = GitlabTestConfig(
+                project_id=await gitlab_project_id(repository),
+                configuration_version=contract.configuration_version,
+                jobs=GitlabChecks(preparation=[], unit=[], lint=[], integration=[]),
+                test_only_jobs=contract.checks,
+            )
+        return profile

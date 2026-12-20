@@ -9,6 +9,7 @@ from db.models.test_runs import TestRun
 from db.session import async_session_factory
 from services import test_admission
 from services.test_agent import execute_ci_agent
+from services.test_executor_fallback import fallback_to_gitlab
 from services.test_runs import (
     CI_RETRY_MIN_SECONDS,
     cleanup_run,
@@ -28,6 +29,9 @@ def execute_test_run(run_id: str) -> None:
 async def _execute(run_id: uuid.UUID) -> None:
     async with async_session_factory() as db:
         run = await db.get(TestRun, run_id)
+    if run is not None and (run.remote or {}).get("fallback_pending"):
+        await fallback_to_gitlab(run_id)
+        return
     if run is not None and run.provider == "gitlab":
         await _observe_gitlab(run_id)
         return
@@ -65,9 +69,12 @@ async def _execute(run_id: uuid.UUID) -> None:
     ):
         deferred = await execute_ci_agent(run_id)
         if not deferred:
+            await fallback_to_gitlab(run_id)
             return
     else:
         await execute_run(run_id)
+    if await fallback_to_gitlab(run_id):
+        return
     # Единственный владелец повторной постановки после выхода вложенного SDK.
     async with async_session_factory() as db:
         current = await db.get(TestRun, run_id)
@@ -111,6 +118,8 @@ async def _cleanup_and_resume(run_id: uuid.UUID) -> None:
         return
     if run.cleanup_status != "done":
         raise RuntimeError("Очистка прогона ещё не подтверждена")
+    if await fallback_to_gitlab(run_id):
+        return
     if run.status == "queued":
         execute_test_run.delay(str(run_id))
 

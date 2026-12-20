@@ -14,7 +14,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from claude_agent_sdk import ClaudeAgentOptions
+from claude_agent_sdk import ClaudeAgentOptions, PermissionResultDeny
 
 from clients.agent_client import ClientCallbacks
 from clients.agent_permissions import PolicyServer, ToolDecision
@@ -121,6 +121,40 @@ class TestChatImagePolicy:
 
 
 class TestPlanningPolicyHook:
+    async def test_git_read_retry_without_question(
+        self,
+        socket_path: Path,
+        planning_permissions: _PermissionCallback,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        approval = AsyncMock()
+        monkeypatch.setattr(_PermissionCallback, "_approve_action", approval)
+        factory = RuntimeFactory(
+            TrackerSdkClient(
+                options=ClaudeAgentOptions(can_use_tool=planning_permissions.can_use_tool)
+            ),
+            ClientCallbacks(),
+        )
+        server = PolicyServer(socket_path, factory.authorize)
+        await server.start()
+        try:
+            result = await invoke_hook(
+                socket_path,
+                server.token,
+                tool="exec_command",
+                arguments={"cmd": "git status --short; cat README.md; command -v go"},
+            )
+            denial = result["hookSpecificOutput"]
+            assert denial["permissionDecision"] == "deny"
+            suggested = denial["permissionDecisionReason"].split("\n", 1)[1]
+            retry = await invoke_hook(
+                socket_path, server.token, tool="exec_command", arguments={"cmd": suggested}
+            )
+            assert retry == {}
+            approval.assert_not_awaited()
+        finally:
+            await server.close()
+
     @pytest.mark.parametrize(
         ("tool", "arguments", "allowed"),
         [
@@ -146,12 +180,19 @@ class TestPlanningPolicyHook:
     )
     async def test_real_hook(
         self,
+        *,
         socket_path: Path,
         planning_permissions: _PermissionCallback,
+        monkeypatch: pytest.MonkeyPatch,
         tool: str,
         arguments: dict[str, Any],
         allowed: bool,
     ) -> None:
+        monkeypatch.setattr(
+            _PermissionCallback,
+            "_approve_action",
+            AsyncMock(return_value=PermissionResultDeny(message="Пользователь отказал")),
+        )
         factory = RuntimeFactory(
             TrackerSdkClient(
                 options=ClaudeAgentOptions(can_use_tool=planning_permissions.can_use_tool)

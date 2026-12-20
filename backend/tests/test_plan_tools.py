@@ -33,6 +33,8 @@ class TestPlanningReads:
             ("ReadMcpResourceTool", {"server": "context7", "uri": "docs://example"}),
             ("WebFetch", {"url": "https://example.com"}),
             ("Bash", {"command": "rg --files master-api; sed -n '1,100p' README.md"}),
+            ("Bash", {"command": "cat README.md; command -v go; test -f go.mod"}),
+            ("Bash", {"command": 'for tool in go gcc; do command -v "$tool" || true; done'}),
             ("write_stdin", {"session_id": 1, "chars": ""}),
             ("mcp__tracker-knowledge__list", {}),
             ("mcp__tracker-knowledge__read", {"entry_id": "id"}),
@@ -82,6 +84,37 @@ class TestPlanningReads:
 
 
 class TestPlanningDenials:
+    @pytest.mark.parametrize("provider", ["claude", "codex"])
+    async def test_git_read_suggestion_without_question(
+        self,
+        planning_permissions: _PermissionCallback,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: str,
+    ) -> None:
+        approval = AsyncMock()
+        monkeypatch.setattr(_PermissionCallback, "_approve_action", approval)
+        command = "git status --short; cat README.md; command -v go"
+        if provider == "codex":
+            factory = RuntimeFactory(
+                TrackerSdkClient(
+                    options=ClaudeAgentOptions(can_use_tool=planning_permissions.can_use_tool)
+                ),
+                ClientCallbacks(),
+            )
+            codex_decision = await factory.authorize("exec_command", {"cmd": command})
+            assert not codex_decision.allow
+            suggested = codex_decision.message.split("\n", 1)[1]
+            assert (await factory.authorize("exec_command", {"cmd": suggested})).allow
+        else:
+            callback = planning_permissions.can_use_tool
+            claude_decision = await callback("Bash", {"command": command}, ToolPermissionContext())
+            assert isinstance(claude_decision, PermissionResultDeny)
+            suggested = claude_decision.message.split("\n", 1)[1]
+            assert (
+                await callback("Bash", {"command": suggested}, ToolPermissionContext())
+            ).behavior == "allow"
+        approval.assert_not_awaited()
+
     @pytest.mark.parametrize(
         ("tool", "arguments", "message"),
         [

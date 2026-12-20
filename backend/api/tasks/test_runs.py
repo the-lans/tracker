@@ -29,7 +29,7 @@ from services.test_command_checks import (
     create_profile_check,
 )
 from services.test_dispatch import dispatch_test
-from services.test_runs import ACTIVE_STATUSES
+from services.test_runs import ACTIVE_STATUSES, LOCAL_FAILURE_STATUSES
 from tasks.test_runs import cleanup_test_run
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
@@ -110,7 +110,9 @@ async def stop_test_run(
 ) -> TestRun:
     await get_task_or_404(db_session, task_id, current_user)
     run = await owned_run(db_session, task_id, run_id)
-    if run.status in ACTIVE_STATUSES:
+    if run.status in ACTIVE_STATUSES or (
+        run.provider == "tracker" and run.status in LOCAL_FAILURE_STATUSES
+    ):
         run.cancel_requested = True
         await db_session.commit()
         dispatch_test(run)

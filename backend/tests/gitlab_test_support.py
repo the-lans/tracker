@@ -25,6 +25,7 @@ from services.gitlab_test_contract import GitlabTestConfig
 from services.test_profile_types import TestProfile
 from tests.factories import make_task
 from tests.test_plan_mode import _non_closing_session_factory
+from tests.test_test_profile_detection import write_contract
 
 SHA = "a" * 40
 
@@ -53,7 +54,11 @@ def job(name: str = "test:unit", **values: Any) -> dict[str, Any]:
 
 @pytest.fixture
 async def gitlab_environment(
-    db_session: AsyncSession, current_user: User, monkeypatch: pytest.MonkeyPatch, repos_root: Path
+    db_session: AsyncSession,
+    current_user: User,
+    monkeypatch: pytest.MonkeyPatch,
+    repos_root: Path,
+    tmp_path: Path,
 ) -> SimpleNamespace:
     config = GitlabTestConfig(project_id=33, configuration_version="test-only-v1.7.0")
     repository = Repository(
@@ -74,7 +79,15 @@ async def gitlab_environment(
         )
     )
     await db_session.commit()
+    contract_root = tmp_path / "remote-contract"
+    write_contract(contract_root)
+
+    async def repository_file(_project: int, filename: str, _revision: str) -> bytes | None:
+        path = contract_root / filename
+        return path.read_bytes() if path.is_file() else None
+
     client = SimpleNamespace(
+        repository_file=AsyncMock(side_effect=repository_file),
         get_project=AsyncMock(return_value={"id": 33}),
         branch=AsyncMock(return_value={"protected": False, "commit": {"id": SHA}}),
         test_pipelines=AsyncMock(return_value=[pipeline()]),

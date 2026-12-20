@@ -31,6 +31,7 @@ TEST_JOB_PAGE_SIZE = 100
 MAX_TEST_JOB_PAGES = 5
 MAX_OPEN_TEST_MERGE_REQUESTS = 10
 TEST_STREAM_CHUNK_BYTES = 64 * 1024
+MAX_REPOSITORY_FILE_BYTES = 64 * 1024
 MAX_TEST_REPORT_BYTES = 4 * 1024 * 1024
 MAX_TEST_LOG_BYTES = 2 * 1024 * 1024
 MAX_TEST_ARTIFACT_BYTES = 16 * 1024
@@ -287,6 +288,18 @@ class GitlabClient:
         return dict(
             await self._get(f"/projects/{project_id}/repository/branches/{quote(ref, safe='')}")
         )
+
+    async def repository_file(self, project_id: int, filename: str, revision: str) -> bytes | None:
+        path = (
+            f"/projects/{project_id}/repository/files/{quote(filename, safe='')}/raw"
+            f"?ref={quote(revision, safe='')}"
+        )
+        try:
+            return await self._test_bytes(path, limit=MAX_REPOSITORY_FILE_BYTES)
+        except GitlabRequestRejectedError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
 
     async def test_pipelines(self, project_id: int, *, ref: str, sha: str) -> list[dict[str, Any]]:
         data = await self._get(

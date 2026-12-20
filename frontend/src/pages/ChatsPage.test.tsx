@@ -24,6 +24,36 @@ const chat = {
   delivery_status: null, delivery_error: null, repository_versions: [],
 };
 
+test("значок вкладки учитывает непрочитанные чаты вне поиска", async ({ api }) => {
+  document.head.insertAdjacentHTML("beforeend", '<link rel="icon" href="/favicon.svg">');
+  const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')!;
+  api.respond("GET /chats/unread-count", { count: 1 });
+  api.respond("GET /chats", [{ ...chat, unread: false }]);
+  function RefreshUnread() {
+    const client = useQueryClient();
+    return <><button onClick={() => void client.invalidateQueries({ queryKey: ["chats"] })}>Обновить непрочитанное</button><ChatsPage /></>;
+  }
+  const { user, unmount } = renderWithProviders(<RefreshUnread />);
+  try {
+    await screen.findByRole("button", { name: "Обсуждение" });
+    expect(screen.queryByLabelText("Непрочитанные сообщения")).not.toBeInTheDocument();
+    await waitFor(() => expect(icon.getAttribute("href")).toBe("/favicon-unread.png"));
+    const search = screen.getByRole("textbox", { name: "Поиск по чатам" });
+    await user.type(search, "Обсуждение");
+    expect(icon.getAttribute("href")).toBe("/favicon-unread.png");
+    api.respond("GET /chats", []);
+    await user.type(search, " нет совпадений");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Обсуждение" })).not.toBeInTheDocument());
+    expect(icon.getAttribute("href")).toBe("/favicon-unread.png");
+    api.respond("GET /chats/unread-count", { count: 0 });
+    await user.click(screen.getByRole("button", { name: "Обновить непрочитанное" }));
+    await waitFor(() => expect(icon.getAttribute("href")).toBe("/favicon.svg"));
+  } finally {
+    unmount();
+    icon.remove();
+  }
+});
+
 test("загрузка в скоуп сразу обновляет файлы ответа", async ({ api }) => {
   const uploaded = { path: "output/uploads/id/report.pdf", name: "report.pdf" };
   api.respond("GET /chats", [chat]);

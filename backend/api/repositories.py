@@ -19,6 +19,7 @@ from api.schemas import (
     RepositoryResponse,
     RepositoryUpdateRequest,
 )
+from api.schemas.repositories import RepositoryGitlabProjectResponse
 from api.schemas.test_runs import DetectProfileRequest, TestProfile
 from db.models.repositories import Repository
 from db.models.users import User
@@ -36,7 +37,7 @@ from services.repository_validation import (
     validate_git_url,
     validate_repository_name,
 )
-from services.test_profile import detect_remote
+from services.test_profile import detect_remote, gitlab_project_id
 
 router = APIRouter(prefix="/repositories", tags=["repositories"])
 
@@ -93,6 +94,19 @@ async def get_remote_default_branch(
     return RepositoryDefaultBranchResponse(default_branch=branch)
 
 
+@router.post("/gitlab-project", response_model=RepositoryGitlabProjectResponse)
+async def get_gitlab_project(
+    body: RepositoryDefaultBranchRequest,
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    _current_user: Annotated[User, Depends(get_current_user)],
+) -> RepositoryGitlabProjectResponse:
+    git_url = validate_git_url(body.git_url)
+    credential = await resolve_credential(db_session, body.git_credential_id, git_url)
+    await db_session.commit()
+    identifier = await gitlab_project_id(Repository(git_url=git_url, git_credential=credential))
+    return RepositoryGitlabProjectResponse(project_id=identifier)
+
+
 @router.post("/test-profile/detect", response_model=TestProfile)
 async def detect_test_profile(
     body: DetectProfileRequest,
@@ -104,6 +118,7 @@ async def detect_test_profile(
     return await detect_remote(
         repository=Repository(git_url=body.git_url, git_credential=credential),
         branch=body.branch,
+        detect_gitlab=body.detect_gitlab,
     )
 
 

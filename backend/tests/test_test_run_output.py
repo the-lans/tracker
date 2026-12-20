@@ -31,6 +31,25 @@ def make_run(logs: str) -> TestRun:
 
 
 class TestRunOutput:
+    @pytest.mark.parametrize(
+        "provider,image,source,equivalence",
+        [
+            ("tracker", "tracker-session:recorded", "tracker_image", "not_verified"),
+            ("tracker", None, "repository_compose", "not_verified"),
+            ("gitlab", None, "gitlab_ci", "native"),
+        ],
+    )
+    def test_execution_environment(
+        self, provider: str, image: str | None, source: str, equivalence: str
+    ) -> None:
+        run = make_run("failed check")
+        run.provider = provider
+        run.profile = {**run.profile, "runner_image": image}
+        payload = compact_result(run)
+        assert payload["environment_source"] == source
+        assert payload["ci_equivalence"] == equivalence
+        assert payload["status"] == "failed"
+
     @pytest.mark.parametrize("text", ["Ошибка 🔥\n" * 200_000, '\x00"\\\n' * 300_000])
     def test_large_result(self, text: str) -> None:
         run = make_run(text + "FAILED test_auth\nprivate-value")

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
+from asyncpg.exceptions import RaiseError  # type: ignore[import-untyped]
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.repositories import Repository
@@ -87,9 +88,11 @@ def forward_query(tmp_path: Path) -> str:
 
 
 async def execute_query(db: AsyncSession, query: str) -> None:
-    for statement in query.split(";"):
-        if statement.strip():
-            await db.execute(sa.text(statement))
+    connection = await db.connection()
+    raw = await connection.get_raw_connection()
+    driver = raw.driver_connection
+    assert driver is not None
+    await driver.execute(query)
     await db.commit()
 
 
@@ -175,6 +178,20 @@ class TestProfileRollback:
         changed = {"commands": {"unit": "true"}, "environment": {"FLAG": "new"}}
         repository.test_profile = changed
         await db_session.commit()
-        await execute_query(db_session, forward_query)
+        with pytest.raises(RaiseError, match="Автоматическое восстановление"):
+            async with db_session.begin_nested():
+                await execute_query(db_session, forward_query)
         await db_session.refresh(repository)
         assert repository.test_profile == changed
+        assert (
+            await db_session.scalar(sa.text("SELECT count(*) FROM deploy_test_profile_backups"))
+            == 1
+        )
+        backup = await db_session.scalar(
+            sa.text(
+                "SELECT original_profile FROM deploy_test_profile_backups "
+                "WHERE repository_id = :id"
+            ),
+            {"id": repository.id},
+        )
+        assert backup == {"local_runner": "session", "environment": {"FLAG": "original"}}

@@ -256,7 +256,53 @@ class TestChatFiles:
         )
         await db_session.commit()
         response = await authed_client.get("/chats/unread-count")
-        assert response.status_code == 200 and response.json() == {"count": 2}
+        assert response.status_code == 200 and response.json() == {"count": 1}
+
+    @pytest.mark.parametrize(
+        "team,channel,hidden,expected",
+        [
+            ("T1", "C1", False, 0),
+            ("T1", "C2", False, 1),
+            ("T2", "C1", False, 1),
+            (None, None, False, 1),
+            (None, None, True, 0),
+        ],
+    )
+    async def test_unread_visibility(
+        self,
+        *,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+        team: str | None,
+        channel: str | None,
+        hidden: bool,
+        expected: int,
+    ) -> None:
+        db_session.add(
+            SlackConnection(
+                user_id=current_user.id,
+                team_id="T1",
+                slack_user_id="U1",
+                excluded_channel_ids=["C1"],
+            )
+        )
+        db_session.add(
+            Chat(
+                user_id=current_user.id,
+                title="Непрочитанный",
+                unread_at=datetime.now(UTC),
+                slack_team_id=team,
+                slack_channel_id=channel,
+                hidden=hidden,
+            )
+        )
+        await db_session.commit()
+        count = await authed_client.get("/chats/unread-count")
+        listed = await authed_client.get("/chats")
+        assert count.status_code == listed.status_code == 200
+        assert count.json() == {"count": expected}
+        assert sum(chat["unread"] for chat in listed.json()) == expected
 
     @pytest.mark.parametrize("uncertain", [False, True])
     async def test_slack_attachment_delivery(

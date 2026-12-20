@@ -28,6 +28,64 @@ from tests.test_plan_mode import _non_closing_session_factory
 
 
 class TestPipelineDiscovery:
+    async def test_test_only_profile_does_not_adopt_normal_pipeline(
+        self, gitlab_environment: Any
+    ) -> None:
+        env = gitlab_environment
+        config = env.config.model_copy(
+            update={
+                "jobs": env.config.jobs.model_copy(
+                    update={"preparation": [], "unit": [], "lint": [], "integration": []}
+                )
+            }
+        )
+        env.repository.test_profile = {"gitlab": config.model_dump(), "local_runner": "session"}
+        await env.db.commit()
+        env.client.test_pipeline_variables = AsyncMock(return_value={})
+        env.client.start_test_pipeline.return_value = pipeline(id=43)
+        env.client.test_pipeline.return_value = pipeline(id=43)
+        run = await create(env)
+        assert not await poll_remote(run.id)
+        await env.db.refresh(run)
+        assert run.status == "passed"
+        assert remote_state(run)["pipeline_id"] == 43
+        assert remote_state(run)["contract"] == "test_only"
+        env.client.start_test_pipeline.assert_awaited_once_with(
+            33, "feature/test", "unit_lint", "test-only-v1.7.0"
+        )
+        assert all(call.args[1] == 43 for call in env.client.test_jobs.await_args_list)
+
+    @pytest.mark.parametrize("check", ["unit_lint", "integration"])
+    @pytest.mark.parametrize("profile", [None, {"commands": {"unit": "true"}}])
+    async def test_missing_both_runners_does_not_launch_checks(
+        self,
+        gitlab_environment: Any,
+        check: str,
+        profile: dict[str, Any] | None,
+    ) -> None:
+        env = gitlab_environment
+        env.repository.test_profile = profile
+        await env.db.commit()
+        with pytest.raises(ValidationError, match="полного локального"):
+            await create_gitlab_run(
+                db=env.db,
+                task=env.task,
+                repository_id=env.repository.id,
+                check=check,
+                source="agent",
+                idempotency_key=uuid.uuid4(),
+            )
+        assert (
+            await env.db.scalar(
+                sa.select(sa.func.count())
+                .select_from(TestRun)
+                .where(TestRun.task_id == env.task.id)
+            )
+            == 0
+        )
+        env.client.start_test_pipeline.assert_not_awaited()
+        env.client.branch.assert_not_awaited()
+
     async def test_reuses_revision(self, gitlab_environment: Any) -> None:
         env = gitlab_environment
         first = await create(env)

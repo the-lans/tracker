@@ -3,7 +3,12 @@ import json
 import httpx
 import pytest
 
-from clients.gitlab import GitlabAccessDeniedError, GitlabClient, project_path_from_git_url
+from clients.gitlab import (
+    GitlabAccessDeniedError,
+    GitlabClient,
+    GitlabRequestRejectedError,
+    project_path_from_git_url,
+)
 from services.errors import ExternalServiceError
 
 
@@ -380,3 +385,39 @@ class TestTraceStreaming:
         values = client.log_environment(environment)
         assert environment == {"_GITLAB_API_TOKEN": "repository-secret"}
         assert set(values.values()) == {"repository-secret", "secret-token"}
+
+
+class TestRepositoryFiles:
+    @pytest.mark.parametrize("status", [200, 404, 403, 503])
+    async def test_revision_and_api_errors(self, status: int) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.params["ref"] == "a" * 40
+            assert request.url.path.endswith("/repository/files/.gitlab/ci/test-only.yml/raw")
+            return httpx.Response(status, content=b"include: []")
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        try:
+            if status in {200, 404}:
+                assert await client.repository_file(33, ".gitlab/ci/test-only.yml", "a" * 40) == (
+                    b"include: []" if status == 200 else None
+                )
+            else:
+                with pytest.raises(ExternalServiceError) as raised:
+                    await client.repository_file(33, ".gitlab/ci/test-only.yml", "a" * 40)
+                assert not isinstance(raised.value, GitlabRequestRejectedError)
+                assert raised.value.is_transient is (status == 503)
+        finally:
+            await client._http_client.aclose()
+
+    async def test_bounds_download(
+        self,
+    ) -> None:
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"x" * (64 * 1024 + 1))
+
+        client = _client_with_handler(httpx.MockTransport(handler))
+        try:
+            with pytest.raises(ExternalServiceError, match="лимит загрузки"):
+                await client.repository_file(33, ".gitlab-ci.yml", "a" * 40)
+        finally:
+            await client._http_client.aclose()

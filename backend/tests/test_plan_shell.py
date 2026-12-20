@@ -12,10 +12,52 @@ from claude_agent_sdk.types import ToolPermissionContext
 
 from services.plan_mode import _PermissionCallback
 from services.plan_shell import MAX_SHELL_COMMAND_LENGTH, is_plan_shell_read
+from services.plan_tools import plan_tool_permission
 from tests.git_support import commit_file, run
 
 
 class TestPlanShell:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "test -e docs/ingest-smoke.md",
+            "cat README.md; command -v go; test -f go.mod",
+            "command -v go || true",
+            'for tool in go gcc ast-index; do command -v "$tool" || true; done',
+            'cat README.md; for tool in go gcc; do command -v "$tool" || true; done',
+        ],
+    )
+    def test_static_research(self, command: str) -> None:
+        assert is_plan_shell_read(command)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'for tool in go; do "$tool"; done',
+            'for tool in $(unknown); do command -v "$tool" || true; done',
+            'for tool in go; do command -v "$other" || true; done',
+            'for tool in go; do command -v "$tool" || true; done; touch changed',
+            'touch changed; for tool in go; do command -v "$tool" || true; done',
+            'for tool in go; do command -v "$tool" || touch changed; done',
+            'test -e "$(unknown)"',
+            "for tool in " + " ".join(["go"] * 65) + '; do command -v "$tool" || true; done',
+        ],
+    )
+    def test_unverified_research(self, command: str) -> None:
+        assert not is_plan_shell_read(command)
+
+    @pytest.mark.parametrize("separator", ["; ", " && ", "\n"])
+    def test_git_read_suggestion(self, separator: str) -> None:
+        original = separator.join(["git status --short", "cat README.md", "git diff --stat"])
+        decision = plan_tool_permission("Bash", {"command": original})
+        assert not decision.allow
+        assert not decision.requires_approval
+        suggested = decision.message.split("\n", 1)[1]
+        assert is_plan_shell_read(suggested)
+        assert suggested.count("git --no-pager --no-optional-locks -c core.fsmonitor=false") == 2
+        assert "diff --no-ext-diff --no-textconv --stat" in suggested
+        assert suggested.count(separator) == 2
+
     @pytest.mark.parametrize(
         "command",
         [

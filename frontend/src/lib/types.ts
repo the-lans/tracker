@@ -1161,10 +1161,16 @@ export interface GitlabTestConfig {
   project_id: number;
   configuration_version: string;
   jobs: { preparation?: string[]; unit: string[]; lint: string[]; integration: string[] };
+  test_only_jobs?: GitlabTestConfig["jobs"];
   timeout_seconds?: number;
 }
 
 export interface GitlabRemoteCheck {
+  fallback_pending?: boolean;
+  fallback_reason?: string | null;
+  fallback_warning?: string;
+  executor_switches?: number;
+  original_check?: string | null;
   ref: string; sha: string; pipeline_id: number | null; web_url: string;
   warning: string | null; poll_errors: number;
   api_errors?: number; poll_count?: number; last_poll_duration_seconds?: number; last_success_at?: string;
@@ -1174,6 +1180,7 @@ export interface GitlabRemoteCheck {
 }
 
 export interface TestProfile {
+  full_runner?: "auto" | "gitlab" | "local";
   local_runner?: "compose" | "session";
   gitlab?: GitlabTestConfig | null;
   pool_adapter?: "shop-service" | "master-api" | "generic" | null;

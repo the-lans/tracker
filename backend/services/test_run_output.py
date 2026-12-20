@@ -90,6 +90,22 @@ def compact_result(run: TestRun) -> dict[str, Any]:
         "check": clip(run.check, CHECK_BYTES),
         "source": run.source,
         "provider": run.provider,
+        "fallback_reason": clip(
+            redact((run.remote or {}).get("fallback_reason") or "", environment), ERROR_BYTES
+        )
+        or None,
+        "fallback_warning": clip(
+            redact((run.remote or {}).get("fallback_warning") or "", environment), ERROR_BYTES
+        )
+        or None,
+        "executor_switches": (run.remote or {}).get("executor_switches", 0),
+        "original_check": (run.remote or {}).get("original_check"),
+        "environment_source": "gitlab_ci"
+        if run.provider == "gitlab"
+        else "tracker_image"
+        if run.profile.get("runner_image")
+        else "repository_compose",
+        "ci_equivalence": "native" if run.provider == "gitlab" else "not_verified",
         "revision": run.revision,
         "remote": compact_remote(run.remote),
         "attempt_count": len(run.attempts or []),

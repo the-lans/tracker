@@ -32,7 +32,13 @@ from db.models.repositories import GitCredential, Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
-from services.errors import ConflictError, ExternalServiceError, NotFoundError, ValidationError
+from services.errors import (
+    AppError,
+    ConflictError,
+    ExternalServiceError,
+    NotFoundError,
+    ValidationError,
+)
 from services.git_agent import repository_path
 from services.git_credentials import gitlab_api_access
 from services.git_ops import _run_git
@@ -47,10 +53,23 @@ from services.gitlab_test_contract import (
     jobs_result,
     selected_report,
 )
+from services.gitlab_test_detection import (
+    SCRIPT_FILES,
+    contract_from_documents,
+    parse_documents,
+)
+from services.local_full_checks import (
+    available_local_checks,
+    freeze_local_run,
+    freeze_remote_source,
+    local_profile,
+    missing_test_only,
+)
 from services.test_attempts import restart_attempt
+from services.test_command_checks import CommandCheckRequest, create_command_run
 from services.test_dispatch import dispatch_test
 from services.test_identity import check_identity
-from services.test_profile_types import TestProfile
+from services.test_profile_types import TestExecutionProfile, TestProfile
 from services.test_run_lock import execution_lock
 from services.test_run_queries import due_gitlab_runs, identical_run
 from services.test_run_results import (
@@ -133,10 +152,14 @@ async def create_gitlab_run(
     if original is not None:
         selected_check = "unit_lint" if check in {"unit", "lint", "unit_lint"} else check
         if (
-            original.provider != "gitlab"
+            (original.provider != "gitlab" and not (original.remote or {}).get("fallback_reason"))
             or original.repository_id != repository_id
             or original.check != selected_check
-            or (expected_revision is not None and original.revision != expected_revision)
+            or (
+                original.provider == "gitlab"
+                and expected_revision is not None
+                and original.revision != expected_revision
+            )
         ):
             raise ConflictError("Ключ запроса уже связан с другой проверкой")
         return original
@@ -155,19 +178,36 @@ async def create_gitlab_run(
     repository, binding = row
     profile = TestProfile.model_validate(repository.test_profile or {})
     config = profile.gitlab
+    selected = "unit_lint" if check in {"unit", "lint", "unit_lint"} else check
+    if selected not in {"unit_lint", "integration"}:
+        raise ValidationError("Для полного прогона выберите unit_lint или integration")
+    if profile.full_runner == "local" or (config is None and profile.full_runner == "auto"):
+        snapshot = local_profile(profile, selected)
+        run = await create_command_run(
+            db,
+            task=task,
+            source=source,
+            request=CommandCheckRequest(
+                repository_id=repository_id,
+                check=selected,
+                idempotency_key=idempotency_key,
+                command=snapshot.commands[selected],
+                start_dependencies=snapshot.start_dependencies[selected],
+                failure_exit_codes=snapshot.failure_exit_codes.get(selected),
+            ),
+        )
+        run.remote = {
+            "fallback_reason": "TEST_ONLY отключён в настройках"
+            if profile.full_runner == "local"
+            else "GitLab-профиль отсутствует; выбран полный локальный набор",
+            "executor_switches": 0,
+        }
+        await db.commit()
+        return run
     if config is None:
         raise ValidationError(
             "Полный прогон требует настройки GitLab; локальный запуск автоматически не выполняется"
         )
-    selected = (
-        "unit_lint"
-        if check in {"unit", "lint", "unit_lint"}
-        else "integration"
-        if check == "integration"
-        else None
-    )
-    if selected is None:
-        raise ValidationError("Для полного прогона выберите unit_lint или integration")
     ref = binding.branch_name
     await db.commit()  # Git, файловая система и HTTP не удерживают транзакцию БД.
     try:
@@ -186,7 +226,10 @@ async def create_gitlab_run(
         logger.info("gitlab_test_reused", run_id=str(existing.id), status=existing.status)
         return existing
     # Общий create_run сохраняет авторизацию, проверку статуса и снимок настроек.
-    profile.commands[selected] = f"GitLab TEST_PROFILE={selected}"
+    run_profile = TestExecutionProfile(
+        **profile.model_dump(), local_commands=dict(profile.commands)
+    )
+    run_profile.commands[selected] = f"GitLab TEST_PROFILE={selected}"
     run = await create_run(
         db=db,
         task=task,
@@ -194,7 +237,7 @@ async def create_gitlab_run(
         check=selected,
         source=source,
         idempotency_key=idempotency_key,
-        profile_snapshot=profile.model_dump(),
+        profile_snapshot=run_profile.model_dump(),
         commit=False,
         identity=identity,
         revision=sha,
@@ -220,7 +263,23 @@ async def create_gitlab_run(
         profile="unit_lint" if selected == "unit_lint" else "integration",
     ).model_dump(mode="json")
     run.cleanup_status = "done"  # Локальных Docker-ресурсов у этого исполнителя нет.
-    await db.commit()
+    with execution_lock(run.id) as owned:
+        if not owned:
+            raise ConflictError("Прогон уже подготавливается другим исполнителем")
+        await db.commit()
+        if profile.full_runner == "auto" and available_local_checks(profile):
+            try:
+                revision = await freeze_remote_source(task, run)
+                # Публикация SHA уже подтверждена; снимку нужна только локальная сверка.
+                async with asyncio.timeout(REVISION_TIMEOUT_SECONDS):
+                    await working_revision(task, repository, sha)
+                run.remote = {**run.remote, "local_revision": revision}
+            except (AppError, OSError, TimeoutError) as exc:
+                run.remote = {
+                    **run.remote,
+                    "warning": f"Исходный снимок локального резерва недоступен: {str(exc)[:1000]}",
+                }
+            await db.commit()
     return run
 
 
@@ -438,6 +497,10 @@ async def poll_remote(run_id: uuid.UUID) -> bool:
                 getattr(exc, "is_transient", False)
             )
             if not transient or remote.poll_errors >= MAX_POLL_ERRORS:
+                if missing_test_only(exc) and await fallback_local(
+                    run, remote, "GitLab не создал TEST_ONLY: тестовый pipeline пуст"
+                ):
+                    return False
                 await finish_remote(run, remote, "ci_error", str(exc)[:MAX_ERROR_LENGTH])
                 return False
             await save_remote(
@@ -451,6 +514,42 @@ async def poll_remote(run_id: uuid.UUID) -> bool:
                 ),
             )
             return True
+
+
+async def fallback_local(run: TestRun, remote: RemoteCheck, reason: str) -> bool:
+    """
+    Только до запуска удалённых тестов; текущая блокировка прогона уже удерживается.
+    """
+    profile = TestExecutionProfile.model_validate(run.profile)
+    if (
+        profile.full_runner != "auto"
+        or run.cancel_requested
+        or remote.executor_switches
+        or (remote.post_started_at and not remote.pipeline_id)
+    ):
+        return False
+    if any(job.status not in {"skipped", "manual", "created"} for job in remote.jobs):
+        return False
+    try:
+        snapshot = local_profile(profile, run.check)
+    except ValidationError as exc:
+        remote.warning = f"Локальный полный прогон недоступен: {exc}"
+        return False
+    async with async_session_factory() as db:
+        current = await db.get(TestRun, run.id)
+        task = await db.get(Task, run.task_id)
+        if current is None or task is None or current.cancel_requested:
+            return False
+        if run.source != "manual" and task.status in {TaskStatus.DONE, TaskStatus.ARCHIVED}:
+            return False
+        current.remote = remote.model_dump(mode="json")
+        try:
+            await freeze_local_run(db, current, task, snapshot, reason[:MAX_ERROR_LENGTH])
+        except (ValidationError, ConflictError, OSError, SchemaError) as exc:
+            remote.warning = f"Полный локальный прогон не запущен: {str(exc)[:1000]}"
+            return False
+        dispatch_test(current)
+    return True
 
 
 async def recover_remote_runs() -> None:
@@ -542,6 +641,19 @@ async def retry_remote(db: AsyncSession, run: TestRun) -> TestRun:
     return locked
 
 
+async def supports_test_only(client: GitlabClient, remote: RemoteCheck) -> bool:
+    router = await client.repository_file(remote.project_id, ".gitlab-ci.yml", remote.sha)
+    contract = await client.repository_file(
+        remote.project_id, ".gitlab/ci/test-only.yml", remote.sha
+    )
+    detected = contract_from_documents(
+        parse_documents(router) if router is not None else None,
+        parse_documents(contract) if contract is not None else None,
+        dict.fromkeys(SCRIPT_FILES, True),
+    )
+    return detected is not None and detected.configuration_version == remote.configuration_version
+
+
 async def connect_pipeline(client: GitlabClient, run: TestRun, remote: RemoteCheck) -> bool:
     pipeline: dict[str, Any] | None = None
     if remote.post_started_at:
@@ -563,9 +675,20 @@ async def connect_pipeline(client: GitlabClient, run: TestRun, remote: RemoteChe
             client, remote, GitlabTestConfig.model_validate(run.profile["gitlab"])
         )
     if pipeline is None:
+        if not await supports_test_only(client, remote):
+            reason = "Поддержка TEST_ONLY этой ревизией не подтверждена; обычный CI не запускался"
+            if await fallback_local(run, remote, reason):
+                return False
+            await finish_remote(run, remote, "check_error", reason)
+            return False
         branch = await client.branch(remote.project_id, remote.ref)
         if branch.get("commit", {}).get("id") != remote.sha:
             raise ConflictError("Ветка сдвинулась; запустите проверку нового коммита")
+        async with async_session_factory() as db:
+            current = await db.get(TestRun, run.id)
+            if current is None or current.cancel_requested:
+                await finish_remote(run, remote, "cancelled", "Проверка остановлена пользователем")
+                return False
         remote.post_started_at = datetime.now(UTC).isoformat()
         await save_remote(run.id, remote)
         try:
@@ -649,6 +772,14 @@ async def observe_pipeline(
         for job in remote.jobs
     ]
     result = jobs_result(effective_jobs, names)
+    if (
+        remote.owned
+        and pipeline.get("status") in {"success", "failed", "skipped"}
+        and not preparation_failed
+        and (set(names) - {job.name for job in remote.jobs})
+        and await fallback_local(run, remote, "В TEST_ONLY pipeline отсутствует нужный набор jobs")
+    ):
+        return False
     if result in {"check_error", "cancelled"} and preparation_failed:
         result = "ci_error"
     if (
@@ -799,12 +930,8 @@ async def apply_coverage_results(client: GitlabClient, run: TestRun, remote: Rem
         job.coverage_passed_count = result.passed
 
 
-async def published_revision(
-    task: Task,
-    repository: Repository,
-    config: GitlabTestConfig,
-    ref: str,
-    expected_revision: str | None,
+async def working_revision(
+    task: Task, repository: Repository, expected_revision: str | None = None
 ) -> str:
     path = await asyncio.to_thread(repository_path, task, repository)
     _, dirty, _ = await _run_git(
@@ -816,6 +943,17 @@ async def published_revision(
     sha = head.strip()
     if expected_revision is not None and sha != expected_revision:
         raise ConflictError("Ревизия изменилась между запуском двух профилей")
+    return sha
+
+
+async def published_revision(
+    task: Task,
+    repository: Repository,
+    config: GitlabTestConfig,
+    ref: str,
+    expected_revision: str | None,
+) -> str:
+    sha = await working_revision(task, repository, expected_revision)
     async with test_client(repository) as client:
         project = await client.get_project(project_path_from_git_url(repository.git_url))
         if project.get("id") != config.project_id:

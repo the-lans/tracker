@@ -98,6 +98,11 @@ _GIT_READ_OPTIONS = {
     ),
 }
 _FIND_FILTERS = frozenset({"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth"})
+_DISCOVERY_LOOP = re.compile(
+    r"(?:^|[;\n])\s*for\s+(?P<variable>[A-Za-z_][A-Za-z0-9_]*)\s+in\s+"
+    r"(?P<tools>[\w./:+-]+(?:[ \t]+[\w./:+-]+)*)\s*;\s*do\s+"
+    r'command\s+-v\s+"\$(?P=variable)"\s*\|\|\s*true\s*;\s*done\s*\Z'
+)
 
 
 def is_plan_shell_read(command: object) -> bool:
@@ -118,12 +123,61 @@ def is_plan_shell_read(command: object) -> bool:
     if "\x00" in command or "\r" in command:
         return False
     segments = _split_commands(command.strip())
-    if segments is None:
-        return False
     try:
-        return all(_read_command(shlex.split(segment)) for segment in segments)
+        if segments is not None and all(
+            _read_command(shlex.split(segment)) for segment in segments
+        ):
+            return True
+        return _discovery_loop_read(command)
     except ValueError:
         return False
+
+
+def _discovery_loop_read(command: str) -> bool:
+    """
+    Только поиск статически перечисленных инструментов, без их исполнения.
+    """
+    match = _DISCOVERY_LOOP.search(command)
+    if match is None:
+        return False
+    tools = match["tools"].split()
+    prefix = command[: match.start()].strip()
+    segments = _split_commands(prefix) if prefix else []
+    return (
+        segments is not None
+        and len(segments) + len(tools) <= MAX_SHELL_SEGMENTS
+        and all(not tool.startswith("-") for tool in tools)
+        and all(_read_command(shlex.split(segment)) for segment in segments)
+    )
+
+
+def plan_shell_read_suggestion(command: object) -> str | None:
+    """
+    Предложить защищённое чтение Git вместо ручного разрешения исходной команды.
+    """
+    if not isinstance(command, str) or len(command) > MAX_SHELL_COMMAND_LENGTH:
+        return None
+    segments = _split_commands(command)
+    if segments is None:
+        return None
+    parts: list[str] = []
+    cursor = 0
+    changed = False
+    for segment in segments:
+        start = command.index(segment, cursor)
+        parts.append(command[cursor:start])
+        match = re.match(r"git\s+([a-z-]+)(?=\s|$)", segment)
+        if match and match[1] in _GIT_READ_OPTIONS:
+            operation = match[1]
+            extra = " --no-ext-diff --no-textconv" if operation in {"diff", "show", "log"} else ""
+            parts.append(f"git {' '.join(_GIT_PREFIX)} {operation}{extra}{segment[match.end() :]}")
+            changed = True
+        else:
+            parts.append(segment)
+        cursor = start + len(segment)
+    parts.append(command[cursor:])
+    suggested = "".join(parts)
+    return suggested if changed and is_plan_shell_read(suggested) else None
 
 
 def _split_commands(command: str) -> list[str] | None:
@@ -183,6 +237,11 @@ def _split_commands(command: str) -> list[str] | None:
 def _read_command(tokens: list[str]) -> bool:
     if not tokens:
         return False
+    if tokens[0] == "test":
+        # Статические выражения builtin test только читают строки/метаданные.
+        return True
+    if tokens[0] in {"true", "false"}:
+        return len(tokens) == 1
     if tokens[0] in _SIMPLE_READ_OPTIONS:
         return all(
             not token.startswith("-")

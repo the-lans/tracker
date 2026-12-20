@@ -83,7 +83,8 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
             ? formatDuration((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000)
             : "—"}</dd></div>
         </dl>
-        {run.execution_result && <div className="min-w-0 break-words text-small">
+        {run.remote?.fallback_pending && <p role="status" className="text-small">Проверяем возможность переключения в GitLab. Временный сбой повторяется автоматически, не более трёх попыток.</p>}
+        {!run.remote?.fallback_pending && run.execution_result && <div className="min-w-0 break-words text-small">
           <p role="status">{run.execution_result.command_started
             ? run.execution_result.status === "passed" ? "Тесты прошли" : `Результат команды: ${TEST_RUN_STATUS_LABEL[run.execution_result.status] ?? run.execution_result.status}`
             : "Команда тестов не запускалась"}
@@ -107,13 +108,18 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
         {run.summary_error && <p className="text-small text-text-3">
           Сводка модели недоступна. Результат проверки и исходный журнал сохранены.
         </p>}
-        {run.error && <CompactDiagnostic role="alert" text={run.error} />}
+        {!run.remote?.fallback_pending && run.error && <CompactDiagnostic role="alert" text={run.error} />}
         {run.cleanup_error && <CompactDiagnostic role="alert" text={run.cleanup_error} />}
         {run.log_artifact && <a className="text-accent underline" download
           href={taskArtifactUrl(taskId, run.log_artifact)}>
           Скачать полный журнал
         </a>}
         {run.resource_usage?.wait_reason && <p role="status" className="text-small text-text-3">{run.resource_usage.wait_reason}</p>}
+        {run.remote?.fallback_reason && <p role="status" className="break-words rounded border border-border p-3 text-small">
+          {run.remote.executor_switches ? `Переключение ${run.provider === "gitlab" ? "локально → GitLab TEST_ONLY" : "GitLab → локально"}. ` : "Выбран локальный полный прогон. "}
+          Причина: {run.remote.fallback_reason}
+        </p>}
+        {run.remote?.fallback_warning && <CompactDiagnostic text={run.remote.fallback_warning} />}
         {run.provider === "gitlab" ? <GitlabTestRunDetails run={run} /> : <>
           <TestRunResources resources={run.resource_usage} taskId={taskId} runId={run.id} />
           <TestRunLogs taskId={taskId} runId={run.id} />
