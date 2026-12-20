@@ -317,6 +317,7 @@ async def summarize_parent_in_fork(
     parent: Task,
     claude_session: ClaudeCodeSession,
     timeout_seconds: int,
+    active_node_context: ActiveNodeContext | None = None,
 ) -> None:
     """Ход пересказа в ответвлении сессии родителя (`fork_session`)."""
     text = await _run_summary_turn(
@@ -329,7 +330,7 @@ async def summarize_parent_in_fork(
         triggered_by=child.created_by,
         claude_session=claude_session,
         timeout_seconds=timeout_seconds,
-        active_node_context=None,
+        active_node_context=active_node_context,
         wait_for_limit=True,
     )
     if text is None:

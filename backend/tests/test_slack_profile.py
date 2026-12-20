@@ -32,7 +32,12 @@ def slack_identity(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReque
             pass
 
         async def call(
-            self, method: str, data: Mapping[str, Any], *, sending: bool = False
+            self,
+            method: str,
+            data: Mapping[str, Any],
+            *,
+            sending: bool = False,
+            form_post: bool = False,
         ) -> dict[str, Any]:
             assert method == "users.info" and data == {"user": "U1"}
             return {
@@ -174,7 +179,12 @@ async def test_shared_secret_respects_personal_channel_access(
             return [{"id": "D1"}] if has_access else [{"id": "D2"}]
 
         async def call(
-            self, method: str, data: Mapping[str, Any], *, sending: bool = False
+            self,
+            method: str,
+            data: Mapping[str, Any],
+            *,
+            sending: bool = False,
+            form_post: bool = False,
         ) -> dict[str, Any]:
             if method == "users.info":
                 return {"user": {"id": data["user"], "profile": {}}}

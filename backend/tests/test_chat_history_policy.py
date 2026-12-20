@@ -305,7 +305,12 @@ class TestExclusions:
                 return [{"id": "D1", "user": "U2"}, {"id": "C1", "name": "deploy-backend"}]
 
             async def call(
-                self, method: str, data: Mapping[str, Any], *, sending: bool = False
+                self,
+                method: str,
+                data: Mapping[str, Any],
+                *,
+                sending: bool = False,
+                form_post: bool = False,
             ) -> dict[str, Any]:
                 self.calls += 1
                 return {"user": {"id": "U2", "profile": {"display_name": "Deploy Bot"}}}

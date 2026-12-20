@@ -16,6 +16,7 @@ oauth_config:
       - mpim:read
       - search:read
       - files:read
+      - files:write
       - chat:write
 settings:
   event_subscriptions:

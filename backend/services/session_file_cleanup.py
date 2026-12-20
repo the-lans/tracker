@@ -86,6 +86,8 @@ def _candidate_query(
                 Chat.delivery_status.notin_(["sending", "unknown"]),
             ),
             Chat.draft == "",
+            sa.func.jsonb_array_length(Chat.draft_attachments) == 0,
+            sa.func.jsonb_array_length(Chat.prompt_attachments) == 0,
             Chat.reply_prompt == "",
         )
     if cursor is not None:
@@ -159,6 +161,8 @@ async def cleanup_session_files(
                         row.generation_status not in ("idle", "failed")
                         or row.delivery_status in ("sending", "unknown")
                         or row.draft.strip()
+                        or row.draft_attachments
+                        or row.prompt_attachments
                         or row.reply_prompt.strip()
                     ):
                         result["busy"] += 1

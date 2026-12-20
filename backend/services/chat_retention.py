@@ -114,17 +114,18 @@ def _prune_artifacts(
     visit(root)
 
 
-async def _expire_event_text(
-    db: AsyncSession,
-    chat: Chat,
+def expired_event_conditions(
     *,
+    user_id: uuid.UUID,
+    chat_id: uuid.UUID,
+    team_id: str,
+    channel_id: str,
+    thread_ts: str | None,
     cutoff: datetime | None = None,
-) -> None:
+) -> list[sa.ColumnElement[bool]]:
     """
-    Оставляет ключ дедупликации, очищает текст только завершённых событий владельца.
+    Одинаковый отбор просроченного текста для очистки и резервной копии.
     """
-    if not chat.slack_team_id or not chat.slack_channel_id:
-        return
     event = SlackEvent.payload["event"]
     channel = sa.func.coalesce(event["channel"].astext, event["item"]["channel"].astext)
     message_ts = sa.func.coalesce(
@@ -134,12 +135,12 @@ async def _expire_event_text(
         event["ts"].astext,
     )
     conditions = [
-        SlackEvent.user_id == chat.user_id,
-        SlackEvent.team_id == chat.slack_team_id,
-        channel == chat.slack_channel_id,
+        SlackEvent.user_id == user_id,
+        SlackEvent.team_id == team_id,
+        channel == channel_id,
         SlackEvent.status.in_((SlackEventStatus.DONE, SlackEventStatus.FAILED)),
     ]
-    if chat.slack_thread_ts:
+    if thread_ts:
         thread = sa.func.coalesce(
             event["message"]["thread_ts"].astext,
             event["thread_ts"].astext,
@@ -147,10 +148,10 @@ async def _expire_event_text(
         )
         conditions.append(
             sa.or_(
-                thread == chat.slack_thread_ts,
+                thread == thread_ts,
                 message_ts.in_(
                     sa.select(ChatMessage.slack_ts).where(
-                        ChatMessage.chat_id == chat.id,
+                        ChatMessage.chat_id == chat_id,
                         ChatMessage.slack_ts.is_not(None),
                     )
                 ),
@@ -162,9 +163,32 @@ async def _expire_event_text(
             else_=sa.extract("epoch", SlackEvent.created_at),
         )
         conditions.append(timestamp <= cutoff.timestamp())
+    return conditions
+
+
+async def _expire_event_text(
+    db: AsyncSession,
+    chat: Chat,
+    *,
+    cutoff: datetime | None = None,
+) -> None:
+    """
+    Оставляет ключ дедупликации, очищая текст завершённых событий владельца.
+    """
+    if not chat.slack_team_id or not chat.slack_channel_id:
+        return
     await db.execute(
         sa.update(SlackEvent)
-        .where(*conditions)
+        .where(
+            *expired_event_conditions(
+                user_id=chat.user_id,
+                chat_id=chat.id,
+                team_id=chat.slack_team_id,
+                channel_id=chat.slack_channel_id,
+                thread_ts=chat.slack_thread_ts,
+                cutoff=cutoff,
+            )
+        )
         .values(
             payload={},
             error=None,
@@ -349,6 +373,8 @@ async def purge_old_chats(db: AsyncSession, *, now: datetime) -> tuple[int, int]
             or chat.generation_status in ACTIVE_GENERATION
             or chat.delivery_status in ("sending", "unknown")
             or chat.draft.strip()
+            or chat.draft_attachments
+            or chat.prompt_attachments
             or chat.reply_prompt.strip()
         ):
             await db.commit()

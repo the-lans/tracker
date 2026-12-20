@@ -37,7 +37,12 @@ class SnapshotSlack(SlackClient):
         return self.history
 
     async def call(
-        self, method: str, data: Mapping[str, Any], *, sending: bool = False
+        self,
+        method: str,
+        data: Mapping[str, Any],
+        *,
+        sending: bool = False,
+        form_post: bool = False,
     ) -> dict[str, Any]:
         assert method == "reactions.get" and data["channel"] == "D1"
         timestamp = data["timestamp"]

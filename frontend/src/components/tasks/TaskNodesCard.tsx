@@ -9,6 +9,8 @@ import {
   type CustomNodeTarget,
 } from "@/components/tasks/TaskCustomNodeDialog";
 import { TaskNodeRow } from "@/components/tasks/TaskNodeRow";
+import { TaskNodeDetails } from "@/components/tasks/TaskNodeDetails";
+import { tokenCost } from "@/lib/tokenUsage";
 import { useDependentNodesGuard } from "@/hooks/useDependentNodesGuard";
 import {
   useDeleteTaskNode,
@@ -64,6 +66,7 @@ export function TaskNodesCard({
   const deleteTaskNode = useDeleteTaskNode(task.id);
   const [customTarget, setCustomTarget] = useState<CustomNodeTarget>(null);
   const [deleting, setDeleting] = useState<TaskNodeItem | null>(null);
+  const [viewing, setViewing] = useState<TaskNodeItem | null>(null);
   const nodes = taskNodes ?? [];
 
   function canInsertAfter(after: TaskNodeItem | null): boolean {
@@ -154,6 +157,12 @@ export function TaskNodesCard({
             <Fragment key={taskNode.id}>
               <TaskNodeRow
                 taskNode={taskNode}
+                onInspect={() => setViewing(taskNode)}
+                cost={(() => {
+                  const costs = nodeLogs.filter(log => log.node_id === taskNode.node_id && log.token_usage?.cost_usd != null)
+                    .map(log => Number(log.token_usage!.cost_usd));
+                  return costs.length ? tokenCost(costs.reduce((a, b) => a + b, 0)) : undefined;
+                })()}
                 done={successfulPipelineNodeIds.has(taskNode.node_id)}
                 isCurrent={taskNode.node_id === currentNodeId}
                 busy={updateTaskNode.isPending || taskNodeDependents.isPending}
@@ -195,6 +204,7 @@ export function TaskNodesCard({
         target={customTarget}
         onClose={() => setCustomTarget(null)}
       />
+      {viewing && <TaskNodeDetails taskId={task.id} node={viewing} logs={nodeLogs} onClose={() => setViewing(null)} />}
       <ConfirmDialog
         open={deleting !== null}
         onOpenChange={(open) => !open && setDeleting(null)}

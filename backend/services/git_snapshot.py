@@ -181,10 +181,10 @@ class GitSnapshot:
             self.close()
             raise
 
-    def capture(self) -> None:
+    def capture(self, *, index_only: bool = False) -> None:
         destination = os.open(self.directory, _DIRECTORY_FLAGS)
         try:
-            for name in _METADATA:
+            for name in ("index", "HEAD") if index_only else _METADATA:
                 try:
                     info = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
                 except FileNotFoundError:
@@ -213,8 +213,26 @@ class GitSnapshot:
             for name in os.listdir(self.fd):
                 if re.fullmatch(_SHARED_INDEX_PATTERN, name):
                     _copy_file(self.fd, destination, name, cancelled=self.cancelled)
+            if index_only:
+                self._capture_excludes()
         finally:
             os.close(destination)
+
+    def _capture_excludes(self) -> None:
+        try:
+            folder = os.open("info", _DIRECTORY_FLAGS, dir_fd=self.fd)
+        except FileNotFoundError:
+            return
+        try:
+            try:
+                content = _read_file(folder, "exclude")
+            except FileNotFoundError:
+                return
+        finally:
+            os.close(folder)
+        target = self.directory / "info"
+        target.mkdir(exist_ok=True)
+        (target / "exclude").write_bytes(content)
 
     def publish_fetch(self, branches: tuple[str, ...]) -> None:
         # HEAD, index и рабочие файлы не меняются. Записываем только объекты и origin refs.

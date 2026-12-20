@@ -29,9 +29,11 @@ class NodeLog(UUIDPrimaryKeyMixin, Base):
     """
 
     __tablename__ = "node_logs"
+    __table_args__ = (sa.Index("ix_node_logs_node_started", "node_id", "started_at"),)
 
     # Число событий SDK во всех фазах завершённого шага; NULL у старых записей.
     activity_expected_events: Mapped[int | None] = mapped_column(sa.BigInteger)
+    token_usage: Mapped[JsonValue | None] = mapped_column(JSONB)
 
     command_name: Mapped[str | None] = mapped_column(sa.String(64))
     command_revision: Mapped[int | None] = mapped_column(sa.Integer)

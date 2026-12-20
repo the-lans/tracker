@@ -1,5 +1,6 @@
 import { NodeTestFields } from "@/components/nodes/NodeTestFields";
 import { useState } from "react";
+import { NodeUsagePanel } from "@/components/tasks/NodeUsagePanel";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input, Textarea } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -156,6 +157,9 @@ export function NodeForm({
 
   return (
     <div className="flex flex-col gap-3">
+      {node && <details className="rounded-lg border border-border p-3"><summary className="cursor-pointer text-small font-bold">Статистика расхода ноды</summary>
+        <div className="mt-2"><NodeUsagePanel nodeId={node.id} /></div>
+      </details>}
       <div>
         <Label htmlFor="node-name" required>Название</Label>
         <Input id="node-name" value={name} onChange={(e) => setName(e.target.value)} />

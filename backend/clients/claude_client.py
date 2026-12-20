@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from clients.agent_client import COMPACT_COMMAND, AgentClient, ClientCallbacks
 from clients.agent_timing import UserWaitClock
@@ -16,6 +16,13 @@ from services.agent_metrics import TurnProgress
 if TYPE_CHECKING:
     from clients.claude_agent import ClaudeAgentClientProtocol
     from services.llm_routing import TurnRoute
+
+
+def _payload(result: Any) -> TurnPayload:
+    values: dict[str, Any] = {
+        field.name: getattr(result, field.name, None) for field in fields(TurnPayload)
+    }
+    return TurnPayload(**values)
 
 
 class ClaudeClient(AgentClient):
@@ -30,6 +37,8 @@ class ClaudeClient(AgentClient):
 
     def __init__(self, client: ClaudeAgentClientProtocol, callbacks: ClientCallbacks) -> None:
         self.sdk = client
+        self.callbacks = callbacks
+        self._route: TurnRoute | None = None
         self.session = ClaudeCodeSession(
             client,
             on_text_delta=callbacks.text,
@@ -52,14 +61,18 @@ class ClaudeClient(AgentClient):
         await self.session.disconnect()
 
     async def run(self, prompt: str, *, route: TurnRoute | None = None) -> TurnResult:
+        self._route = route
         result = await self.session.send_and_collect_text(prompt)
-        payload = TurnPayload(
-            **{field.name: getattr(result.result, field.name) for field in fields(TurnPayload)}
-        )
+        payload = _payload(result.result)
+        if self.callbacks.usage is not None:
+            await self.callbacks.usage(payload, route)
         return TurnResult(result.text, payload, result.assistant_error, route)
 
     async def compact(self) -> None:
         result = await self.session.send_and_collect_text(COMPACT_COMMAND)
+        if self.callbacks.usage is not None:
+            payload = _payload(result.result)
+            await self.callbacks.usage(payload, self._route)
         if result.is_error:
             raise AgentError("Не удалось сжать историю Claude")
 

@@ -76,6 +76,73 @@ class TestPipelineDiscovery:
         await env.db.refresh(run)
         assert remote_state(run)["owned"]
 
+    @pytest.mark.parametrize("existing_pipeline", [False, True])
+    async def test_integration_test_only(
+        self, gitlab_environment: Any, existing_pipeline: bool
+    ) -> None:
+        env = gitlab_environment
+        profile = dict(env.repository.test_profile)
+        profile["gitlab"] = {
+            **profile["gitlab"],
+            "jobs": {**profile["gitlab"]["jobs"], "integration": []},
+        }
+        env.repository.test_profile = profile
+        env.client.test_pipelines.return_value = [pipeline()] if existing_pipeline else []
+        env.client.test_pipeline_variables.return_value["TEST_PROFILE"] = "integration"
+        env.client.test_jobs.return_value = [job("test:integration")]
+        await env.db.commit()
+        run = await create_gitlab_run(
+            db=env.db,
+            task=env.task,
+            repository_id=env.repository.id,
+            check="integration",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+
+        assert not await poll_remote(run.id)
+        await env.db.refresh(run)
+
+        assert run.status == "passed" and run.error is None
+        assert remote_state(run)["contract"] == "test_only"
+        assert remote_state(run)["pipeline_id"] == 42
+        assert [item["name"] for item in remote_state(run)["jobs"]] == ["test:integration"]
+        if existing_pipeline:
+            env.client.start_test_pipeline.assert_not_awaited()
+        else:
+            env.client.start_test_pipeline.assert_awaited_once_with(
+                33, "feature/test", "integration", "test-only-v1.7.0"
+            )
+
+    async def test_empty_contract(self, gitlab_environment: Any) -> None:
+        env = gitlab_environment
+        profile = dict(env.repository.test_profile)
+        profile["gitlab"] = {
+            **profile["gitlab"],
+            "test_only_jobs": {
+                **profile["gitlab"]["test_only_jobs"],
+                "integration": [],
+            },
+        }
+        env.repository.test_profile = profile
+        env.client.test_pipelines.return_value = []
+        await env.db.commit()
+        run = await create_gitlab_run(
+            db=env.db,
+            task=env.task,
+            repository_id=env.repository.id,
+            check="integration",
+            source="manual",
+            idempotency_key=uuid.uuid4(),
+        )
+
+        assert not await poll_remote(run.id)
+        await env.db.refresh(run)
+
+        assert run.status == "check_error"
+        assert run.error == "Интеграционные тесты не предусмотрены"
+        assert remote_state(run)["contract"] == "test_only"
+
     async def test_post_timeout_does_not_repeat_post(self, gitlab_environment: Any) -> None:
         env = gitlab_environment
         env.client.test_pipelines.return_value = []

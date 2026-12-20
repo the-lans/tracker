@@ -144,6 +144,7 @@ export function NodeLogEntry({
         <MessageBubble
           role="llm"
           text={before}
+          tokenUsage={log.token_usage ?? null}
           streaming={generating && !liveAfterDecision}
           defaultExpanded={keepExpanded}
           timestamp={answerTime}
@@ -164,6 +165,7 @@ export function NodeLogEntry({
         <MessageBubble
           role="llm"
           text={after}
+          tokenUsage={log.token_usage ?? null}
           streaming={liveAfterDecision}
           defaultExpanded={keepExpanded}
           timestamp={answerTime}
@@ -174,6 +176,7 @@ export function NodeLogEntry({
         <MessageBubble
           role="llm"
           danger
+          tokenUsage={interruptedOutput ? undefined : log.token_usage ?? null}
           text={[`Ошибка выполнения (попытка ${log.attempt_number})`, log.error_message]
             .filter(Boolean)
             .join(": ")}
@@ -185,6 +188,7 @@ export function NodeLogEntry({
           role="llm"
           danger
           kind="stopped"
+          tokenUsage={interruptedOutput ? undefined : log.token_usage ?? null}
           text={log.error_message ?? "Остановлено пользователем"}
           timestamp={log.finished_at}
         />
@@ -193,6 +197,7 @@ export function NodeLogEntry({
         <MessageBubble
           role="llm"
           kind="partial"
+          tokenUsage={log.token_usage ?? null}
           caption={interruptedCaption}
           text={interruptedOutput}
           defaultExpanded={keepExpanded}

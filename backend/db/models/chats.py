@@ -40,6 +40,15 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     context_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     history_cleared_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     draft: Mapped[str] = mapped_column(sa.Text, default="", server_default="")
+    prompt_attachments: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default=sa.text("'[]'::jsonb")
+    )
+    draft_attachments: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default=sa.text("'[]'::jsonb")
+    )
+    delivery_attachments: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default=sa.text("'[]'::jsonb")
+    )
     reply_prompt: Mapped[str] = mapped_column(sa.Text, default="", server_default="")
     slack_team_id: Mapped[str | None] = mapped_column(sa.String(64))
     slack_channel_id: Mapped[str | None] = mapped_column(sa.String(64))
@@ -79,6 +88,7 @@ class Chat(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
 
 class ChatMessage(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "chat_messages"
+    token_usage: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     __table_args__ = (
         sa.Index("ix_chat_messages_chat_created", "chat_id", "created_at", "id"),
         sa.Index("ix_chat_messages_received", "chat_id", "received_at", "id"),

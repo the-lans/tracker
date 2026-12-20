@@ -3,9 +3,10 @@
 """
 
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
-from claude_agent_sdk import ClaudeAgentOptions
+from claude_agent_sdk import ClaudeAgentOptions, PermissionResultDeny
 from claude_agent_sdk.types import ToolPermissionContext
 
 from clients.agent_client import ClientCallbacks
@@ -40,6 +41,13 @@ class TestPlanningReads:
             ("mcp__tracker-git__check_access", {"capability": "merge_request"}),
             ("mcp__tracker-tests__get_check_result", {"run_id": "id"}),
             ("mcp__tracker-tests__read_check_log", {"run_id": "id"}),
+            ("mcp__tracker-tests__run_command", {}),
+            ("mcp__tracker-tests__run_check", {}),
+            ("mcp__tracker-tests__run_ci", {}),
+            ("mcp__tracker-tests__prepare_environment", {}),
+            ("mcp__tracker-tests__cleanup_environment", {}),
+            ("mcp__tracker-tests__stop_check", {}),
+            ("Bash", {"command": "nl -ba README.md | sed -n '20,80p'\nrg -n timeout ."}),
             ("mcp__atlassian__jira_get_issue", {"issue_key": "RR-21934"}),
             ("mcp__atlassian__confluence_get_page", {"page_id": "id"}),
             ("mcp__gitlab__get_file_contents", {"file_path": "README.md"}),
@@ -81,8 +89,6 @@ class TestPlanningDenials:
             ("mcp__tracker-knowledge__write", {}, PLAN_MODE_WRITE_DENIED),
             ("mcp__tracker-git__push", {}, PLAN_MODE_WRITE_DENIED),
             ("mcp__tracker-git__fetch", {}, PLAN_MODE_WRITE_DENIED),
-            ("mcp__tracker-tests__run_command", {}, PLAN_MODE_WRITE_DENIED),
-            ("mcp__tracker-tests__stop_check", {}, PLAN_MODE_WRITE_DENIED),
             ("mcp__atlassian__jira_update_issue", {}, PLAN_MODE_WRITE_DENIED),
             ("mcp__gitlab__play_pipeline_job", {}, PLAN_MODE_WRITE_DENIED),
             ("mcp__playwright__browser_evaluate", {}, PLAN_MODE_WRITE_DENIED),
@@ -106,10 +112,14 @@ class TestPlanningDenials:
         tool: str,
         arguments: dict[str, Any],
         message: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        approval = AsyncMock(return_value=PermissionResultDeny(message=message, interrupt=False))
+        monkeypatch.setattr(_PermissionCallback, "_approve_action", approval)
         result = await planning_permissions.can_use_tool(tool, arguments, ToolPermissionContext())
         assert result.behavior == "deny"
         assert result.message == message
+        assert approval.await_count == int(plan_tool_permission(tool, arguments).requires_approval)
 
     @pytest.mark.parametrize("chars", ["touch x\n", "rg --files", "\x03", None])
     async def test_terminal_input_is_not_a_new_command(

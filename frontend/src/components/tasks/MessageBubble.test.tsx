@@ -14,8 +14,9 @@ describe("MessageBubble: время реплики", () => {
     expect(time.tagName).toBe("TIME");
     expect(time).toHaveAttribute("dateTime", at(15, 30));
     expect(time).toHaveAttribute("title", expect.stringMatching(/10\.11\.26/));
-    expect(time.parentElement).toHaveClass("ml-auto");
-    expect(time.parentElement?.parentElement).toContainElement(
+    const footerMeta = time.closest(".ml-auto");
+    expect(footerMeta).toBeInTheDocument();
+    expect(footerMeta?.parentElement).toContainElement(
       screen.getByRole("button", { name: /Копировать/ }),
     );
   });

@@ -497,6 +497,7 @@ export interface PendingOption {
 }
 
 export interface NodeLog {
+  token_usage?: import("./tokenUsage").TokenUsageSummary | null;
   activity_expected_events: number | null;
   command_name?: string | null;
   command_revision?: number | null;

@@ -42,7 +42,8 @@ class Component:
 
 
 COMPONENTS: tuple[Component, ...] = (
-    # Репозитории целиком, с `.git`: незапушенные коммиты и правки агента.
+    # `.git`, локальные коммиты, правки и неизвестные файлы сохраняются;
+    # воспроизводимые каталоги отбирает BackupSelection.
     Component("task_repos", required=True),
     Component("user_files", required=True),
     Component("knowledge", required=False, excludes=("views", "views/*")),

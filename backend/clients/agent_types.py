@@ -82,6 +82,7 @@ class TurnPayload:
     duration_api_ms: int = 0
     num_turns: int = 1
     usage: dict[str, Any] | None = None
+    model_usage: dict[str, Any] | None = None
     total_cost_usd: float | None = None
     terminal_reason: str | None = None
     api_error_status: int | None = None

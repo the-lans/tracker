@@ -81,6 +81,56 @@ async def setup_plan(
 
 class TestPlanImplementation:
     @pytest.mark.parametrize(
+        ("auto_accept", "error", "text", "completed"),
+        [
+            (True, False, "1. Add validation", True),
+            (False, False, "1. Add validation", False),
+            (True, True, "1. Add validation", False),
+            (True, False, "   ", False),
+        ],
+    )
+    async def test_plan_result_without_exit_tool(
+        self,
+        *,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        tmp_path: Path,
+        auto_accept: bool,
+        error: bool,
+        text: str,
+        completed: bool,
+    ) -> None:
+        task, context, _callback = await setup_plan(db_session, redis_client)
+        task.auto_accept_plan = auto_accept
+        fake = FakeClaudeAgentClient(
+            messages_per_query=[
+                [replace(make_result_message(is_error=error), result=text)],
+                [make_result_message()],
+                [make_result_message()],
+            ]
+        )
+
+        outcome = await run_pipeline(
+            db_session,
+            task=task,
+            claude_session=ClaudeCodeSession(client=fake),
+            repos_path=tmp_path,
+            active_node_context=context,
+        )
+
+        assert outcome.completed is completed
+        assert len(fake.queries) == (3 if completed else 1)
+        logs = await _node_logs_for(db_session, task.id)
+        if completed:
+            assert logs[0].pending_plan_text == text
+            assert logs[0].user_input_text == PlanDecisionOption.ACCEPT_AUTO
+            assert logs[0].plan_execution is not None
+            assert logs[0].plan_execution["phase"] == PLAN_COMPLETE
+            assert fake.permission_modes == ["plan", "acceptEdits"]
+        else:
+            assert logs[0].status is NodeLogStatus.FAILED
+
+    @pytest.mark.parametrize(
         "option", [None, PlanDecisionOption.ACCEPT_AUTO, PlanDecisionOption.ACCEPT_DEFAULT]
     )
     async def test_implements_before_review(

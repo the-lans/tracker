@@ -478,7 +478,7 @@ async def leave_decision_status(
         logger.info("decision_status_left_concurrently", task_id=str(task_id))
 
 
-async def _record_plan_auto_accept(
+async def record_plan_auto_accept(
     db_session: AsyncSession,
     *,
     node_log_id: uuid.UUID,
@@ -709,6 +709,8 @@ class _PermissionCallback:
             decision = plan_tool_permission(tool_name, tool_input)
             if decision.allow:
                 return PermissionResultAllow()
+            if decision.requires_approval and active:
+                return await self._approve_action(tool_name, tool_input)
             return PermissionResultDeny(message=decision.message, interrupt=False)
         if tool_name in {"Read", "Glob", "Grep"}:
             return PermissionResultAllow()
@@ -868,7 +870,7 @@ class _PermissionCallback:
             )
         if auto_accept:
             async with self.session_factory() as db_session:
-                await _record_plan_auto_accept(
+                await record_plan_auto_accept(
                     db_session,
                     node_log_id=context.node_log_id,
                     task_id=context.task_id,

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +23,7 @@ from db.models.users import User
 from db.session import get_session
 from services import chats
 from services.chat_activity import read_chat_activity
+from services.chat_files import MAX_ATTACHMENTS, select_attachments, upload_file
 from services.chat_followups import queue_followup
 from services.chat_generation import queue_generation
 from services.chat_generation_control import request_stop
@@ -35,6 +36,7 @@ from services.slack_delivery import resolve_delivery, send_slack_draft
 from services.slack_events import chat_artifact_dir
 from services.slack_metadata import display_mentions, mentioned_user_ids, message_text_parts
 from services.task_artifacts import resolve_inside
+from services.token_usage_types import TokenUsageSummary
 
 router = APIRouter(prefix="/chats", tags=["chats"])
 logger = get_logger("chats_api")
@@ -74,6 +76,8 @@ class ChatResponse(BaseModel):
     hidden_at: datetime | None = None
     context_started_at: datetime | None = None
     draft: str
+    prompt_attachments: list[str] = Field(default_factory=list)
+    draft_attachments: list[str] = Field(default_factory=list)
     reply_prompt: str = ""
     created_at: datetime
     updated_at: datetime
@@ -111,6 +115,7 @@ class MessageTextPart(BaseModel):
 
 
 class MessageResponse(BaseModel):
+    token_usage: TokenUsageSummary | None = None
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
     content: str
@@ -145,6 +150,12 @@ class MessagePageResponse(BaseModel):
 class OutputFileResponse(BaseModel):
     path: str
     name: str
+
+
+class AttachFilesRequest(BaseModel):
+    target: Literal["prompt", "draft"]
+    paths: list[str] = Field(max_length=MAX_ATTACHMENTS)
+    remove: bool = False
 
 
 class CreateChat(BaseModel):
@@ -200,6 +211,11 @@ async def create_chat(body: CreateChat, db: Db, user: CurrentUser) -> Chat:
     if not title:
         raise ValidationError("Название чата не может быть пустым")
     return await chats.create_chat(db, user=user, title=title)
+
+
+@router.get("/unread-count", response_model=dict[str, int])
+async def unread_chat_count(db: Db, user: CurrentUser) -> dict[str, int]:
+    return {"count": await chats.unread_count(db, user=user)}
 
 
 @router.get("/{chat_id}", response_model=ChatResponse)
@@ -477,7 +493,7 @@ async def get_chat_file(
     chat_id: uuid.UUID, path: str, db: Db, user: CurrentUser, preview: bool = False
 ) -> FileResponse:
     await chats.get_chat(db, user=user, chat_id=chat_id)
-    if not path.startswith(("slack/", "output/")):
+    if not path.startswith(("slack/", "output/", "sent/")):
         raise NotFoundError("Файл чата не найден")
     target = resolve_inside(chat_artifact_dir(chat_id), path)
     if not target.is_file():
@@ -507,14 +523,44 @@ async def list_chat_outputs(
     files: list[OutputFileResponse] = []
     for directory, subdirs, names in os.walk(root, followlinks=False):
         base = Path(directory)
-        subdirs[:] = [name for name in subdirs if not (base / name).is_symlink()]
+        subdirs[:] = [
+            name for name in subdirs if not name.startswith(".") and not (base / name).is_symlink()
+        ]
         for name in names:
             file = base / name
-            if file.is_symlink() or not file.is_file():
+            if name.startswith(".") or file.is_symlink() or not file.is_file():
                 continue
             relative = file.relative_to(root).as_posix()
-            files.append(OutputFileResponse(path=f"output/{relative}", name=relative))
+            files.append(
+                OutputFileResponse(
+                    path=f"output/{relative}",
+                    name=file.name if relative.startswith("uploads/") else relative,
+                )
+            )
     return sorted(files, key=lambda item: item.name)
+
+
+@router.post("/{chat_id}/files", response_model=OutputFileResponse, status_code=201)
+async def upload_chat_file(
+    chat_id: uuid.UUID, file: UploadFile, db: Db, user: CurrentUser, attach_to_prompt: bool = False
+) -> dict[str, str]:
+    return await upload_file(
+        db, user_id=user.id, chat_id=chat_id, upload=file, attach_to_prompt=attach_to_prompt
+    )
+
+
+@router.post("/{chat_id}/attachments", response_model=ChatResponse)
+async def attach_chat_files(
+    chat_id: uuid.UUID, body: AttachFilesRequest, db: Db, user: CurrentUser
+) -> Chat:
+    return await select_attachments(
+        db=db,
+        user_id=user.id,
+        chat_id=chat_id,
+        target=body.target,
+        paths=body.paths,
+        remove=body.remove,
+    )
 
 
 @router.put("/{chat_id}/draft", response_model=ChatResponse)

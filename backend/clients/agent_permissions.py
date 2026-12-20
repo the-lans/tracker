@@ -22,6 +22,7 @@ class ToolDecision:
     allow: bool
     message: str = "Действие запрещено политикой Tracker"
     updated_input: dict[str, Any] | None = None
+    requires_approval: bool = False
 
 
 PermissionCallback = Callable[[str, dict[str, Any]], Awaitable[ToolDecision]]

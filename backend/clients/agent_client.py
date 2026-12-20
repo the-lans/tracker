@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from clients.agent_timing import UserWaitClock
-from clients.agent_types import ActivityHandler, Capabilities, SessionRef, TurnResult
+from clients.agent_types import ActivityHandler, Capabilities, SessionRef, TurnPayload, TurnResult
 from services.agent_metrics import TurnProgress
 
 if TYPE_CHECKING:
@@ -25,6 +25,7 @@ COMPACT_COMMAND = "/compact"
 
 @dataclass(kw_only=True)
 class ClientCallbacks:
+    usage: Callable[[TurnPayload, TurnRoute | None], Awaitable[None]] | None = None
     text: Callable[[str], Awaitable[None]] | None = None
     activity: ActivityHandler | None = None
     abort: Callable[[], Awaitable[None]] | None = None
