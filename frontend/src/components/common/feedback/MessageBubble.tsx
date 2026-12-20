@@ -7,6 +7,8 @@ import { linkParts } from "@/lib/agentMarkdown";
 import { MessageTime } from "@/components/common/feedback/MessageTime";
 import { MESSAGE_KINDS, type MessageKind } from "@/components/tasks/messageKinds";
 import { USER_AVATAR_GRADIENT } from "@/styles/classes";
+import { TokenUsageBadge } from "./TokenUsage";
+import type { TokenUsageSummary } from "@/lib/tokenUsage";
 
 /**
  * Источник реплики показывает заголовок записи и значок кружка. `streaming` —
@@ -24,6 +26,7 @@ export function MessageBubble({
   thinking = false,
   defaultExpanded = false,
   kind = role === "user" ? "manual" : danger ? "error" : "agent",
+  tokenUsage,
 }: {
   role: "user" | "llm";
   text: string;
@@ -39,6 +42,7 @@ export function MessageBubble({
   defaultExpanded?: boolean;
   /** Значок кружка: источник запроса или вид ответа. */
   kind?: MessageKind;
+  tokenUsage?: TokenUsageSummary | null;
 }) {
   const { icon: KindIcon, title: kindTitle } = MESSAGE_KINDS[kind];
   // Ширина — по содержимому, но не больше доли ширины ленты: чем шире лента (в том числе
@@ -84,7 +88,10 @@ export function MessageBubble({
               text={text}
               live={streaming}
               defaultExpanded={defaultExpanded}
-              meta={timestamp ? <MessageTime value={timestamp} /> : undefined}
+              meta={timestamp || tokenUsage !== undefined ? <span className="inline-flex max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1">
+                {role === "llm" && tokenUsage !== undefined && <TokenUsageBadge usage={tokenUsage} />}
+                {timestamp && <MessageTime value={timestamp} />}
+              </span> : undefined}
               renderText={
                 role === "llm" && !danger
                   ? (shown) => <AgentMessageText text={shown} />

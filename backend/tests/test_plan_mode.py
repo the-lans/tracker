@@ -41,6 +41,7 @@ from prompts.agent import (
     PLAN_MODE_WRITE_DENIED,
     PLAN_REVISE_DENIED,
     PLANNING_NOT_ACTIVE_DENIED,
+    TOOL_DENIED_BY_USER,
 )
 from services.notifications import NotificationEvent
 from services.plan_mode import (
@@ -61,6 +62,7 @@ from services.plan_mode import (
     record_user_decision,
 )
 from services.plan_tools import plan_tool_permission
+from services.task_editing import update_task
 from services.task_signal import publish_task_signal
 from services.task_status import plan_accepted_in_run
 from tests.fakes import patch_plan_mode_signals
@@ -341,7 +343,6 @@ async def test_callback_auto_accepts_plan_without_waiting(db_session: AsyncSessi
     await db_session.refresh(node_log)
     assert node_log.pending_plan_text == "1. Сделать X"
     assert node_log.user_input_text == PlanDecisionOption.ACCEPT_AUTO
-    # Без `success` нода `plan_prompt` считает план не принятым (сценарий 21.2 №4).
     assert node_log.status is NodeLogStatus.SUCCESS
     await db_session.refresh(task)
     assert task.current_permission_mode is PermissionMode.ACCEPT_EDITS
@@ -759,18 +760,23 @@ class TestOtherTools:
             ("mcp__tracker-git__fetch", "deny"),
             ("mcp__tracker-git__push", "deny"),
             ("mcp__tracker-git__ensure_merge_request", "deny"),
-            ("mcp__tracker-tests__run_check", "deny"),
-            ("mcp__tracker-tests__run_command", "deny"),
-            ("mcp__tracker-tests__prepare_environment", "deny"),
-            ("mcp__tracker-tests__cleanup_environment", "deny"),
+            ("mcp__tracker-tests__run_check", "allow"),
+            ("mcp__tracker-tests__run_command", "allow"),
+            ("mcp__tracker-tests__prepare_environment", "allow"),
+            ("mcp__tracker-tests__cleanup_environment", "allow"),
             ("mcp__unknown__readiness", "deny"),
             ("mcp__tracker-tests__profiles_extra", "deny"),
         ],
     )
     async def test_plan_mcp_permissions(
-        self, db_session: AsyncSession, tool_name: str, behavior: str
+        self,
+        db_session: AsyncSession,
+        tool_name: str,
+        behavior: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         task, node_log = await _make_task_with_running_node_log(db_session)
+        patch_plan_mode_signals(monkeypatch, _answering(db_session, node_log, ["deny"]))
         task.current_permission_mode = PermissionMode.DEFAULT
         result = await _callback(db_session, task, node_log, plan_mode=True)(
             tool_name, {}, _TEST_TOOL_CONTEXT
@@ -778,7 +784,23 @@ class TestOtherTools:
         assert result.behavior == behavior
         if behavior == "deny":
             assert isinstance(result, PermissionResultDeny)
-            assert result.message == plan_tool_permission(tool_name, {}).message
+            decision = plan_tool_permission(tool_name, {})
+            assert result.message == (
+                TOOL_DENIED_BY_USER if decision.requires_approval else decision.message
+            )
+
+    @pytest.mark.parametrize("answer", ["allow", "deny"])
+    async def test_research_tool_approval(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, answer: str
+    ) -> None:
+        task, node_log = await _make_task_with_running_node_log(db_session)
+        patch_plan_mode_signals(monkeypatch, _answering(db_session, node_log, [answer]))
+        result = await _callback(db_session, task, node_log, plan_mode=True)(
+            "Bash", {"command": "new-diagnostic-tool --inspect"}, _TEST_TOOL_CONTEXT
+        )
+        assert result.behavior == answer
+        await db_session.refresh(node_log)
+        assert "new-diagnostic-tool" in (node_log.pending_question or "")
 
     async def test_writes_denied_in_plan_mode(self, db_session: AsyncSession) -> None:
         """Раздел 9.1: в режиме планирования агент не меняет файлы."""
@@ -1287,3 +1309,37 @@ class TestPlanAcceptedInRun:
         await db_session.flush()
 
         assert await plan_accepted_in_run(db_session, task.id) is False
+
+
+class TestPlanPermissions:
+    @pytest.mark.parametrize("existing_answer", [None, PlanDecisionOption.REVISE])
+    async def test_enable_auto_accept(
+        self,
+        *,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        monkeypatch: pytest.MonkeyPatch,
+        existing_answer: str | None,
+    ) -> None:
+
+        task, node_log = await _make_task_with_running_node_log(db_session)
+        context = ActiveNodeContext(node_log_id=node_log.id, task_id=task.id, plan_mode=True)
+        callback = build_can_use_tool_callback(
+            context=context,
+            session_factory=_non_closing_session_factory(db_session),
+            redis_client=redis_client,
+            decision_wait_timeout_seconds=1,
+        )
+
+        async def enable_auto_accept(**_kwargs: object) -> bool:
+            node_log.user_input_text = existing_answer
+            await db_session.flush()
+            await update_task(db_session, task=task, changes={"auto_accept_plan": True})
+            return True
+
+        patch_plan_mode_signals(monkeypatch, enable_auto_accept)
+        result = await callback("ExitPlanMode", {"plan": "1. Сделать X"}, _TEST_TOOL_CONTEXT)
+
+        assert _plan_accepted(result) is (existing_answer is None)
+        await db_session.refresh(node_log)
+        assert node_log.user_input_text == (existing_answer or PlanDecisionOption.ACCEPT_AUTO)

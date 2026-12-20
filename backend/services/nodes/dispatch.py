@@ -37,6 +37,7 @@ from services.plan_execution import (
     PlanImplementationResult,
     implementation_prompt,
 )
+from services.plan_mode import record_plan_auto_accept
 from services.task_artifacts import task_artifacts_dir
 from services.template_context import (
     RenderedText,
@@ -473,6 +474,22 @@ async def execute_plan_prompt_node(
         # Старые адаптеры/сессии могут записать принятие только в прежние поля.
         if not plan and node_log.status is NodeLogStatus.SUCCESS:
             plan = node_log.pending_plan_text
+        if not plan and outcome.success and not node_log.pending_plan_text:
+            task = await db_session.get(Task, node_log.task_id, populate_existing=True)
+            candidate = outcome.result_payload or outcome.llm_output_text
+            if task is not None and task.auto_accept_plan and candidate and candidate.strip():
+                await record_plan_auto_accept(
+                    db_session,
+                    node_log_id=node_log.id,
+                    task_id=task.id,
+                    plan_text=candidate.strip(),
+                    output_offset=active_node_context.output_offset()
+                    if active_node_context
+                    else None,
+                )
+                await db_session.refresh(node_log)
+                state = node_log.plan_execution or {}
+                plan = state.get("plan")
         if not isinstance(plan, str) or not plan.strip():
             if not outcome.success:
                 return outcome

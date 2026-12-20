@@ -6,6 +6,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -263,3 +264,91 @@ class TestSearchWindows:
             with pytest.raises(SlackError) as error:
                 await client.search_messages(query="in:general", after_date="1970-01-01")
         assert error.value.is_transient
+
+
+class TestSlackFileUpload:
+    @pytest.mark.parametrize("receipt_in_complete", [False, True])
+    async def test_upload_once(
+        self,
+        *,
+        receipt_in_complete: bool,
+    ) -> None:
+
+        calls: list[str] = []
+        shares = {"private": {"C1": [{"ts": "123.45"}]}}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            calls.append(method)
+            if request.url.path.startswith("/upload/"):
+                assert "authorization" not in request.headers
+                assert request.content == b"file bytes"
+                return httpx.Response(200, text="OK")
+            assert request.headers["authorization"] == "Bearer token"
+            if method == "files.getUploadURLExternal":
+                assert request.method == "POST"
+                assert parse_qs(request.content.decode()) == {
+                    "filename": ["report.txt"],
+                    "length": ["10"],
+                }
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "file_id": "F1",
+                        "upload_url": "https://files.slack.com/upload/v1/file",
+                    },
+                )
+            if method == "files.completeUploadExternal":
+                payload = json.loads(request.content)
+                assert payload == {
+                    "files": [{"id": "F1", "title": "report.txt"}],
+                    "channel_id": "C1",
+                    "thread_ts": "100.1",
+                    "initial_comment": "Ответ",
+                }
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "files": [
+                            {"id": "F1", **({"shares": shares} if receipt_in_complete else {})}
+                        ],
+                    },
+                )
+            assert method == "files.info"
+            return httpx.Response(200, json={"ok": True, "file": {"id": "F1", "shares": shares}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            result = await SlackClient(token="token", http_client=http).send_files(
+                channel="C1", thread_ts="100.1", text="Ответ", files=[("report.txt", b"file bytes")]
+            )
+        assert result["ts"] == "123.45"
+        assert calls.count("files.completeUploadExternal") == 1
+        assert "chat.postMessage" not in calls
+
+    async def test_uncertain_share(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            calls.append(method)
+            if method == "files.getUploadURLExternal":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "file_id": "F1",
+                        "upload_url": "https://files.slack.com/upload/v1/file",
+                    },
+                )
+            if request.url.path.startswith("/upload/"):
+                return httpx.Response(200)
+            raise httpx.ReadTimeout("response lost", request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            with pytest.raises(SlackSendUncertain):
+                await SlackClient(token="token", http_client=http).send_files(
+                    channel="C1", thread_ts=None, text="", files=[("file.txt", b"data")]
+                )
+        assert calls.count("files.completeUploadExternal") == 1

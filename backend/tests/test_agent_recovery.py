@@ -619,25 +619,40 @@ class TestCodexResults:
 
 class TestCodexPolicy:
     @pytest.mark.parametrize(
-        "name,args,allowed",
+        "name,args,allowed,approval_requested",
         [
-            ("exec_command", {"cmd": "cat README.md"}, True),
-            ("view_image", {"path": "screenshots/banner.png"}, True),
-            ("Bash", {"command": "touch file"}, False),
-            ("apply_patch", {"input": "*** Add File: file\n+text"}, False),
-            ("write_stdin", {"chars": "cat README.md"}, False),
+            ("exec_command", {"cmd": "cat README.md"}, True, False),
+            ("view_image", {"path": "screenshots/banner.png"}, True, False),
+            ("Bash", {"command": "touch file"}, False, True),
+            ("apply_patch", {"input": "*** Add File: file\n+text"}, False, False),
+            ("write_stdin", {"chars": "cat README.md"}, False, False),
         ],
     )
     async def test_plan_permissions(
-        self, tmp_path: Path, name: str, args: dict[str, Any], allowed: bool
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        name: str,
+        args: dict[str, Any],
+        allowed: bool,
+        approval_requested: bool,
     ) -> None:
         context = ActiveNodeContext(task_id=uuid.uuid4(), node_log_id=uuid.uuid4(), plan_mode=True)
         callback = _PermissionCallback(context, Mock(), Mock(), None)
+        approval = AsyncMock(return_value=PermissionResultDeny(message="Пользователь отказал"))
+        monkeypatch.setattr(_PermissionCallback, "_approve_action", approval)
         options = ClaudeAgentOptions(cwd=str(tmp_path), can_use_tool=callback.can_use_tool)
         factory = RuntimeFactory(TrackerSdkClient(options=options), ClientCallbacks())
         assert (await factory.authorize(name, args)).allow is allowed
+        if approval_requested:
+            approval.assert_awaited_once_with(name, args)
+        else:
+            approval.assert_not_awaited()
+        approval.reset_mock()
         context.plan_accepted = True
         assert not (await factory.authorize(name, args)).allow
+        approval.assert_not_awaited()
 
     @pytest.mark.parametrize("allowed", [False, True])
     async def test_image_uses_read_permission(self, tmp_path: Path, allowed: bool) -> None:

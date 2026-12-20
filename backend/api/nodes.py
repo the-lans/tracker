@@ -27,7 +27,12 @@ from api.schemas import (
 from db.models.pipelines import Node
 from db.models.users import User
 from db.session import get_session
-from services.access import get_node_for_user, get_pipeline_for_user, owner_filter
+from services.access import (
+    get_node_for_user,
+    get_pipeline_for_user,
+    get_task_for_user,
+    owner_filter,
+)
 from services.command_arguments import normalize_slash_name
 from services.errors import ConflictError, NotFoundError
 from services.integrity import (
@@ -37,13 +42,33 @@ from services.integrity import (
 )
 from services.library_commands import validate_command_node
 from services.library_links import attach_library_source
+from services.node_usage_statistics import node_usage_statistics
 from services.pipeline_validation import (
     drop_unused_guide,
     validate_node_shape,
     validate_pipeline_templates,
 )
+from services.token_usage_types import NodeUsageStatistics
 
 router = APIRouter(prefix="/nodes", tags=["nodes"])
+
+
+@router.get("/{node_id}/usage", response_model=dict[str, NodeUsageStatistics | None])
+async def get_node_usage(
+    node_id: uuid.UUID,
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+    task_id: uuid.UUID | None = None,
+) -> dict[str, NodeUsageStatistics | None]:
+    await get_node_for_user(db_session, node_id, user=current_user)
+    if task_id is not None:
+        await get_task_for_user(db_session, task_id, user=current_user)
+    return {
+        "all_time": await node_usage_statistics(db_session, node_id, current_user),
+        "task": await node_usage_statistics(db_session, node_id, current_user, task_id=task_id)
+        if task_id is not None
+        else None,
+    }
 
 
 async def _get_node_or_404(db_session: AsyncSession, node_id: uuid.UUID, user: User) -> Node:

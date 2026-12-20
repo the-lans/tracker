@@ -1,9 +1,11 @@
+import { ChatUploadButton, DraftAttachButton, SelectedChatFiles, ChatResponseFiles } from "@/components/chats/ChatFiles";
+import { useChatUnreadNotification } from "@/hooks/useChatUnreadNotification";
 import { ConfirmDialog } from "@/components/common/dialogs/ConfirmDialog";
 import { StopActionButton } from "@/components/common/actions/StopActionButton";
 import { ChatAutosaveIndicator } from "@/components/chats/ChatAutosaveIndicator";
 import { continuesMessageGroup } from "@/lib/messageGrouping";
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, useIsMutating } from "@tanstack/react-query";
 import { ArrowLeft, Braces, Eye, Hash, MessageCircle, MessagesSquare, Save, Send, Sparkles, Plus, MessageSquarePlus, Check, X } from "lucide-react";
 import { ChatPromptInput, type ChatPromptControls } from "@/components/chats/ChatPromptInput";
 import { CollapsibleSection } from "@/components/common/feedback/CollapsibleSection";
@@ -58,6 +60,8 @@ interface Chat {
   hidden?: boolean;
   context_started_at?: string | null;
   draft: string;
+  prompt_attachments?: string[];
+  draft_attachments?: string[];
   reply_prompt?: string;
   llm_account_id?: string | null;
   slack_team_id: string | null;
@@ -207,7 +211,7 @@ function ChatMessageFeed({ unreadAt, chatId, fullscreen, fixedComposer, docked, 
         </div>
         {!fullscreen && showJump && <ScrollToBottomButton hasUnseen={hasUnseen} onClick={scrollToBottom} />}
       </div>
-      {!fullscreen && <div className={cn(docked && "min-h-0 max-h-full shrink overflow-y-auto overscroll-contain")}>{composer}</div>}
+      {!fullscreen && <div className={cn(docked && "min-h-0 max-h-[70%] shrink overflow-y-auto overscroll-contain")}>{composer}</div>}
     </div>
   );
 }
@@ -218,6 +222,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
   dockOnMobile: boolean;
 }) {
   const queryClient = useQueryClient();
+  const uploading = useIsMutating({ mutationKey: ["chat-files", chatId] }) > 0;
   const [fullscreen, setFullscreen] = useState(false);
   const [stopTarget, setStopTarget] = useState<string | null>(null);
   const fixedComposerAllowed = useMediaQuery("(min-width: 1024px) and (min-height: 541px)");
@@ -360,7 +365,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
   const active = ACTIVE.includes(chat.data.generation_status);
   const uncertain = ["sending", "unknown"].includes(chat.data.delivery_status ?? "");
   const canResetContext = !chat.data.slack_team_id || !chat.data.slack_thread_ts;
-  const controlsBusy = editor.actionPending || resetContext.isPending || uncertain || save.isPending || generate.isPending || discuss.isPending || send.isPending;
+  const controlsBusy = uploading || editor.actionPending || resetContext.isPending || uncertain || save.isPending || generate.isPending || discuss.isPending || send.isPending;
   const busy = controlsBusy || active;
   const discussBusy = controlsBusy || chat.data.generation_status === "stopping";
   const fieldsBusy = resetContext.isPending || uncertain || Boolean(editor.conflict);
@@ -381,10 +386,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         </details>
       )}
       {outputs.isError && <p role="alert">Не удалось загрузить файлы ответа</p>}
-      {!!outputs.data?.length && <div>
-        <h3 className="font-semibold">Файлы ответа</h3>
-        {outputs.data.map((file) => <p key={file.path} className="break-all"><a className="text-accent underline" href={`/api/chats/${chatId}/files?path=${encodeURIComponent(file.path)}`} download>{file.name}</a></p>)}
-      </div>}
+      <ChatResponseFiles chatId={chatId} files={outputs.data ?? []} disabled={uncertain} />
       {chat.data.generation_status === "awaiting_limit" && <p role="status">
         Ожидание доступного лимита LLM. Запрос продолжится автоматически.
       </p>}
@@ -475,20 +477,22 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         <FieldActionButton label="Сформировать ответ" icon={<Sparkles aria-hidden="true" />} variant="secondary"
           disabled={busy} onClick={() => { setIncomingOpen(false); setDraftOpen(true); generate.mutate(); }} />
         <FieldActionButton label="Обсудить в чате" icon={<MessageSquarePlus aria-hidden="true" />}
-          disabled={!prompt.trim() || discussBusy} onClick={() => discuss.mutate({ text: prompt, clearPrompt: true })}
+          disabled={(!prompt.trim() && !chat.data.prompt_attachments?.length) || discussBusy} onClick={() => discuss.mutate({ text: prompt.trim() || "Изучи прикреплённые файлы.", clearPrompt: true })}
           title="Обсудить в чате — локальное обсуждение, не отправляется в Slack" />
         <FieldActionButton label="Предпросмотр" icon={<Eye aria-hidden="true" />} variant="secondary"
           disabled={fieldsBusy} onClick={() => promptControls.current?.preview()} />
       </>}>
         <ChatPromptInput getGrowthBudget={getGrowthBudget} floatingExtras={docked} ref={promptControls} variablesOpen={variablesOpen} onVariablesOpenChange={setVariablesOpen} chatId={chatId} resizePosition={resizePosition} height={syncComposerHeight ? composerHeight : undefined}
           onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля промпта" clearLabel="Очистить промпт"
+          bottomLeftAction={<ChatUploadButton chatId={chatId} prompt disabled={fieldsBusy} />}
           id="chat-prompt" aria-label="Промт для ответа"
           placeholder="Промт для ответа. /команда аргументы, {{chat.title}}, {{session.id}}. Можно оставить пустым"
           value={prompt} onValueChange={setPrompt} disabled={fieldsBusy}
           enterKeyHint="send" title="Enter — обсудить в чате; Ctrl+Enter — новая строка"
-          onSubmit={() => { if (!discussBusy && prompt.trim()) discuss.mutate({ text: prompt, clearPrompt: true }); }}
+          onSubmit={() => { if (!discussBusy && (prompt.trim() || chat.data.prompt_attachments?.length)) discuss.mutate({ text: prompt.trim() || "Изучи прикреплённые файлы.", clearPrompt: true }); }}
           className={cn(textareaClass, "min-h-16")} />
       </FieldActions>
+      <SelectedChatFiles chatId={chatId} target="prompt" paths={chat.data.prompt_attachments ?? []} disabled={fieldsBusy} />
       </ExpandableComposer>
       </div>
       <div className="flex min-w-0 flex-col gap-2">
@@ -498,17 +502,19 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
         <FieldActionButton label="Сохранить черновик" icon={<Save aria-hidden="true" />} variant="secondary"
           disabled={!dirty || controlsBusy} onClick={() => save.mutate()} />
         <FieldActionButton label={chat.data.slack_team_id ? "Отправить в Slack" : "Отправить"}
-          icon={<Send aria-hidden="true" />} disabled={!draft.trim() || busy} onClick={() => send.mutate()} />
+          icon={<Send aria-hidden="true" />} disabled={(!draft.trim() && !chat.data.draft_attachments?.length) || busy} onClick={() => send.mutate()} />
       </>}>
         <MentionTextarea getGrowthBudget={getGrowthBudget} floatingSuggestions={docked} ownUserId={slackProfile.data?.slack_user_id ?? undefined} users={mentionUsers.data ?? []}
           resizePosition={resizePosition} height={syncComposerHeight ? composerHeight : undefined}
           onHeightChange={syncComposerHeight ? setComposerHeight : undefined} resizeLabel="Изменить высоту поля черновика" clearLabel="Очистить черновик ответа"
+          bottomLeftAction={<DraftAttachButton chatId={chatId} files={outputs.data ?? []} selected={chat.data.draft_attachments ?? []} disabled={fieldsBusy} />}
           id="chat-draft" aria-label="Черновик ответа" placeholder="Черновик ответа. Отредактируйте или напишите сообщение"
           value={draft} onValueChange={setDraft} disabled={fieldsBusy}
           enterKeyHint="send" title="Enter — отправить сообщение; Ctrl+Enter — новая строка"
-          onSubmit={() => { if (!busy && draft.trim()) send.mutate(); }}
+          onSubmit={() => { if (!busy && (draft.trim() || chat.data.draft_attachments?.length)) send.mutate(); }}
           className={cn(textareaClass, "min-h-16")} />
       </FieldActions>
+      <SelectedChatFiles chatId={chatId} target="draft" paths={chat.data.draft_attachments ?? []} disabled={fieldsBusy} />
       </ExpandableComposer>
       </div>
       </div>
@@ -601,6 +607,10 @@ export function ChatsPage() {
     queryFn: () => api.get<Chat>(`/chats/${selected}`),
     enabled: selected !== null,
   });
+  const unreadCount = useQuery({
+    queryKey: ["chats", "unread-count"], queryFn: () => api.get<{ count: number }>("/chats/unread-count"), refetchInterval: 5000, refetchIntervalInBackground: true,
+  });
+  useChatUnreadNotification((unreadCount.data?.count ?? 0) > 0);
   const chats = useQuery({
     queryKey: ["chats", search, showHidden], queryFn: () => api.get<Chat[]>("/chats", { search, include_hidden: showHidden }), refetchInterval: 10000,
   });

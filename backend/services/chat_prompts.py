@@ -9,6 +9,7 @@ from db.models.chats import Chat
 from db.models.enums import EnvVariableScope, NodeType
 from db.models.env_vars import EnvVariable
 from db.models.pipelines import Node
+from services.chat_files import output_file
 from services.chat_paths import chat_workdir
 from services.chat_titles import short_chat_title
 from services.command_arguments import parse_invocation, prepare_arguments
@@ -114,8 +115,11 @@ async def render_chat_prompt(db: AsyncSession, *, chat: Chat, text: str) -> Rend
         context[variable] = value
         display[variable] = SECRET_MASK if row and row.is_secret and value else value
     if arguments is None:
-        return RenderedText(
-            text=render_template(template, context), display=render_template(template, display)
+        return with_attachments(
+            chat,
+            RenderedText(
+                text=render_template(template, context), display=render_template(template, display)
+            ),
         )
 
     def expand(values: dict[str, str]) -> str:
@@ -123,4 +127,13 @@ async def render_chat_prompt(db: AsyncSession, *, chat: Chat, text: str) -> Rend
         prepared = prepare_arguments(template, rendered_arguments)
         return prepared.expand(render_template(prepared.text, values))
 
-    return RenderedText(text=expand(context), display=expand(display))
+    return with_attachments(chat, RenderedText(text=expand(context), display=expand(display)))
+
+
+def with_attachments(chat: Chat, rendered: RenderedText) -> RenderedText:
+    if not chat.prompt_attachments:
+        return rendered
+    suffix = "\n\nВнутренние вложения промпта (прочитай перед ответом):\n" + "\n".join(
+        str(output_file(chat.id, path)) for path in chat.prompt_attachments
+    )
+    return RenderedText(text=rendered.text + suffix, display=rendered.display + suffix)

@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import shutil
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import sqlalchemy as sa
 
 from app_logging.app_logs import write_app_log
 from app_logging.config import get_logger
@@ -37,6 +39,7 @@ from services.backup.components import COMPONENTS
 from services.backup.crypto_gpg import encrypt_directory
 from services.backup.dump import DumpCommandFactory
 from services.backup.files import sha256_file, tree_size
+from services.backup.retention import load_retention
 from services.backup.runs import (
     BACKUP_LOCK_WAIT_SECONDS,
     BackupError,
@@ -47,6 +50,7 @@ from services.backup.runs import (
     failure_message,
     start_run,
 )
+from services.backup.selection import BackupSelection
 from services.backup.storage import BACKUP_SUFFIX, S3Storage
 from services.notifications import NotificationEvent
 
@@ -95,7 +99,18 @@ def clear_staging(staging: Path) -> None:
 
 def required_space(sources: BundleSources) -> int:
     data = sum(
-        tree_size(sources.component_dir(component))
+        tree_size(
+            sources.component_dir(component),
+            selection=BackupSelection(
+                root=sources.component_dir(component),
+                component=component.name,
+                excludes=component.all_excludes,
+                expired_paths=tuple(sources.expired_paths.get(component.name, ())),
+                archive_cutoff=sources.archive_cutoff,
+                file_cutoffs=sources.file_cutoffs.get(component.name, {}),
+                protected_paths=tuple(sources.protected_paths.get(component.name, ())),
+            ),
+        )
         for component in COMPONENTS
         if sources.component_dir(component).is_dir()
     )
@@ -161,7 +176,23 @@ async def _make_and_upload(
     staging = environment.staging
     name = bundle_name(started_at) + BACKUP_SUFFIX
     clear_staging(staging)
-    ensure_space(staging, await asyncio.to_thread(required_space, environment.sources))
+    # Дамп БД тоже занимает staging, хотя его нет среди файловых volume.
+    async with environment.engine.connect() as connection:
+        database_bytes = await connection.scalar(
+            sa.text("SELECT pg_database_size(current_database())")
+        )
+        retention = await load_retention(connection, started_at)
+    selected_sources = replace(
+        environment.sources,
+        expired_paths=retention.paths,
+        file_cutoffs=retention.file_cutoffs,
+        protected_paths=retention.protected_paths,
+        archive_cutoff=(
+            started_at - timedelta(days=retention.settings["log_archive_retention_days"])
+        ).timestamp(),
+    )
+    required = await asyncio.to_thread(required_space, selected_sources)
+    ensure_space(staging, required + int((database_bytes or 0) * SPACE_FACTOR))
     await storage.ensure_folder()
     bundle = await build_bundle(
         BundleRequest(

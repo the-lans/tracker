@@ -29,7 +29,12 @@ class Slack(SlackClient):
         self.calls: list[str] = []
 
     async def call(
-        self, method: str, data: Mapping[str, Any], *, sending: bool = False
+        self,
+        method: str,
+        data: Mapping[str, Any],
+        *,
+        sending: bool = False,
+        form_post: bool = False,
     ) -> dict[str, Any]:
         if method == "emoji.list":
             return {"emoji": {}}

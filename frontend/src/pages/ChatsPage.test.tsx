@@ -24,6 +24,32 @@ const chat = {
   delivery_status: null, delivery_error: null, repository_versions: [],
 };
 
+test("загрузка в скоуп сразу обновляет файлы ответа", async ({ api }) => {
+  const uploaded = { path: "output/uploads/id/report.pdf", name: "report.pdf" };
+  api.respond("GET /chats", [chat]);
+  api.respond("GET /chats/c1", chat);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("POST /chats/c1/files", () => {
+    api.respond("GET /chats/c1/outputs", [uploaded]);
+    return uploaded;
+  });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await user.click(await screen.findByText("Файлы ответа"));
+  expect(screen.getByText("Файлов пока нет.")).toBeVisible();
+  await user.upload(
+    screen.getByLabelText("Загрузить файл в «Файлы ответа» — выбор файла", { selector: "input" }),
+    new File(["document"], "report.pdf", { type: "application/pdf" }),
+  );
+  expect(await screen.findByRole("link", { name: "report.pdf" })).toHaveAttribute(
+    "href", "/api/chats/c1/files?path=output%2Fuploads%2Fid%2Freport.pdf",
+  );
+  expect(screen.getByText("Файлы ответа (1)")).toBeVisible();
+  expect(api.queriesOf("POST /chats/c1/files")).toEqual([{ attach_to_prompt: "false" }]);
+  expect(api.mutations().filter(request => request.path.endsWith("/send"))).toHaveLength(0);
+});
+
 test("показывает историю, недоступное вложение и сохраняет черновик", async ({ api }) => {
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
@@ -595,6 +621,9 @@ test("ошибки и файлы находятся в прокручиваем�
   await openFields(user);
   const history = screen.getByRole("region", { name: "История сообщений" });
   expect(within(history).getByRole("alert")).toHaveTextContent("Длинная ошибка");
+  const files = within(history).getByText("Файлы ответа (20)");
+  expect(files.closest("details")).not.toHaveAttribute("open");
+  await user.click(files);
   expect(await within(history).findByRole("link", { name: "19.txt" })).toBeVisible();
   expect(history.contains(screen.getByRole("textbox", { name: "Промт для ответа" }))).toBe(false);
   expect(history.contains(screen.getByRole("textbox", { name: "Черновик ответа" }))).toBe(false);

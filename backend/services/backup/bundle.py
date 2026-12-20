@@ -23,7 +23,7 @@ import os
 import shutil
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +33,7 @@ from services.backup.archive import ArchiveOptions, SkippedFile, archive_directo
 from services.backup.components import COMPONENTS, ENV_FILE_RELATIVE, Component
 from services.backup.dump import DumpCommandFactory, dump_database
 from services.backup.files import sha256_file
+from services.backup.retention import RetentionPlan
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -68,6 +69,10 @@ class BundleSources:
     # Корень, где у backup-worker смонтированы volume (`<корень>/<имя>`).
     root: Path
     env_file: Path
+    expired_paths: dict[str, list[str]] = field(default_factory=dict)
+    archive_cutoff: float | None = None
+    file_cutoffs: dict[str, dict[str, float]] = field(default_factory=dict)
+    protected_paths: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
     def at(cls, root: Path) -> BundleSources:
@@ -148,6 +153,9 @@ async def _archive_components(
     directory: Path,
     *,
     options: ArchiveOptions,
+    expired_paths: dict[str, list[str]] | None = None,
+    archive_cutoff: float | None = None,
+    retention: RetentionPlan | None = None,
 ) -> tuple[list[dict[str, Any]], list[SkippedFile]]:
     entries: list[dict[str, Any]] = []
     skipped: list[SkippedFile] = []
@@ -169,6 +177,12 @@ async def _archive_components(
                 attempts=options.attempts,
                 retry_delay_seconds=options.retry_delay_seconds,
                 spool_dir=options.spool_dir,
+                expired_paths=tuple((expired_paths or {}).get(component.name, ())),
+                archive_cutoff=archive_cutoff,
+                file_cutoffs=retention.file_cutoffs.get(component.name, {}) if retention else {},
+                protected_paths=tuple(retention.protected_paths.get(component.name, ()))
+                if retention
+                else (),
             ),
         )
         skipped.extend(stats.skipped)
@@ -178,6 +192,7 @@ async def _archive_components(
                 "present": True,
                 "files": stats.files,
                 "bytes": stats.bytes,
+                "excluded_paths": stats.excluded_paths,
                 **await asyncio.to_thread(_file_entry, target),
             },
         )
@@ -226,11 +241,19 @@ async def build_bundle(
     dump_path = directory / f"tracker-{request.started_at.strftime(TIMESTAMP_FORMAT)}.sql.gz"
     async with engine.begin() as protection:
         await protect_collection(protection)
-        dump = await dump_database(engine, dump_path, command_factory=dump_command)
+        dump = await dump_database(
+            engine, dump_path, command_factory=dump_command, as_of=request.started_at
+        )
         components, skipped = await _archive_components(
             request.sources,
             directory,
             options=request.archive_options,
+            expired_paths=dump.retention.paths,
+            retention=dump.retention,
+            archive_cutoff=(
+                request.started_at
+                - timedelta(days=dump.retention.settings["log_archive_retention_days"])
+            ).timestamp(),
         )
     (directory / AFTER_RESTORE_SQL_NAME).write_text(
         after_restore_sql(
@@ -238,7 +261,9 @@ async def build_bundle(
             object_key=request.object_key,
             skipped=skipped,
             finished_at=datetime.now(UTC),
-        ),
+        )
+        + "\n"
+        + "".join(dump.retention.statements),
     )
     script = directory / RESTORE_SCRIPT_NAME
     script.write_text(restore_script())
@@ -246,6 +271,8 @@ async def build_bundle(
     (directory / RESTORE_GUIDE_NAME).write_text(restore_guide(request.config))
     manifest: dict[str, Any] = {
         "format_version": MANIFEST_FORMAT_VERSION,
+        "selection_policy": "essential-data-v2",
+        "retention": {**dump.retention.manifest(), "filtered_rows": dump.filtered_rows},
         "created_at": request.started_at.isoformat(),
         "tracker_commit": tracker_commit(),
         "database": {

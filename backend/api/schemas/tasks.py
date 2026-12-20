@@ -28,6 +28,7 @@ from db.models.enums import (
     TaskStatus,
 )
 from db.models.tasks import MAX_QUEUE_PRIORITY, MIN_QUEUE_PRIORITY
+from services.token_usage_types import TokenUsageSummary
 
 # Описание сохраняется без пробелов и переводов строк по краям (раздел 15.2).
 TaskDescription = Annotated[str, AfterValidator(str.strip)]
@@ -234,6 +235,7 @@ class TaskSessionEventResponse(BaseModel):
 
 
 class NodeLogResponse(BaseModel):
+    token_usage: TokenUsageSummary | None = None
     activity_expected_events: int | None = None
     model_config = ConfigDict(from_attributes=True)
 

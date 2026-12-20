@@ -389,17 +389,6 @@ async def poll_remote(run_id: uuid.UUID) -> bool:
             return False
         remote = RemoteCheck.model_validate(run.remote)
         config = GitlabTestConfig.model_validate(run.profile["gitlab"])
-        names = selected_contract(config, remote).names(remote.profile)
-        if not names:
-            await finish_remote(
-                run,
-                remote,
-                "check_error",
-                "Интеграционные тесты не предусмотрены"
-                if remote.profile == "integration"
-                else "Набор проверок не настроен",
-            )
-            return False
         remote._poll_started = time.monotonic()
         remote.poll_count += 1
         try:
@@ -417,6 +406,16 @@ async def poll_remote(run_id: uuid.UUID) -> bool:
                 if not remote.pipeline_id and not await connect_pipeline(client, run, remote):
                     return False
                 names = selected_contract(config, remote).names(remote.profile)
+                if not names:
+                    await finish_remote(
+                        run,
+                        remote,
+                        "check_error",
+                        "Интеграционные тесты не предусмотрены"
+                        if remote.profile == "integration"
+                        else "Набор проверок не настроен",
+                    )
+                    return False
                 return await observe_pipeline(client, run, remote, names)
         except (
             ExternalServiceError,

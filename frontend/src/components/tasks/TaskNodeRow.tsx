@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Check, Pencil, Trash2 } from "lucide-react";
+import { Check, Eye, Pencil, Trash2 } from "lucide-react";
 import { PauseAfterButton } from "@/components/common/actions/PauseAfterButton";
 import { Checkbox } from "@/components/ui/checkbox";
 import { NodeTypeIcon } from "@/components/tasks/NodeTypeIcon";
@@ -17,6 +17,8 @@ export function TaskNodeRow({
   onTogglePause,
   onEdit,
   onDelete,
+  onInspect,
+  cost,
 }: {
   taskNode: TaskNodeItem;
   done: boolean;
@@ -27,6 +29,8 @@ export function TaskNodeRow({
   onTogglePause: (pauseAfter: boolean) => void;
   onEdit: () => void;
   onDelete: () => void;
+  onInspect?: () => void;
+  cost?: string;
 }) {
   // Раздел 13.1: после `clear_context` пайплайн продолжается в новой сессии — паузы нет.
   const pausable = taskNode.node_type !== NodeType.CLEAR_CONTEXT;
@@ -62,8 +66,10 @@ export function TaskNodeRow({
           >
             {taskNode.is_custom ? "свой промт" : NODE_TYPE_LABEL[taskNode.node_type]}
           </div>
+          {cost && <div className="text-caption text-text-3 tabular-nums" title="Условная стоимость всех попыток ноды в этой задаче">{cost} · в задаче</div>}
         </div>
       </label>
+      {onInspect && <RowIconButton label={`Открыть промт ${taskNode.name}`} onClick={onInspect} disabled={false}><Eye className="size-3.5" /></RowIconButton>}
       {customEditable && (
         <>
           <RowIconButton

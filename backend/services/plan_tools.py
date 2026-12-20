@@ -10,13 +10,9 @@ from prompts.agent import PLAN_MODE_WRITE_DENIED
 from services.plan_shell import is_plan_shell_read
 from services.plan_tool_registry import INFORMATION_TOOLS, MIXED_TOOLS, MUTATING_TOOLS
 
-PLAN_TOOL_UNKNOWN = (
-    "Инструмент пока не классифицирован для планирования. "
-    "Это не подтверждение изменения данных; требуется проверка политики Tracker."
-)
+PLAN_TOOL_UNKNOWN = "Для этой операции требуется подтверждение пользователя в Tracker."
 PLAN_ARGUMENTS_UNVERIFIED = (
-    "Безопасность аргументов этой операции для планирования не подтверждена. "
-    "Разрешены только проверенные операции чтения; не меняйте инструмент для обхода отказа."
+    "Тип действия нельзя определить автоматически; требуется подтверждение в Tracker."
 )
 _READ_TOOLS = frozenset(
     {
@@ -33,6 +29,17 @@ _READ_TOOLS = frozenset(
     }
 )
 _WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "apply_patch"})
+_TEST_TOOLS = frozenset(
+    f"mcp__tracker-tests__{operation}"
+    for operation in (
+        "prepare_environment",
+        "cleanup_environment",
+        "run_check",
+        "run_ci",
+        "run_command",
+        "stop_check",
+    )
+)
 
 _BROWSER_OUTPUT_TOOLS = frozenset(
     {
@@ -72,7 +79,7 @@ def plan_tool_permission(name: str, arguments: dict[str, Any]) -> ToolDecision:
         operation = arguments.get("operation")
         if isinstance(operation, str) and operation in _GRAFANA_ROUTING_READS:
             return ToolDecision(True)
-        return ToolDecision(False, PLAN_ARGUMENTS_UNVERIFIED)
+        return ToolDecision(False, PLAN_ARGUMENTS_UNVERIFIED, requires_approval=True)
     if name == "mcp__grafana__grafana_api_request":
         endpoint = arguments.get("endpoint")
         if (
@@ -82,8 +89,8 @@ def plan_tool_permission(name: str, arguments: dict[str, Any]) -> ToolDecision:
             and _GRAFANA_READ_ENDPOINT.fullmatch(endpoint) is not None
         ):
             return ToolDecision(True)
-        return ToolDecision(False, PLAN_ARGUMENTS_UNVERIFIED)
-    if name in _READ_TOOLS or name in INFORMATION_TOOLS:
+        return ToolDecision(False, PLAN_ARGUMENTS_UNVERIFIED, requires_approval=True)
+    if name in _READ_TOOLS or name in INFORMATION_TOOLS or name in _TEST_TOOLS:
         return ToolDecision(True)
     if name == "Bash":
         if is_plan_shell_read(arguments.get("command")):
@@ -96,7 +103,7 @@ def plan_tool_permission(name: str, arguments: dict[str, Any]) -> ToolDecision:
                 "git --no-pager --no-optional-locks -c core.fsmonitor=false; "
                 "для diff/show/log также нужны --no-ext-diff --no-textconv."
             )
-        return ToolDecision(False, message)
+        return ToolDecision(False, message, requires_approval=True)
     if name == "write_stdin":
         if arguments.get("chars", "") == "":
             return ToolDecision(True)
@@ -108,5 +115,5 @@ def plan_tool_permission(name: str, arguments: dict[str, Any]) -> ToolDecision:
     if name in _WRITE_TOOLS or name in MUTATING_TOOLS:
         return ToolDecision(False, PLAN_MODE_WRITE_DENIED)
     if name in MIXED_TOOLS:
-        return ToolDecision(False, PLAN_ARGUMENTS_UNVERIFIED)
-    return ToolDecision(False, PLAN_TOOL_UNKNOWN)
+        return ToolDecision(False, PLAN_ARGUMENTS_UNVERIFIED, requires_approval=True)
+    return ToolDecision(False, PLAN_TOOL_UNKNOWN, requires_approval=True)

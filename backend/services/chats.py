@@ -12,11 +12,25 @@ from sqlalchemy.sql.selectable import ScalarSelect
 from db.models.chats import Chat, ChatMessage
 from db.models.users import User
 from services.access import get_personal_or_404
+from services.chat_files import freeze_attachments, snapshot_attachments
 from services.chat_history_policy import allowed_chat, direct_cutoff, visible_message
 from services.chat_titles import short_chat_title
 from services.errors import ChatComposerConflictError, ConflictError, NotFoundError, ValidationError
 from services.system_settings import get_system_settings
 from services.tracker_day import day_bounds, day_of
+
+
+async def unread_count(db: AsyncSession, *, user: User) -> int:
+    count = await db.scalar(
+        sa.select(sa.func.count())
+        .select_from(Chat)
+        .where(
+            Chat.user_id == user.id,
+            Chat.unread_at.is_not(None),
+            sa.or_(Chat.read_at.is_(None), Chat.unread_at > Chat.read_at),
+        )
+    )
+    return count or 0
 
 
 async def get_chat(db: AsyncSession, *, user: User, chat_id: uuid.UUID) -> Chat:
@@ -250,13 +264,23 @@ async def send_draft(db: AsyncSession, *, user: User, chat: Chat) -> ChatMessage
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if locked is None or not locked.draft.strip():
+    if locked is None or (not locked.draft.strip() and not locked.draft_attachments):
         return None
     if locked.generation_status in ("queued", "running", "awaiting_limit", "stopping"):
         raise ConflictError("Дождитесь завершения генерации ответа")
-    message = ChatMessage(id=uuid.uuid4(), chat_id=chat.id, author=user.email, content=locked.draft)
+    message_id = uuid.uuid4()
+    frozen_files = await freeze_attachments(chat.id, locked.draft_attachments)
+    attachments = await snapshot_attachments(chat.id, message_id, frozen_files)
+    message = ChatMessage(
+        id=message_id,
+        chat_id=chat.id,
+        author=user.email,
+        content=locked.draft,
+        attachments=attachments,
+    )
     db.add(message)
     locked.draft = ""
+    locked.draft_attachments = []
     await db.commit()
     await db.refresh(message)
     return message

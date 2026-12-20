@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from clients.slack import SlackError, SlackSendUncertain, open_slack_client
 from db.models.chats import Chat, ChatMessage, SlackConnection
 from db.models.users import User
+from services.chat_files import freeze_attachments, snapshot_attachments
 from services.errors import ConflictError, ServiceUnavailableError, ValidationError
 from services.slack_credentials import connection_token
 
@@ -36,7 +37,7 @@ async def send_slack_draft(db: AsyncSession, *, user: User, chat_id: uuid.UUID) 
         raise ConflictError("Результат предыдущей отправки неизвестен. Проверьте сообщение в Slack")
     if chat.generation_status in ("queued", "running", "awaiting_limit", "stopping"):
         raise ConflictError("Дождитесь завершения генерации ответа")
-    if not chat.draft.strip():
+    if not chat.draft.strip() and not chat.draft_attachments:
         raise ValidationError("Черновик пуст")
     connection = await db.get(SlackConnection, user.id)
     if connection is None or connection.team_id != chat.slack_team_id:
@@ -45,10 +46,13 @@ async def send_slack_draft(db: AsyncSession, *, user: User, chat_id: uuid.UUID) 
     if not token:
         raise ServiceUnavailableError("Токен Slack не настроен")
     channel, thread, content = chat.slack_channel_id, chat.slack_thread_ts or None, chat.draft
+    selected = list(chat.draft_attachments or [])
+    frozen_files = await freeze_attachments(chat_id, selected)
     team_id, slack_user_id = connection.team_id, connection.slack_user_id
     chat.delivery_status = "sending"
     chat.delivery_started_at = datetime.now(UTC)
     chat.delivery_text = content
+    chat.delivery_attachments = selected
     chat.delivery_error = None
     await db.commit()
     try:
@@ -58,7 +62,12 @@ async def send_slack_draft(db: AsyncSession, *, user: User, chat_id: uuid.UUID) 
                 raise ValidationError(
                     "Токен Slack больше не соответствует подключённому пользователю"
                 )
-            sent = await client.send(channel=channel, thread_ts=thread, text=content)
+            if frozen_files:
+                sent = await client.send_files(
+                    channel=channel, thread_ts=thread, text=content, files=frozen_files
+                )
+            else:
+                sent = await client.send(channel=channel, thread_ts=thread, text=content)
     except (SlackSendUncertain, TimeoutError):
         await _mark_delivery(
             db, chat_id, "unknown", "Проверьте сообщение в Slack перед повторной отправкой"
@@ -78,6 +87,7 @@ async def send_slack_draft(db: AsyncSession, *, user: User, chat_id: uuid.UUID) 
         raise ConflictError("Чат удалён после отправки в Slack")
     ts = sent["ts"]
     message_id = uuid.uuid4()
+    attachments = await snapshot_attachments(chat_id, message_id, frozen_files)
     stmt = insert(ChatMessage).values(
         id=message_id,
         chat_id=chat_id,
@@ -87,11 +97,17 @@ async def send_slack_draft(db: AsyncSession, *, user: User, chat_id: uuid.UUID) 
         slack_revision=Decimal(ts),
         created_at=datetime.fromtimestamp(float(ts), tz=UTC),
         deleted=False,
-        attachments=[],
+        attachments=[
+            {**attachment, "id": item["id"]}
+            for attachment, item in zip(attachments, sent.get("files", []), strict=True)
+        ],
     )
     await db.execute(stmt.on_conflict_do_nothing(constraint="uq_chat_messages_slack_ts"))
     if chat.draft == content:
         chat.draft = ""
+    if chat.draft_attachments == selected:
+        chat.draft_attachments = []
+    chat.delivery_attachments = []
     chat.delivery_status = None
     chat.delivery_text = None
     chat.delivery_started_at = None
@@ -131,8 +147,11 @@ async def resolve_delivery(
         and chat.delivery_started_at > datetime.now(UTC) - timedelta(seconds=_RESOLVE_AFTER_SECONDS)
     ):
         raise ConflictError("Отправка ещё выполняется; дождитесь результата")
+    if was_sent and chat.draft_attachments == chat.delivery_attachments:
+        chat.draft_attachments = []
     if was_sent and chat.draft == chat.delivery_text:
         chat.draft = ""
+    chat.delivery_attachments = []
     chat.delivery_status = None
     chat.delivery_started_at = None
     chat.delivery_error = None

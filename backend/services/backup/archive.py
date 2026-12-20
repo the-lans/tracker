@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
 import stat
 import tarfile
@@ -26,12 +25,13 @@ from tempfile import SpooledTemporaryFile
 
 from app_logging.config import get_logger
 from services.backup.files import READ_CHUNK_BYTES
+from services.backup.selection import BackupSelection
 
 logger = get_logger("backup_archive")
 
 DEFAULT_READ_ATTEMPTS = 3
 DEFAULT_RETRY_DELAY_SECONDS = 2.0
-GZIP_COMPRESS_LEVEL = 6
+GZIP_COMPRESS_LEVEL = 9
 _SPOOL_MAX_BYTES = 32 * 1024 * 1024
 _GIT_DIR = ".git"
 _LOCK_SUFFIX = ".lock"
@@ -58,6 +58,7 @@ class ArchiveStats:
     files: int = 0
     bytes: int = 0
     skipped: list[SkippedFile] = field(default_factory=list)
+    excluded_paths: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +68,10 @@ class ArchiveOptions:
     retry_delay_seconds: float = DEFAULT_RETRY_DELAY_SECONDS
     # Каталог временных файлов чтения (staging, а не /tmp контейнера).
     spool_dir: Path | None = None
+    expired_paths: tuple[str, ...] = ()
+    archive_cutoff: float | None = None
+    file_cutoffs: dict[str, float] = field(default_factory=dict)
+    protected_paths: tuple[str, ...] = ()
 
 
 def _in_git_dir(relative: str) -> bool:
@@ -75,10 +80,6 @@ def _in_git_dir(relative: str) -> bool:
 
 def _is_git_lock(relative: str) -> bool:
     return relative.endswith(_LOCK_SUFFIX) and _in_git_dir(relative)
-
-
-def _is_excluded(relative: str, excludes: tuple[str, ...]) -> bool:
-    return any(fnmatch.fnmatchcase(relative, pattern) for pattern in excludes)
 
 
 def _arcname(relative: str) -> str:
@@ -98,6 +99,15 @@ class _DirectoryArchiver:
         self._root = root
         self._component = component
         self._options = options
+        self._selection = BackupSelection(
+            root=root,
+            component=component,
+            excludes=options.excludes,
+            expired_paths=options.expired_paths,
+            archive_cutoff=options.archive_cutoff,
+            file_cutoffs=options.file_cutoffs,
+            protected_paths=options.protected_paths,
+        )
         self.stats = ArchiveStats()
 
     def _skip(self, relative: str, reason: str) -> None:
@@ -181,6 +191,9 @@ class _DirectoryArchiver:
 
     def add_entry(self, path: Path, relative: str) -> bool:
         """Добавляет запись каталога; `True` — в каталог нужно спускаться."""
+        if self._selection.excludes_path(relative):
+            self.stats.excluded_paths.append(relative)
+            return False
         try:
             mode = os.lstat(path).st_mode
         except FileNotFoundError:
@@ -189,8 +202,6 @@ class _DirectoryArchiver:
             self._tar.add(str(path), arcname=_arcname(relative), recursive=False)
             return False
         if stat.S_ISDIR(mode):
-            if _is_excluded(relative, self._options.excludes):
-                return False
             self._tar.add(str(path), arcname=_arcname(relative), recursive=False)
             return True
         if stat.S_ISREG(mode) and not _is_git_lock(relative):

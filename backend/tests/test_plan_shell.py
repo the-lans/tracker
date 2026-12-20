@@ -4,8 +4,10 @@ import asyncio
 import shlex
 import shutil
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+from claude_agent_sdk import PermissionResultDeny
 from claude_agent_sdk.types import ToolPermissionContext
 
 from services.plan_mode import _PermissionCallback
@@ -34,6 +36,15 @@ class TestPlanShell:
                 "diff --no-ext-diff --no-textconv"
             ),
             "rg -n 'replica|worker|timeout' master-api/.infra/helm/values*",
+            "nl -ba README.md | sed -n '20,80p'",
+            "cd master-api && cat README.md",
+            "pwd\ncat README.md\n",
+            "sed -n '20,40p;60,80p' README.md",
+            "sed -n '80,$p' README.md",
+            "rg --glob='*.py' --max-count=5 'async def' . | head -n 40",
+            "grep -n timeout README.md | cut -d : -f 1 | sort -n",
+            "command -v python docker",
+            "rg 'foo$|bar\\d{2}' README.md",
         ],
     )
     def test_read_commands(self, command: str) -> None:
@@ -90,8 +101,17 @@ class TestPlanShell:
         ],
     )
     async def test_callback(
-        self, planning_permissions: _PermissionCallback, command: str, behavior: str
+        self,
+        planning_permissions: _PermissionCallback,
+        command: str,
+        behavior: str,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(
+            _PermissionCallback,
+            "_approve_action",
+            AsyncMock(return_value=PermissionResultDeny(message="Не разрешено пользователем")),
+        )
         result = await planning_permissions.can_use_tool(
             "Bash", {"command": command}, ToolPermissionContext()
         )
@@ -245,7 +265,13 @@ class TestGitReadOptions:
         planning_permissions: _PermissionCallback,
         arguments: str,
         allowed: bool,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        monkeypatch.setattr(
+            _PermissionCallback,
+            "_approve_action",
+            AsyncMock(return_value=PermissionResultDeny(message="Не разрешено пользователем")),
+        )
         repo, marker = git_diff_reader
         command = "git --no-pager --no-optional-locks -c core.fsmonitor=false diff " + arguments
         result = await planning_permissions.can_use_tool(

@@ -29,6 +29,7 @@ from prompts.catalog import PromptTexts, prompt_text
 from services.account_router import RATE_LIMIT
 from services.agent_prompts import load_prompt_texts
 from services.chat_activity import ChatActivityPublisher, activity_secrets
+from services.chat_agent_files import build_chat_file_tools
 from services.chat_followups import ChatFollowups, followup_query, settle_followups
 from services.chat_generation_control import (
     ACTIVE_GENERATION as ACTIVE_GENERATION,
@@ -67,6 +68,7 @@ from services.mcp_config import build_mcp_server_config
 from services.redis_connection import redis_connection
 from services.repository_mcp import repository_mcp_servers
 from services.session_container import SESSION_CLI_PATH
+from services.token_usage import UsageRecorder
 
 logger = get_logger("chat_generation")
 HEARTBEAT_SECONDS = 20
@@ -175,6 +177,21 @@ def output_permission(
     async def can_use_tool(
         tool_name: str, tool_input: dict[str, Any], _context: ToolPermissionContext
     ) -> PermissionResultAllow | PermissionResultDeny:
+        operation = tool_name.lower() + " " + str(tool_input.get("method", "")).lower()
+        if (
+            tool_name.startswith("mcp__")
+            and "slack" in operation
+            and any(
+                verb in operation
+                for verb in ("send", "postmessage", "post_message", "upload", "reply", "publish")
+            )
+        ):
+            return PermissionResultDeny(
+                message=(
+                    "Отправку в Slack выполняет пользователь кнопкой. "
+                    "Подготовьте черновик и внутренние вложения."
+                )
+            )
         if tool_name in {"Read", "Glob", "Grep", "Bash", "write_stdin"} or tool_name.startswith(
             "mcp__"
         ):
@@ -430,6 +447,9 @@ async def _execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> d
                 ]
                 mcp_servers: dict[str, McpServerConfig] = {
                     **http_configs,
+                    "tracker-chat": build_chat_file_tools(
+                        user_id=user.id, chat_id=chat_id, generation_id=generation_id
+                    ),
                     "tracker-knowledge": await build_user_knowledge_tools(
                         db, user=user, sections=knowledge_sections
                     ),
@@ -439,9 +459,18 @@ async def _execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> d
                     for config in http_configs.values()
                     for value in config.get("headers", {}).values()
                 )
-                request = _prompt(prompt, rows, records, texts, discussion=is_discussion)
-                display_request = _prompt(
-                    display_prompt, rows, records, texts, discussion=is_discussion
+                file_instructions = (
+                    "\n\nЧтобы прикрепить файлы к черновику, используй MCP tracker-chat.attach "
+                    "с путями output/… . Самостоятельно в Slack ничего не отправляй. "
+                    "Отправку выполняет пользователь кнопкой."
+                )
+                request = (
+                    _prompt(prompt, rows, records, texts, discussion=is_discussion)
+                    + file_instructions
+                )
+                display_request = (
+                    _prompt(display_prompt, rows, records, texts, discussion=is_discussion)
+                    + file_instructions
                 )
             async with llm_session_token(redis, generation_id) as token:
                 await publish_route(redis, generation_id, route)
@@ -532,9 +561,10 @@ async def _execute_generation(chat_id: uuid.UUID, generation_id: uuid.UUID) -> d
                             client=TrackerSdkClient(options=options),
                             on_rate_limit=rate_limit,
                             on_activity=activity,
+                            on_usage=UsageRecorder(chat_message_id=generation_id),
                             injection_observer=followups,
                             handoff_context=request,
-                            required_mcp_servers=("tracker-knowledge",),
+                            required_mcp_servers=("tracker-knowledge", "tracker-chat"),
                         )
                         await session.connect()
                     if heartbeat.done():

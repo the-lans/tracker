@@ -154,6 +154,7 @@ from services.task_workspace import (
 )
 from services.test_agent import build_test_tools
 from services.test_runs import cancel_task_runs
+from services.token_usage import UsageRecorder
 from services.twg import session_environment
 from tasks.async_runner import run_with_fresh_pool
 from tasks.celery_app import celery_app, wake_task_dispatcher
@@ -1137,6 +1138,7 @@ async def _run_chat(
         publication_guard=make_client.publication_guard,
         on_text_delta=build_output_publisher(redis_client, active_node_context),
         on_activity=ActivityPublisher(redis_client, active_node_context),
+        on_usage=UsageRecorder(active_node_context),
         on_abort=active_node_context.cancel_decision_wait,
         on_rate_limit=lane.router.record_rate_limit,
         router=lane.router,
@@ -1362,8 +1364,10 @@ async def _summarize_parent_in_fork(
         ),
     )
     ensure_history_retention(str(parent_config_dir), days=history_retention_days())
+    summary_context = ActiveNodeContext()
     fork = ClaudeCodeSession(
         client=TrackerSdkClient(options=options, prompt_texts=prompt_texts),
+        on_usage=UsageRecorder(summary_context),
         router=lane.router,
         handoff_context=await handoff_context(db_session, parent),
     )
@@ -1385,6 +1389,7 @@ async def _summarize_parent_in_fork(
             parent=parent,
             claude_session=fork,
             timeout_seconds=(await resolve_execution_settings(db_session)).timeout_seconds,
+            active_node_context=summary_context,
         )
     finally:
         await _disconnect_quietly(fork)
@@ -1655,6 +1660,7 @@ async def _run_claimed_task(
         ),
         on_text_delta=build_output_publisher(redis_client, active_node_context),
         on_activity=ActivityPublisher(redis_client, active_node_context),
+        on_usage=UsageRecorder(active_node_context),
         on_abort=active_node_context.cancel_decision_wait,
         on_rate_limit=lane.router.record_rate_limit,
         router=lane.router,

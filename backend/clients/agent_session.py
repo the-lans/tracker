@@ -21,6 +21,7 @@ from clients.agent_types import (
     InjectionDeliveryPendingError,
     Runtime,
     SessionRef,
+    TurnPayload,
     TurnResult,
 )
 from clients.claude_agent import InjectionRefusedError
@@ -62,6 +63,7 @@ class AgentSession:
         on_activity: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_abort: Callable[[], Awaitable[None]] | None = None,
         on_rate_limit: Callable[[RateLimitInfo], Awaitable[None]] | None = None,
+        on_usage: Callable[[TurnPayload, TurnRoute | None], Awaitable[None]] | None = None,
         router: TurnRouter | None = None,
         injection_observer: InjectionObserver | None = None,
         publication_guard: PublicationGuard | None = None,
@@ -78,6 +80,7 @@ class AgentSession:
 
         self._on_activity = on_activity
         self._callbacks = ClientCallbacks(
+            usage=on_usage,
             text=text_delta if on_text_delta else None,
             activity=activity if on_activity else None,
             abort=on_abort,

@@ -16,10 +16,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import sqlalchemy as sa
+
 from app_logging.config import get_logger
+from db.models.enums import NodeLogStatus, PlanDecisionOption
+from db.models.logs import NodeLog
 from services.access import ensure_llm_account_of_owner
 from services.errors import ValidationError
+from services.redis_connection import redis_connection
 from services.task_categories import assign_task_category
+from services.task_signal import publish_task_signal
 from services.task_status import PRE_LAUNCH_STATUSES, READ_ONLY_STATUSES
 
 if TYPE_CHECKING:
@@ -93,6 +99,23 @@ async def update_task(
         setattr(task, field, value)
     if auto_accept_plan is not None:
         task.auto_accept_plan = auto_accept_plan
+    accepted_plan = None
+    if auto_accept_plan:
+        accepted_plan = await db_session.scalar(
+            sa.update(NodeLog)
+            .where(
+                NodeLog.task_id == task.id,
+                NodeLog.status == NodeLogStatus.AWAITING_DECISION,
+                NodeLog.pending_plan_text.is_not(None),
+                NodeLog.user_input_text.is_(None),
+                NodeLog.pending_options.contains([{"id": PlanDecisionOption.ACCEPT_AUTO.value}]),
+            )
+            .values(user_input_text=PlanDecisionOption.ACCEPT_AUTO.value)
+            .returning(NodeLog.id)
+        )
     await db_session.commit()
+    if accepted_plan is not None:
+        async with redis_connection() as redis:
+            await publish_task_signal(redis, task.id)
     await db_session.refresh(task)
     return task

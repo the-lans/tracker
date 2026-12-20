@@ -27,6 +27,7 @@ from clients.claude_agent import InjectionRefusedError
 from clients.codex_agent import CodexRuntime, CodexRuntimeConfig, codex_failure
 from clients.codex_prompts import expand_command
 from services.agent_metrics import TurnProgress
+from services.codex_token_usage import CodexTokenCounter
 from services.model_request_budget import model_request_budget
 
 if TYPE_CHECKING:
@@ -61,6 +62,8 @@ class CodexClient(AgentClient):
         self._needs_resume = bool(config.resume)
         self._route: TurnRoute | None = None
         self._injections: set[str] = set()
+        self._token_counter = CodexTokenCounter()
+        self._usage_is_fresh = not bool(config.resume)
 
     @property
     def session_ref(self) -> SessionRef | None:
@@ -121,6 +124,8 @@ class CodexClient(AgentClient):
         provider_message: str | None = None
         status = "failed"
         usage: dict[str, Any] | None = None
+        self._token_counter.start(fresh=self._usage_is_fresh)
+        self._usage_is_fresh = False
         responses = 0
         stream_retries = 0
         try:
@@ -231,7 +236,7 @@ class CodexClient(AgentClient):
                         provider_message = None
                 if event.kind == "thread/tokenUsage/updated":
                     responses += 1
-                    usage = data.get("tokenUsage")
+                    usage = self._token_counter.update(data.get("tokenUsage"))
                 if event.kind == "turn/completed":
                     turn = data["turn"]
                     status = turn["status"]
@@ -240,6 +245,10 @@ class CodexClient(AgentClient):
                         provider_message = turn["error"].get("message")
         finally:
             self._running = False
+            if self.callbacks.usage is not None and self.session_ref is not None:
+                await self.callbacks.usage(
+                    TurnPayload(session_id=self.session_ref.encode(), usage=usage), route
+                )
         await self.reconcile_injections(set(self._injections))
         assert self.session_ref is not None
         is_error = status != "completed"
@@ -281,6 +290,10 @@ class CodexClient(AgentClient):
 
     async def compact(self) -> None:
         await self.runtime.compact()
+        if self.callbacks.usage is not None and self.session_ref is not None:
+            await self.callbacks.usage(
+                TurnPayload(session_id=self.session_ref.encode()), self._route
+            )
 
     async def abort_execution(self) -> None:
         if self.callbacks.abort is not None:

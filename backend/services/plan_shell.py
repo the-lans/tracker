@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import shlex
 
-_SED_PRINT = re.compile(r"\d+(?:,\d+)?p\Z")
+_SED_PRINT = re.compile(r"(?:\d+|\$)(?:,(?:\d+|\$))?p\Z")
 _RG_OPTIONS = frozenset(
     {
         "-n",
@@ -29,12 +29,38 @@ _RG_OPTIONS = frozenset(
         "-s",
         "--no-config",
         "-m",
+        "-A",
+        "-B",
+        "-C",
+        "--context",
+        "--after-context",
+        "--before-context",
+        "--count",
+        "-c",
+        "--type",
+        "-t",
+        "--type-not",
+        "--iglob",
+        "--max-depth",
+        "--files-without-match",
+        "--no-heading",
+        "--heading",
+        "--color",
+        "--json",
     }
 )
 
 MAX_SHELL_COMMAND_LENGTH = 16 * 1024
 MAX_SHELL_SEGMENTS = 64
 _SIMPLE_READ_OPTIONS = {
+    "cd": frozenset({"--", "-L", "-P"}),
+    "nl": frozenset({"--", "-b", "-ba", "-bt", "-n", "-w", "-s", "-v"}),
+    "grep": frozenset({"--", "-n", "-r", "-R", "-i", "-E", "-F", "-v", "-l", "-c", "-e"}),
+    "cut": frozenset({"--", "-d", "-f", "-c", "-b", "-s"}),
+    "sort": frozenset({"--", "-n", "-r", "-u", "-h", "-k", "-t"}),
+    "stat": frozenset({"--", "-c", "-f", "-L"}),
+    "du": frozenset({"--", "-h", "-s", "-sh", "-a", "-d"}),
+    "which": frozenset({"-a", "--"}),
     "pwd": frozenset({"-L", "-P"}),
     "cat": frozenset({"--", "-n", "-b", "-s", "-A", "-E", "-T", "-v"}),
     "head": frozenset({"--", "-n", "-c", "-q", "-v", "--lines", "--bytes"}),
@@ -89,11 +115,9 @@ def is_plan_shell_read(command: object) -> bool:
             return False
     except UnicodeEncodeError:
         return False
-    # Запрещаем вычисления и перенаправления до разбора кавычек: лучше отказ,
-    # чем исполнение вложенной команды из якобы безопасного аргумента.
-    if any(char in command for char in "$`<>{}\\\n\r"):
+    if "\x00" in command or "\r" in command:
         return False
-    segments = _split_commands(command)
+    segments = _split_commands(command.strip())
     if segments is None:
         return False
     try:
@@ -117,25 +141,31 @@ def _split_commands(command: str) -> list[str] | None:
         if quote is not None:
             if char == quote:
                 quote = None
+            elif quote == '"' and char in "$`\\":
+                return None
             elif char == "/":
                 word_has_slash = True
         elif char in {"'", '"'}:
             quote = char
             word_started = True
-        elif char.isspace():
-            word_started = False
-            word_has_slash = False
-        elif char == ";" or command[index : index + 2] == "&&":
+        elif char in ";|\n" or command[index : index + 2] == "&&":
             segment = command[start:index].strip()
+            if not segment and char == "\n":
+                start = index + 1
+                index += 1
+                continue
             if not segment or len(segments) >= MAX_SHELL_SEGMENTS - 1:
                 return None
             segments.append(segment)
-            index += 2 if char == "&" else 1
+            index += 2 if command[index : index + 2] in {"&&", "||"} else 1
             start = index
             word_started = False
             word_has_slash = False
             continue
-        elif char in "&|()" or (char == "#" and not word_started):
+        elif char.isspace():
+            word_started = False
+            word_has_slash = False
+        elif char in "&()$`<>{}\\" or (char == "#" and not word_started):
             return None
         elif char in "*?[" and not word_has_slash:
             # Голый glob может раскрыться в опасный флаг вроде --pre.
@@ -166,15 +196,24 @@ def _read_command(tokens: list[str]) -> bool:
         return _git_read(tokens[1:])
     if tokens[0] == "sed":
         return (
-            len(tokens) >= 4
+            len(tokens) >= 3
             and tokens[1] == "-n"
-            and _SED_PRINT.fullmatch(tokens[2]) is not None
+            and all(_SED_PRINT.fullmatch(part.strip()) is not None for part in tokens[2].split(";"))
             and all(not value.startswith("-") for value in tokens[3:])
         )
     if tokens[0] == "rg":
         # Не допускаем --pre: rg умеет запускать внешний обработчик файлов.
         return len(tokens) > 1 and all(
-            not token.startswith("-") or token in _RG_OPTIONS for token in tokens[1:]
+            not token.startswith("-")
+            or token in _RG_OPTIONS
+            or ("=" in token and token.partition("=")[0] in _RG_OPTIONS)
+            for token in tokens[1:]
+        )
+    if tokens[0] == "command":
+        return (
+            len(tokens) >= 3
+            and tokens[1] == "-v"
+            and all(not token.startswith("-") for token in tokens[2:])
         )
     return False
 

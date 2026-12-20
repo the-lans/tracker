@@ -18,12 +18,15 @@ import asyncio
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import sqlalchemy as sa
 
 from app_logging.config import get_logger
+from services.backup.dump_filter import CopyFilter, retention_rules
+from services.backup.retention import RetentionPlan, load_retention
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import URL
@@ -33,6 +36,7 @@ logger = get_logger("backup_dump")
 
 DUMP_ATTEMPTS = 3
 DUMP_RETRY_DELAY_SECONDS = 30.0
+DUMP_CHUNK_BYTES = 1024**2
 _PG_DUMP_ARGS = ("--format=plain", "--no-privileges")
 _DEFAULT_PG_PORT = 5432
 
@@ -54,6 +58,8 @@ DumpCommandFactory = Callable[[str], DumpCommand]
 @dataclass(frozen=True, slots=True)
 class DumpResult:
     path: Path
+    retention: RetentionPlan
+    filtered_rows: dict[str, int]
     alembic_version: str | None
     table_counts: dict[str, int]
     database: str
@@ -110,52 +116,92 @@ async def _snapshot_state(connection: AsyncConnection) -> tuple[str, str | None,
     return str(snapshot), version, counts
 
 
-async def _run_pg_dump(command: DumpCommand, target: Path) -> None:
-    """`pg_dump | gzip > target` без промежуточного несжатого файла."""
-    read_fd, write_fd = os.pipe()
+async def _run_pg_dump(command: DumpCommand, target: Path, filtering: CopyFilter) -> dict[str, int]:
+    """
+    pg_dump → отбор COPY по тому же снимку → gzip, без открытого дампа.
+    """
+    processes: list[asyncio.subprocess.Process] = []
+    error_reader: asyncio.Task[bytes] | None = None
     try:
         with target.open("wb") as output:
-            gzip_process = await asyncio.create_subprocess_exec(
+            compression = await asyncio.create_subprocess_exec(
                 "gzip",
+                "-9",
                 "-c",
-                stdin=read_fd,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=output,
             )
-            dump_process = await asyncio.create_subprocess_exec(
+            processes.append(compression)
+            dumping = await asyncio.create_subprocess_exec(
                 *command.argv,
-                stdout=write_fd,
+                stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=command.env,
             )
-            os.close(write_fd)
-            write_fd = -1
-            os.close(read_fd)
-            read_fd = -1
-            _, stderr = await dump_process.communicate()
-            await gzip_process.wait()
+            processes.append(dumping)
+            assert dumping.stdout is not None and dumping.stderr is not None
+            assert compression.stdin is not None
+            error_reader = asyncio.create_task(dumping.stderr.read())
+            pending = b""
+            while chunk := await dumping.stdout.read(DUMP_CHUNK_BYTES):
+                pending += chunk
+                end = pending.rfind(b"\n")
+                if end < 0:
+                    continue
+                block, pending = pending[:end], pending[end + 1 :]
+                selected = b"".join(filtering.line(line + b"\n") for line in block.split(b"\n"))
+                compression.stdin.write(selected)
+                await compression.stdin.drain()
+            if pending:
+                compression.stdin.write(filtering.line(pending))
+                await compression.stdin.drain()
+            compression.stdin.close()
+            stderr = await error_reader
+            await dumping.wait()
+            await compression.wait()
+            if dumping.returncode != 0:
+                raise DumpError(
+                    f"pg_dump завершился с кодом {dumping.returncode}: {stderr.decode()}"
+                )
+            if compression.returncode != 0:
+                raise DumpError(f"gzip завершился с кодом {compression.returncode}")
+            if filtering.table is not None:
+                raise DumpError("Оборванная секция COPY в дампе")
     finally:
-        for fd in (read_fd, write_fd):
-            if fd >= 0:
-                os.close(fd)
-    if dump_process.returncode != 0:
-        raise DumpError(f"pg_dump завершился с кодом {dump_process.returncode}: {stderr.decode()}")
-    if gzip_process.returncode != 0:
-        raise DumpError(f"gzip завершился с кодом {gzip_process.returncode}")
+        for process in processes:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        if error_reader is not None and not error_reader.done():
+            error_reader.cancel()
+            await asyncio.gather(error_reader, return_exceptions=True)
+    return dict(filtering.skipped)
 
 
 async def _dump_once(
     engine: AsyncEngine,
     target: Path,
     command_factory: DumpCommandFactory,
+    as_of: datetime,
 ) -> DumpResult:
     async with engine.connect() as connection:
         connection = await connection.execution_options(isolation_level="REPEATABLE READ")
         async with connection.begin():
             snapshot, version, counts = await _snapshot_state(connection)
             # Снимок жив, пока открыта эта транзакция.
-            await _run_pg_dump(command_factory(snapshot), target)
+            retention = await load_retention(connection, as_of)
+            rules = await retention_rules(connection, retention)
+            filtered = await _run_pg_dump(
+                command_factory(snapshot), target, CopyFilter(rules, retention.redactions)
+            )
+            for table, count in filtered.items():
+                counts[table] -= count
+            for table, count in retention.count_adjustments.items():
+                counts[table] += count
     return DumpResult(
         path=target,
+        retention=retention,
+        filtered_rows=filtered,
         alembic_version=version,
         table_counts=counts,
         database=engine.url.database or "",
@@ -170,11 +216,13 @@ async def dump_database(
     command_factory: DumpCommandFactory,
     attempts: int = DUMP_ATTEMPTS,
     retry_delay_seconds: float = DUMP_RETRY_DELAY_SECONDS,
+    as_of: datetime | None = None,
 ) -> DumpResult:
     """Снимает дамп с повторами: обрыв соединения с БД не срывает бэкап."""
+    as_of = as_of or datetime.now(UTC)
     for attempt in range(1, attempts + 1):
         try:
-            result = await _dump_once(engine, target, command_factory)
+            result = await _dump_once(engine, target, command_factory, as_of)
         except (DumpError, OSError, sa.exc.DBAPIError) as exc:
             target.unlink(missing_ok=True)
             if attempt == attempts:

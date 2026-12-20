@@ -1,0 +1,35 @@
+{
+  "version": "2026-12-20-standard",
+  "currency": "USD",
+  "unit": "per_million_tokens",
+  "sources": [
+    "https://platform.claude.com/docs/en/about-claude/pricing",
+    "https://developers.openai.com/api/docs/pricing",
+    "https://developers.openai.com/api/docs/models/gpt-5.3-codex",
+    "https://developers.openai.com/api/docs/models/gpt-5.4",
+    "https://developers.openai.com/api/docs/models/gpt-5.1-codex-max"
+  ],
+  "models": {
+    "claude-opus-4-1": [15, 75, 1.5, 18.75],
+    "claude-opus-4-5": [5, 25, 0.5, 6.25],
+    "claude-opus-4-6": [5, 25, 0.5, 6.25],
+    "claude-opus-4-7": [5, 25, 0.5, 6.25],
+    "claude-opus-4-8": [5, 25, 0.5, 6.25],
+    "claude-opus-5": [5, 25, 0.5, 6.25],
+    "claude-opus-5-5": [4, 20, 0.2, 5],
+    "claude-sonnet-4-5": [3, 15, 0.3, 3.75],
+    "claude-sonnet-4-6": [3, 15, 0.3, 3.75],
+    "claude-sonnet-5": [2, 10, 0.2, 2.5],
+    "claude-sonnet-5-5": [2, 10, 0.1, 2.5],
+    "claude-haiku-4-5": [1, 5, 0.1, 1.25],
+    "gpt-5.1-codex-max": [1.25, 10, 0.125, 0],
+    "gpt-5.2": [1.75, 14, 0.175, 0],
+    "gpt-5.2-codex": [1.75, 14, 0.175, 0],
+    "gpt-5.3-codex": [1.75, 14, 0.175, 0],
+    "gpt-5.4": [2.5, 15, 0.25, 0],
+    "gpt-6.3-astra": [8, 40, 0.4, 10],
+    "gpt-6.2-sol": [2, 10, 0.1, 2.5],
+    "gpt-6.1-terra": [1, 5, 0.05, 1.25],
+    "gpt-6-luna": [0.1, 0.5, 0.01, 0.125]
+  }
+}

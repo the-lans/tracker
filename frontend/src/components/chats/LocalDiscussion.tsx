@@ -6,8 +6,11 @@ import { Badge } from "@/components/ui/badge";
 import { MessageTime } from "@/components/common/feedback/MessageTime";
 import { MessageBubble } from "@/components/common/feedback/MessageBubble";
 import { ConversationOutputSheet, type OutputSection } from "@/components/common/dialogs/ConversationOutputSheet";
+import { TokenUsageDetails } from "@/components/common/feedback/TokenUsage";
+import type { TokenUsageSummary } from "@/lib/tokenUsage";
 
 export interface DiscussionMessage {
+  token_usage?: TokenUsageSummary | null;
   parent_generation_id?: string | null; id: string; created_at?: string; author: string; content: string; local_prompt?: string | null;
   local_status?: string | null; local_error?: string | null; rendered_prompt?: string | null;
 }
@@ -27,7 +30,7 @@ export function LocalDiscussion({ chatId, message, followups = [], onRetry, retr
         onClick={() => setOpen(true)}><Maximize2 className="size-3" /> Полный вывод</button>
     </div>
     <MessageBubble role="user" text={message.local_prompt ?? ""} caption={<span className="flex flex-wrap items-center gap-2">{message.author}<MessageTime value={message.created_at} /></span>} />
-    {message.content && hasFollowupAnswers && <MessageBubble role="llm" text={message.content} />}
+    {message.content && hasFollowupAnswers && <MessageBubble role="llm" text={message.content} tokenUsage={message.token_usage ?? null} />}
     {followups.map(item => <LocalDiscussion key={item.id} message={item} />)}
     {message.parent_generation_id && ["queued", "injecting", "injected", "running"].includes(message.local_status ?? "") && !message.content && !message.local_error && <p role="status" className="text-small text-text-3">
       {message.local_status === "injected" ? "Передано модели в текущий поток" : message.local_status === "injecting" ? "Проверяем доставку модели…" : message.local_status === "running" ? "Выполняется в текущем потоке…" : message.local_status === "queued" ? "В очереди текущего потока" : null}
@@ -36,7 +39,7 @@ export function LocalDiscussion({ chatId, message, followups = [], onRetry, retr
     {pending && !message.parent_generation_id && <MessageBubble role="llm" text="" thinking
       caption={message.local_status === "stopping" ? "Останавливаем генерацию…" : message.local_status === "awaiting_limit" ? "Ожидание лимита" : undefined} />}
     {message.local_status === "stopped" && <p role="status" className="text-small text-text-3">Генерация остановлена пользователем</p>}
-    {message.content && !hasFollowupAnswers && <MessageBubble role="llm" text={message.content} />}
+    {message.content && !hasFollowupAnswers && <MessageBubble role="llm" text={message.content} tokenUsage={message.token_usage ?? null} />}
     {message.local_error && <MessageBubble role="llm" text={message.local_error} danger />}
     {["failed", "stopped"].includes(message.local_status ?? "") && message.local_prompt?.trim() && onRetry && <div>
       <Button size="compact" variant="secondary" disabled={retryDisabled} onClick={onRetry}>
@@ -44,6 +47,7 @@ export function LocalDiscussion({ chatId, message, followups = [], onRetry, retr
       </Button>
     </div>}
     <ConversationOutputSheet sections={sections} title="Локальное обсуждение" filename={`chat-discussion-${message.id}.md`}
+      metadata={<div className="mt-3"><TokenUsageDetails usage={message.token_usage} /></div>}
       open={open} onOpenChange={setOpen}>{chatId && open && <ChatActivity chatId={chatId} generationId={message.id} active={pending} history />}</ConversationOutputSheet>
   </div>;
 }

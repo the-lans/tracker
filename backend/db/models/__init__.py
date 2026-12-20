@@ -43,10 +43,12 @@ from db.models.session_events import TaskSessionEvent
 from db.models.settings import SystemSettings
 from db.models.tasks import Task, TaskParentSummary, TaskRepository
 from db.models.test_runs import TestRun
+from db.models.token_usage import TokenUsageEvent
 from db.models.twg import TwgConnection
 from db.models.users import AllowedEmail, User
 
 __all__ = [
+    "TokenUsageEvent",
     "DockerImageState",
     "ChatActivityEvent",
     "ChatActivityJournal",

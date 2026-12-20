@@ -20,6 +20,8 @@ logger = get_logger("slack_client")
 SLACK_API = "https://slack.com/api/"
 TIMEOUT_SECONDS = 20.0
 MAX_FILE_BYTES = 100 * 1024 * 1024
+FILE_RECEIPT_ATTEMPTS = 4
+FILE_RECEIPT_DELAY_SECONDS = 0.25
 _TRANSIENT_ERROR_CODES = frozenset({"fatal_error", "internal_error", "request_timeout"})
 
 
@@ -69,14 +71,20 @@ class SlackClient:
         self._conversations: dict[str, dict[str, Any]] = {}
 
     async def call(
-        self, method: str, data: Mapping[str, Any], *, sending: bool = False
+        self,
+        method: str,
+        data: Mapping[str, Any],
+        *,
+        sending: bool = False,
+        form_post: bool = False,
     ) -> dict[str, Any]:
         for attempt in range(3):
             try:
-                if sending:
+                if sending or form_post:
                     response = await self._client.post(
                         f"{SLACK_API}{method}",
-                        json=dict(data),
+                        data=dict(data) if form_post else None,
+                        json=None if form_post else dict(data),
                         headers={"Authorization": f"Bearer {self._token}"},
                         follow_redirects=False,
                     )
@@ -347,6 +355,66 @@ class SlackClient:
         if not isinstance(result.get("ts"), str) or not isinstance(result.get("channel"), str):
             raise SlackSendUncertain()
         return result
+
+    async def send_files(
+        self, *, channel: str, text: str, thread_ts: str | None, files: list[tuple[str, bytes]]
+    ) -> dict[str, Any]:
+        if self._scopes is not None and "files:write" not in self._scopes:
+            raise SlackError("для файлов нужно разрешение files:write; переподключите Slack")
+        uploaded: list[dict[str, str]] = []
+        for name, content in files:
+            prepared = await self.call(
+                "files.getUploadURLExternal",
+                {"filename": name, "length": len(content)},
+                form_post=True,
+            )
+            url, identifier = prepared.get("upload_url"), prepared.get("file_id")
+            if (
+                not isinstance(url, str)
+                or not _slack_file_url(url)
+                or not isinstance(identifier, str)
+            ):
+                raise SlackError("некорректный адрес загрузки файла")
+            try:
+                response = await self._client.post(
+                    url,
+                    content=content,
+                    headers={"Content-Type": "application/octet-stream"},
+                    follow_redirects=False,
+                )
+            except httpx.TransportError as exc:
+                raise SlackError("не удалось загрузить файл", transient=True) from exc
+            if response.status_code != 200:
+                raise SlackError(f"не удалось загрузить файл (HTTP {response.status_code})")
+            uploaded.append({"id": identifier, "title": name})
+        payload: dict[str, Any] = {
+            "files": uploaded,
+            "channel_id": channel,
+            "initial_comment": text,
+        }
+        if thread_ts:
+            payload["thread_ts"] = thread_ts
+        result = await self.call("files.completeUploadExternal", payload, sending=True)
+        # После публикации отсутствие квитанции означает неизвестный результат,
+        # а не разрешение повторить отправку.
+        try:
+            candidates = result.get("files") or []
+            for attempt in range(FILE_RECEIPT_ATTEMPTS):
+                for file in candidates:
+                    shares = file.get("shares") or {}
+                    for group in ("public", "private"):
+                        for share in (shares.get(group) or {}).get(channel, []):
+                            ts = share.get("ts")
+                            if isinstance(ts, str) and ts.replace(".", "", 1).isdigit():
+                                return {"ts": ts, "channel": channel, "files": uploaded}
+                if attempt + 1 == FILE_RECEIPT_ATTEMPTS:
+                    break
+                info = await self.call("files.info", {"file": uploaded[0]["id"]})
+                candidates = [info.get("file") or {}]
+                await asyncio.sleep(FILE_RECEIPT_DELAY_SECONDS * (attempt + 1))
+        except (SlackError, TypeError, AttributeError) as exc:
+            raise SlackSendUncertain() from exc
+        raise SlackSendUncertain()
 
     async def download(self, url: str, *, max_bytes: int = MAX_FILE_BYTES) -> bytes:
         """Не отправляет токен на внешние хосты и не следует перенаправлениям."""

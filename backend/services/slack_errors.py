@@ -41,6 +41,7 @@ EXPECTED_SCOPES = frozenset(
         "mpim:read",
         "search:read",
         "files:read",
+        "files:write",
         "chat:write",
     }
 )
