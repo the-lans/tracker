@@ -36,8 +36,8 @@ ENV PATH="/usr/local/go/bin:${PATH}" GOPATH=/tmp/go GOCACHE=/tmp/go-cache
 
 # CLI — тот, что встроен в claude-agent-sdk той же версии, что у воркера
 # (backend/pyproject.toml; совпадение проверяет tests/test_session_container.py).
-ARG CLAUDE_AGENT_SDK_VERSION=0.2.190
-ARG CODEX_SDK_VERSION=0.175.0
+ARG CLAUDE_AGENT_SDK_VERSION=0.2.198
+ARG CODEX_SDK_VERSION=0.178.0
 RUN pip install --no-cache-dir "PyYAML==6.0.3" "claude-agent-sdk==${CLAUDE_AGENT_SDK_VERSION}" \
     && ln -s "$(python -c 'import claude_agent_sdk, pathlib; print(pathlib.Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude")')" /usr/local/bin/claude
 
