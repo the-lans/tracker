@@ -41,8 +41,8 @@ dependabot не трогает — после слияния таких PR та�
 вручную. Версию `claude-agent-sdk` в `ARG CLAUDE_AGENT_SDK_VERSION`
 образа `runners/tracker-session/Dockerfile` dependabot тоже не меняет —
 её поднимают в том же PR; то же правило применяется к `openai-codex` и
-`ARG CODEX_SDK_VERSION` (CLI сессии должен совпадать с SDK воркера,
-`test_session_image_cli_matches_worker_sdk`). Несовместимые обновления исключены через `ignore` в
+`ARG CODEX_SDK_VERSION` в Dockerfile. CLI сессии и SDK воркера обновляются
+согласованно; совместимость проверяют рабочие сценарии. Несовместимые обновления исключены через `ignore` в
 `dependabot.yml` (TypeScript ≥ 6.1, `@vitejs/plugin-react` 6.1.2, смена
 minor/major Python в Docker, нечётные не-LTS версии Node). Ручная сверка: `pip index versions <pkg>` (в
 `.venv`) / `npm view <pkg> version`; перед приёмом мажорного апдейта — `pip
@@ -587,6 +587,11 @@ docker build -t tracker-runner-python:latest runners/tracker-runner-python/
 docker build -t tracker-runner-bash:latest runners/tracker-runner-bash/
 docker build -t tracker-session:latest runners/tracker-session/
 ```
+Тесты проверяют пользовательское поведение и рабочие сценарии библиотек,
+а не закреплённые версии или приватные сигнатуры. Параметры стороннего API
+проверяются через результат рабочего сценария, а не сами по себе. Согласованность зависимостей
+проверяется штатным resolver и `pip check`; проверки данных, безопасности и
+протоколов остаются обязательными.
 
 ### Линт
 ```bash

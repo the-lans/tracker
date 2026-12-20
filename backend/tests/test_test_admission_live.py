@@ -14,10 +14,12 @@ from typing import Any
 
 import pytest
 
+from services import disk_monitor
 from services import test_admission as admission
 from services import test_service_pool as pool
 from services.test_resources import MIB
 from services.test_runs import docker_command
+from tests.disk_support import sample
 
 pytestmark = [
     pytest.mark.skipif(
@@ -31,6 +33,9 @@ class TestLiveAdmission:
     async def test_competing_requests(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Здесь проверяются реальные резервы памяти и передача слотов.
+        # Достаточный диск — предусловие; отказы по диску проверяются отдельно.
+        monkeypatch.setattr(disk_monitor, "sample_filesystems", lambda: ([sample(30)], []))
         monkeypatch.setattr(pool, "resolve_repos_root", lambda: tmp_path)
         monkeypatch.setenv("TRACKER_TEST_POOL_NAME", "tracker-admission-" + uuid.uuid4().hex[:8])
         image = os.environ.get("TRACKER_TEST_RUN_IMAGE", "tracker-runner-python:latest")

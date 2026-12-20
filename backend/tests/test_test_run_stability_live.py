@@ -346,7 +346,10 @@ class TestLiveTestRuns:
         row = await live_run.wait(identity)
         if check == "diagnostics_timeout":
             assert await live_run.launch(check, key) == identity
-        assert row["status"] == expected, row
+        assert row["status"] == expected, (
+            f"{row.get('error') or 'статус не совпал'}; последние логи: "
+            f"{str(row.get('logs') or '')[-2000:]}"
+        )
         assert row["execution_result"]["phase"] == "done"
         assert row["logs"].count("RUN-COMMAND") == 1
         assert len(row["report_files"]) == 1
