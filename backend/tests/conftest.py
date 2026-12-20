@@ -108,7 +108,6 @@ def postgres_container() -> Iterator[None]:
             ],
             cwd=REPO_ROOT,
             check=True,
-            capture_output=True,
         )
         for _ in range(60):
             if _port_open(_TEST_PG_PORT):
@@ -174,7 +173,6 @@ def redis_container() -> Iterator[None]:
             ],
             cwd=REPO_ROOT,
             check=True,
-            capture_output=True,
             env={**os.environ, "REDIS_PASSWORD": _TEST_REDIS_PASSWORD},
         )
         # Порт публикует docker-proxy раньше, чем Redis начинает принимать
