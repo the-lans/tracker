@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import os
 import signal
+import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator
@@ -40,6 +42,22 @@ pytestmark = [
     pytest.mark.usefixtures("isolated_disk_roots"),
 ]
 BACKEND = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def live_subnet() -> str:
+    identifiers = subprocess.check_output(["docker", "network", "ls", "-q"], text=True).split()
+    networks = json.loads(subprocess.check_output(["docker", "network", "inspect", *identifiers]))
+    used = [
+        ipaddress.ip_network(entry["Subnet"])
+        for network in networks
+        for entry in ((network.get("IPAM") or {}).get("Config") or [])
+        if entry.get("Subnet")
+    ]
+    for candidate in ipaddress.ip_network("198.18.0.0/15").subnets(new_prefix=28):
+        if not any(candidate.overlaps(existing) for existing in used if existing.version == 4):
+            return str(candidate)
+    raise RuntimeError("Нет отдельной подсети для сквозного теста")
 
 
 @dataclass
@@ -121,11 +139,13 @@ async def live_sessions(scratch_database: str) -> AsyncIterator[async_sessionmak
 
 @pytest.fixture
 async def live_run(
+    *,
     scratch_database: str,
     redis_container: None,
     live_sessions: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    live_subnet: str,
 ) -> AsyncIterator[LiveRun]:
     sessions = live_sessions
     root = tmp_path / "repos"
@@ -142,6 +162,7 @@ async def live_run(
         "CLAUDE_SESSIONS_ROOT": str(tmp_path / "sessions"),
         "TRACKER_STABILITY_QUEUE": queue,
         "TRACKER_TEST_POOL_NAME": queue,
+        "TRACKER_STABILITY_SUBNET": live_subnet,
     }
     image = os.environ.get("TRACKER_TEST_RUN_IMAGE", "python:3.12-slim")
     commands = {
@@ -274,6 +295,36 @@ async def live_run(
 
 
 class TestLiveTestRuns:
+    async def test_full_local_without_test_only(
+        self, live_run: LiveRun, live_sessions: async_sessionmaker[AsyncSession]
+    ) -> None:
+        async with live_sessions() as db:
+            repository = await db.get(Repository, uuid.UUID(live_run.repository_id))
+            assert repository is not None
+            profile = dict(repository.test_profile or {})
+            profile["full_runner"] = "local"
+            profile["commands"] = {
+                **profile["commands"],
+                "unit": "printf FULL-UNIT",
+                "lint": "printf FULL-LINT",
+            }
+            repository.test_profile = profile
+            await db.commit()
+        response = await live_run.client.post(
+            f"/tasks/{live_run.task_id}/test-runs",
+            json={
+                "repository_id": live_run.repository_id,
+                "scope": "full",
+                "check": "unit_lint",
+            },
+        )
+        assert response.status_code == 201, response.text
+        row = await live_run.wait(response.json()["id"])
+        assert row["provider"] == "tracker" and row["status"] == "passed", row
+        assert "FULL-UNIT" in row["logs"] and "FULL-LINT" in row["logs"]
+        assert row["cleanup_status"] == "done"
+        assert "TEST_ONLY" in row["remote"]["fallback_reason"]
+
     @pytest.mark.parametrize(
         "check,expected",
         [
@@ -306,6 +357,45 @@ class TestLiveTestRuns:
         # После освобождения допуска следующий короткий прогон действительно стартует.
         follow = await live_run.wait(await live_run.launch("success"))
         assert follow["status"] == "passed"
+
+    async def test_container_environment(
+        self,
+        live_run: LiveRun,
+        live_sessions: async_sessionmaker[AsyncSession],
+    ) -> None:
+        source = live_run.root / live_run.task_code / "checks"
+        tools = source / "probe-bin"
+        tools.mkdir()
+        probe = tools / "tracker-env-probe"
+        probe.write_text(
+            "#!/bin/sh\nset -eu\n"
+            '[ "$TRACKER_ENV_PROBE" = "preserved" ]\n'
+            '[ "$PWD" = "/app" ]\n'
+            'printf "%s\\n" "IMAGE-PATH-PRESERVED"\n'
+            'printf "<testsuite/>" > report.xml\n'
+        )
+        probe.chmod(0o755)
+        manifest_path = source / "compose.yml"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["services"]["app"]["environment"] = {
+            "PATH": "/app/probe-bin:/usr/local/bin:/usr/bin:/bin",
+            "TRACKER_ENV_PROBE": "preserved",
+        }
+        manifest_path.write_text(json.dumps(manifest))
+        async with live_sessions() as db:
+            repository = await db.get(Repository, uuid.UUID(live_run.repository_id))
+            assert repository is not None
+            profile = Profile.model_validate(repository.test_profile)
+            profile.commands["environment"] = "tracker-env-probe"
+            repository.test_profile = profile.model_dump()
+            await db.commit()
+
+        row = await live_run.wait(await live_run.launch("environment"))
+        assert row["status"] == "passed", row
+        assert row["exit_code"] == 0
+        assert "IMAGE-PATH-PRESERVED" in row["logs"]
+        assert row["cleanup_status"] == "done"
+        assert len(row["report_files"]) == 1
 
     async def test_stop_running_and_queued(self, live_run: LiveRun) -> None:
         active = await live_run.launch("cancel")

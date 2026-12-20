@@ -21,6 +21,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app_logging.config import get_logger
 from db.models.enums import TaskStatus
@@ -194,6 +195,7 @@ BUILD_FIELDS = frozenset(
 logger = get_logger("test_runs")
 
 ACTIVE_STATUSES = ACTIVE_RUN_STATUSES
+LOCAL_FAILURE_STATUSES = ("failed", "ci_error", "check_error")
 MAX_LOG_BYTES = 1_000_000
 RUN_DIRECTORY = ".tracker-test-runs"
 STALE_SECONDS = 120
@@ -2230,7 +2232,7 @@ async def _execute_owned_attempt(
                     "-T",
                     run.profile["service"],
                     "sh",
-                    "-lc",
+                    "-c",
                     command,
                 )
             )
@@ -2622,14 +2624,23 @@ async def recover_runs() -> None:
 async def cancel_task_runs(db: AsyncSession, task_id: uuid.UUID) -> None:
     from services.test_dispatch import dispatch_test
 
+    # Локальная ошибка ещё может ожидать очистку или переключение исполнителя.
+    # Отмена запрещает продолжение, сохраняя исходный результат проверки.
     changed = await db.execute(
         sa.update(TestRun)
         .where(
             TestRun.task_id == task_id,
-            TestRun.status.in_(ACTIVE_STATUSES),
+            sa.or_(
+                TestRun.status.in_(ACTIVE_STATUSES),
+                sa.and_(
+                    TestRun.provider == "tracker",
+                    TestRun.status.in_(LOCAL_FAILURE_STATUSES),
+                ),
+            ),
         )
         .values(cancel_requested=True)
         .returning(TestRun)
+        .options(load_only(TestRun.id, TestRun.provider, TestRun.status))
     )
     waiting = [
         run
@@ -2675,10 +2686,32 @@ async def execute_node_check(
                 "done",
                 "failed",
             ):
+                from services.test_executor_fallback import fallback_to_gitlab, reverse_target
+
+                if reverse_target(current):
+                    await fallback_to_gitlab(current.id)
+                    await asyncio.sleep(POLL_SECONDS)
+                    continue
                 success = current.status == "passed" and current.cleanup_status == "done"
+                notice = (current.remote or {}).get("fallback_reason")
+                direction = (
+                    "локально → GitLab TEST_ONLY"
+                    if current.provider == "gitlab"
+                    else "GitLab → локально"
+                )
+                prefix = (
+                    f"Переключение {direction}"
+                    if (current.remote or {}).get("executor_switches")
+                    else "Полный локальный прогон"
+                )
+                output = (
+                    f"{prefix}. Причина: {notice}\n\n{current.logs}" if notice else current.logs
+                )
+                if warning := (current.remote or {}).get("fallback_warning"):
+                    output += f"\n\n{warning}"
                 return (
                     success,
-                    current.logs,
+                    output,
                     current.exit_code,
                     current.error or current.cleanup_error,
                 )

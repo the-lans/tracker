@@ -14,19 +14,27 @@ import re
 import shutil
 import subprocess
 import tarfile
-from collections.abc import Callable
+import uuid
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 import pytest
+import sqlalchemy as sa
+from asyncpg.exceptions import RaiseError  # type: ignore[import-untyped]
 
 from db.models.enums import TaskStatus
 from services.backup.bundle import AFTER_RESTORE_SQL_NAME
 from services.backup.components import COMPONENTS
 from services.backup.verify import SFTP_DB_ROLE_SQL
+from services.gitlab_test_runs import create_gitlab_run
+from services.local_full_checks import local_profile
 from services.maintenance import MAINTENANCE_KEY
 from services.periodic_tasks import NIGHT_DISPATCH_TASK
 from services.task_status import SESSION_ACTIVE_STATUSES
+from services.test_profile_types import TestExecutionProfile as ExecutionProfile
+from services.test_profile_types import TestProfile as Profile
 from services.test_runs import COMPOSE_RENDER_IMAGE
 from tasks.celery_app import DISPATCH_READY_TASKS
 from tasks.periodic import (
@@ -39,10 +47,11 @@ from tasks.periodic import (
 )
 
 if TYPE_CHECKING:
-    pass
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 
 _INSTALL_SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "install.sh"
+_LEGACY_PROFILE_SCRIPT = Path(__file__).parent / "fixtures" / "legacy_test_profile_rollback.sh"
 _CLEANUP_SCRIPT = _INSTALL_SCRIPT.with_name("cleanup.sh")
 _SYSTEMD_UNITS = _INSTALL_SCRIPT.with_name("systemd")
 # Системные утилиты, которые нужны скрипту и заглушкам. PATH теста состоит
@@ -141,6 +150,24 @@ _GIT_STUB = f"""#!/bin/sh
 echo "git $*" >> "$STUB_LOG"
 case "$*" in
   *"rev-parse --verify"*) echo "{_TARGET_SHA}" ;;
+  *"grep -q full_runner"*)
+    case "$*" in
+      *" HEAD "*) ;;
+      *) [ -f "$STUB_DIR/pre-full-runner" ] && exit 1 ;;
+    esac ;;
+  *"grep -q local_commands"*)
+    case "$*" in
+      *" HEAD "*) ;;
+      *)
+        if [ -f "$STUB_DIR/pre-full-runner" ] || [ -f "$STUB_DIR/pre-local-commands" ]; then
+          exit 1
+        fi ;;
+    esac ;;
+  *"grep -q local_runner"*)
+    case "$*" in
+      *" HEAD "*) ;;
+      *) [ -f "$STUB_DIR/pre-local-runner" ] && exit 1 ;;
+    esac ;;
   *"grep -q failure_exit_codes"*) [ -f "$STUB_DIR/pre-exit-code-contract" ] && exit 1 ;;
   *"rev-parse HEAD"*) cat "$STUB_DIR/git-head" 2>/dev/null || echo "{_PREVIOUS_SHA}" ;;
   *"merge-base --is-ancestor"*) [ -f "$STUB_DIR/not-ancestor" ] && exit 1 ;;
@@ -1182,6 +1209,23 @@ class TestUpdate:
         )
         assert deleted is not supported
 
+    def test_refusal_prevents_new_services(self, stubs: Path, install_dir: Path) -> None:
+        docker = stubs / "docker"
+        code = docker.read_text()
+        marker = 'echo "docker $*" >> "$STUB_LOG"'
+        assert marker in code
+        code = code.replace(
+            marker,
+            marker + '\ncase "$*" in *"Автоматическое восстановление"*) '
+            'echo "Автоматическое восстановление остановлено" >&2; exit 1 ;; esac',
+            1,
+        )
+        docker.write_text(code)
+        result = _update(stubs, install_dir)
+        assert result.returncode != 0
+        assert "Автоматическое восстановление" in result.stderr
+        assert not any("up -d cliproxy llm-gateway backend" in call for call in _calls(stubs))
+
 
 # Чистка диска `deploy/cleanup.sh` после обновления и по таймеру (разделы 20.6, 17).
 _CLEANUP_DOCKER_CALLS = (
@@ -1750,3 +1794,477 @@ class TestDiskCleanupSharedLock:
             )
         assert result.returncode == 0
         assert bool(_prune_calls(stubs)) is not held
+
+
+class TestProfileRollback:
+    @pytest.fixture(autouse=True)
+    async def _isolate_backups(self, db_session: AsyncSession) -> AsyncIterator[None]:
+        cleanup = sa.text(
+            "DROP TABLE IF EXISTS deploy_full_test_profile_backups, deploy_test_profile_backups",
+        )
+        await db_session.execute(cleanup)
+        await db_session.commit()
+        try:
+            yield
+        finally:
+            await db_session.rollback()
+            await db_session.execute(cleanup)
+            await db_session.commit()
+
+    async def _execute_sql(
+        self,
+        *,
+        env: SimpleNamespace,
+        stubs: Path,
+        install_dir: Path,
+        command: str,
+        script: Path = _INSTALL_SCRIPT,
+    ) -> None:
+        result = _run_bash(
+            f'source "{script}" && {command}',
+            stubs=stubs,
+            install_dir=install_dir,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        connection = await env.db.connection()
+        raw = await connection.get_raw_connection()
+        await raw.driver_connection.execute((stubs / "query.sql").read_text())
+
+    async def _assert_safe_refusal(
+        self,
+        *,
+        env: SimpleNamespace,
+        stubs: Path,
+        install_dir: Path,
+    ) -> None:
+        async def snapshot() -> tuple[list[Any], list[Any], dict[str, list[Any]]]:
+            repository = (
+                await env.db.execute(
+                    sa.text(
+                        "SELECT id, test_profile FROM repositories ORDER BY id",
+                    )
+                )
+            ).all()
+            runs = (
+                await env.db.execute(
+                    sa.text(
+                        "SELECT id, profile FROM test_runs ORDER BY id",
+                    )
+                )
+            ).all()
+            backups: dict[str, list[Any]] = {}
+            for table in ("deploy_full_test_profile_backups", "deploy_test_profile_backups"):
+                exists = await env.db.scalar(sa.text("SELECT to_regclass(:name)"), {"name": table})
+                if exists:
+                    backups[table] = (
+                        await env.db.execute(
+                            sa.text(f"SELECT * FROM {table} ORDER BY 1, 2"),
+                        )
+                    ).all()
+            return repository, runs, backups
+
+        before = await snapshot()
+        for _ in range(2):
+            with pytest.raises(RaiseError, match="Автоматическое восстановление") as error:
+                async with env.db.begin_nested():
+                    await self._execute_sql(
+                        env=env,
+                        stubs=stubs,
+                        install_dir=install_dir,
+                        command="step_restore_test_profiles",
+                    )
+            assert "резервные копии сохранены" in str(error.value)
+            assert error.value.hint and "повторите обновление" in error.value.hint
+            assert await snapshot() == before
+
+    @pytest.mark.parametrize(
+        "legacy_fields",
+        [
+            (),
+            ("local_runner",),
+            ("failure_exit_codes",),
+            ("local_runner", "failure_exit_codes"),
+        ],
+    )
+    @pytest.mark.parametrize("edited", [False, True])
+    @pytest.mark.parametrize("session_runner", [False, True])
+    async def test_preserves_profiles(
+        self,
+        *,
+        stubs: Path,
+        install_dir: Path,
+        gitlab_environment: SimpleNamespace,
+        edited: bool,
+        legacy_fields: tuple[str, ...],
+        session_runner: bool,
+    ) -> None:
+        env = gitlab_environment
+        env.repository.test_profile = {
+            **env.repository.test_profile,
+            "full_runner": "gitlab",
+            **({"local_runner": "session"} if session_runner else {}),
+            "commands": {"unit": "printf unit", "lint": "printf lint"},
+            "failure_exit_codes": {"unit": [1], "lint": [1]},
+        }
+        await env.db.commit()
+        run = await create_gitlab_run(
+            db=env.db,
+            task=env.task,
+            repository_id=env.repository.id,
+            check="unit_lint",
+            source="agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        original_repository = dict(env.repository.test_profile)
+        original_run = dict(run.profile)
+        (stubs / "pre-full-runner").touch()
+        for field in legacy_fields:
+            (
+                stubs
+                / ("pre-local-runner" if field == "local_runner" else "pre-exit-code-contract")
+            ).touch()
+        # Записываем SQL настоящей функции установщика; внешних действий нет.
+        (stubs / "docker").write_text(
+            '#!/bin/sh\nfor argument do :; done\nprintf "%s" "$argument" > "$STUB_DIR/query.sql"\n'
+        )
+        result = _run_bash(
+            f'source "{_INSTALL_SCRIPT}" && _reset_unknown_task_statuses '
+            f'"{_TARGET_SHA}" "{_PREVIOUS_SHA}"',
+            stubs=stubs,
+            install_dir=install_dir,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        connection = await env.db.connection()
+        raw = await connection.get_raw_connection()
+        await raw.driver_connection.execute((stubs / "query.sql").read_text())
+        await env.db.refresh(env.repository)
+        await env.db.refresh(run)
+        assert "full_runner" not in (env.repository.test_profile or {})
+        assert "full_runner" not in run.profile and "local_commands" not in run.profile
+        assert all(field not in run.profile for field in legacy_fields)
+        if env.repository.test_profile is not None:
+            Profile.model_validate(env.repository.test_profile)
+        if edited:
+            env.repository.test_profile = {
+                **(env.repository.test_profile or {}),
+                "commands": {"unit": "echo edited"},
+            }
+            await env.db.flush()
+        if edited:
+            await self._assert_safe_refusal(env=env, stubs=stubs, install_dir=install_dir)
+            await env.db.refresh(env.repository)
+            assert env.repository.test_profile["commands"] == {"unit": "echo edited"}
+            return
+        result = _run_bash(
+            f'source "{_INSTALL_SCRIPT}" && step_restore_test_profiles',
+            stubs=stubs,
+            install_dir=install_dir,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        await raw.driver_connection.execute((stubs / "query.sql").read_text())
+        await env.db.refresh(env.repository)
+        await env.db.refresh(run)
+        assert env.repository.test_profile == original_repository
+        assert run.profile == original_run
+        command = local_profile(ExecutionProfile.model_validate(run.profile), "unit_lint").commands[
+            "unit_lint"
+        ]
+        assert "printf unit" in command and "printf lint" in command
+        assert "GitLab TEST_PROFILE" not in command
+
+    @pytest.mark.parametrize(
+        "targets",
+        [
+            ((), ("local_runner",)),
+            ((), ("failure_exit_codes",), ("local_runner", "failure_exit_codes")),
+            (("local_runner",), ("local_runner", "failure_exit_codes")),
+            ((), (), ("local_runner",)),
+        ],
+    )
+    @pytest.mark.parametrize("edited", ["none", "repository", "execution"])
+    async def test_successive_rollbacks(
+        self,
+        *,
+        stubs: Path,
+        install_dir: Path,
+        gitlab_environment: SimpleNamespace,
+        targets: tuple[tuple[str, ...], ...],
+        edited: str,
+    ) -> None:
+        env = gitlab_environment
+        env.repository.test_profile = {
+            **env.repository.test_profile,
+            "full_runner": "gitlab",
+            "local_runner": "session",
+            "commands": {"unit": "printf unit", "lint": "printf lint"},
+            "failure_exit_codes": {"unit": [1], "lint": [1]},
+        }
+        await env.db.commit()
+        run = await create_gitlab_run(
+            db=env.db,
+            task=env.task,
+            repository_id=env.repository.id,
+            check="unit_lint",
+            source="agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        original_repository, original_run = dict(env.repository.test_profile), dict(run.profile)
+        (stubs / "pre-full-runner").touch()
+        (stubs / "docker").write_text(
+            '#!/bin/sh\nfor argument do :; done\nprintf "%s" "$argument" > "$STUB_DIR/query.sql"\n'
+        )
+        for index, fields in enumerate(targets):
+            if index == 1:
+                if edited == "repository":
+                    env.repository.test_profile = {
+                        **(env.repository.test_profile or {}),
+                        "commands": {"unit": "echo edited"},
+                    }
+                elif edited == "execution":
+                    run.profile = {**run.profile, "environment": {"CHANGED": "yes"}}
+                await env.db.flush()
+            for field in fields:
+                marker = "pre-local-runner" if field == "local_runner" else "pre-exit-code-contract"
+                (stubs / marker).touch()
+            target = f"{index + 2:040x}"
+            await self._execute_sql(
+                env=env,
+                stubs=stubs,
+                install_dir=install_dir,
+                command=f'_reset_unknown_task_statuses "{target}" "{_PREVIOUS_SHA}"',
+            )
+            await env.db.refresh(env.repository)
+            await env.db.refresh(run)
+        if edited != "none":
+            await self._assert_safe_refusal(env=env, stubs=stubs, install_dir=install_dir)
+            await env.db.refresh(env.repository)
+            await env.db.refresh(run)
+            if edited == "repository":
+                profile = env.repository.test_profile
+                if profile is None:
+                    profile = await env.db.scalar(
+                        sa.text(
+                            "SELECT original_profile FROM deploy_test_profile_backups "
+                            "WHERE repository_id = :id",
+                        ),
+                        {"id": env.repository.id},
+                    )
+                assert profile is not None and profile["commands"] == {"unit": "echo edited"}
+            else:
+                assert run.profile["environment"] == {"CHANGED": "yes"}
+            return
+        await self._execute_sql(
+            env=env,
+            stubs=stubs,
+            install_dir=install_dir,
+            command="step_restore_test_profiles",
+        )
+        await env.db.refresh(env.repository)
+        await env.db.refresh(run)
+        assert env.repository.test_profile == original_repository
+        assert run.profile == original_run
+        command = local_profile(ExecutionProfile.model_validate(run.profile), "unit_lint").commands[
+            "unit_lint"
+        ]
+        assert "printf unit" in command and "printf lint" in command
+        assert "GitLab TEST_PROFILE" not in command
+
+    async def test_preserves_partial_schema_origin(
+        self,
+        stubs: Path,
+        install_dir: Path,
+        gitlab_environment: SimpleNamespace,
+    ) -> None:
+        env = gitlab_environment
+        env.repository.test_profile = {
+            **env.repository.test_profile,
+            "full_runner": "gitlab",
+            "local_runner": "session",
+            "commands": {"unit": "printf unit", "lint": "printf lint"},
+        }
+        await env.db.commit()
+        run = await create_gitlab_run(
+            db=env.db,
+            task=env.task,
+            repository_id=env.repository.id,
+            check="unit_lint",
+            source="agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        original = dict(run.profile)
+        (stubs / "docker").write_text(
+            '#!/bin/sh\nfor argument do :; done\nprintf "%s" "$argument" > "$STUB_DIR/query.sql"\n'
+        )
+        for index, marker in enumerate(("pre-local-commands", "pre-full-runner")):
+            (stubs / marker).touch()
+            target = f"{index + 2:040x}"
+            await self._execute_sql(
+                env=env,
+                stubs=stubs,
+                install_dir=install_dir,
+                command=f'_reset_unknown_task_statuses "{target}" "{_PREVIOUS_SHA}"',
+            )
+        await self._execute_sql(
+            env=env,
+            stubs=stubs,
+            install_dir=install_dir,
+            command="step_restore_test_profiles",
+        )
+        await env.db.refresh(run)
+        assert run.profile == original
+
+    @pytest.mark.parametrize(
+        "legacy_fields",
+        [
+            ("local_runner",),
+            ("failure_exit_codes",),
+            ("local_runner", "failure_exit_codes"),
+        ],
+    )
+    async def test_old_installer_refuses_ambiguous_restore(
+        self,
+        *,
+        stubs: Path,
+        install_dir: Path,
+        gitlab_environment: SimpleNamespace,
+        legacy_fields: tuple[str, ...],
+    ) -> None:
+        env = gitlab_environment
+        env.repository.test_profile = {
+            **env.repository.test_profile,
+            "full_runner": "gitlab",
+            "local_runner": "session",
+            "commands": {"unit": "printf unit", "lint": "printf lint"},
+            "failure_exit_codes": {"unit": [1]},
+        }
+        await env.db.commit()
+        await create_gitlab_run(
+            db=env.db,
+            task=env.task,
+            repository_id=env.repository.id,
+            check="unit_lint",
+            source="agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        (stubs / "pre-full-runner").touch()
+        (stubs / "docker").write_text(
+            '#!/bin/sh\nfor argument do :; done\nprintf "%s" "$argument" > "$STUB_DIR/query.sql"\n'
+        )
+        await self._execute_sql(
+            env=env,
+            stubs=stubs,
+            install_dir=install_dir,
+            command=f'_reset_unknown_task_statuses "{_TARGET_SHA}" "{_PREVIOUS_SHA}"',
+        )
+        for field in legacy_fields:
+            marker = "pre-local-runner" if field == "local_runner" else "pre-exit-code-contract"
+            (stubs / marker).touch()
+        await self._execute_sql(
+            env=env,
+            stubs=stubs,
+            install_dir=install_dir,
+            script=_LEGACY_PROFILE_SCRIPT,
+            command=f'_reset_unknown_task_statuses "{_PREVIOUS_SHA}" "{_TARGET_SHA}"',
+        )
+        await self._assert_safe_refusal(env=env, stubs=stubs, install_dir=install_dir)
+
+    @pytest.mark.parametrize("manual_review", [False, True])
+    @pytest.mark.parametrize("deleted_run", [False, True])
+    async def test_repeated_success(
+        self,
+        *,
+        stubs: Path,
+        install_dir: Path,
+        gitlab_environment: SimpleNamespace,
+        manual_review: bool,
+        deleted_run: bool,
+    ) -> None:
+        env = gitlab_environment
+        env.repository.test_profile = {**env.repository.test_profile, "full_runner": "gitlab"}
+        await env.db.commit()
+        run = await create_gitlab_run(
+            db=env.db,
+            task=env.task,
+            repository_id=env.repository.id,
+            check="unit_lint",
+            source="agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        original = dict(run.profile)
+        (stubs / "pre-full-runner").touch()
+        (stubs / "docker").write_text(
+            '#!/bin/sh\nfor argument do :; done\nprintf "%s" "$argument" > "$STUB_DIR/query.sql"\n'
+        )
+        await self._execute_sql(
+            env=env,
+            stubs=stubs,
+            install_dir=install_dir,
+            command=f'_reset_unknown_task_statuses "{_TARGET_SHA}" "{_PREVIOUS_SHA}"',
+        )
+        if deleted_run:
+            await env.db.delete(run)
+            await env.db.flush()
+        if manual_review:
+            await env.db.refresh(env.repository)
+            env.repository.test_profile = {
+                **env.repository.test_profile,
+                "commands": {"unit": "echo edited"},
+            }
+            await env.db.flush()
+            await self._assert_safe_refusal(env=env, stubs=stubs, install_dir=install_dir)
+            compatible = await env.db.scalar(
+                sa.text(
+                    "SELECT compatible_profile FROM deploy_full_test_profile_backups "
+                    "WHERE entity = 'repositories' AND entity_id = :id",
+                ),
+                {"id": env.repository.id},
+            )
+            assert compatible is not None
+            env.repository.test_profile = compatible
+            await env.db.flush()
+        for _ in range(2):
+            await self._execute_sql(
+                env=env,
+                stubs=stubs,
+                install_dir=install_dir,
+                command="step_restore_test_profiles",
+            )
+        if not deleted_run:
+            await env.db.refresh(run)
+            assert run.profile == original
+        assert (
+            await env.db.scalar(sa.text("SELECT COUNT(*) FROM deploy_full_test_profile_backups"))
+            == 0
+        )
+
+    async def test_legacy_edits_fail_safely(
+        self,
+        stubs: Path,
+        install_dir: Path,
+        gitlab_environment: SimpleNamespace,
+    ) -> None:
+        env = gitlab_environment
+        env.repository.test_profile = {
+            **env.repository.test_profile,
+            "local_runner": "session",
+            "commands": {"unit": "printf unit"},
+        }
+        await env.db.commit()
+        (stubs / "pre-local-runner").touch()
+        (stubs / "docker").write_text(
+            '#!/bin/sh\nfor argument do :; done\nprintf "%s" "$argument" > "$STUB_DIR/query.sql"\n'
+        )
+        await self._execute_sql(
+            env=env,
+            stubs=stubs,
+            install_dir=install_dir,
+            script=_LEGACY_PROFILE_SCRIPT,
+            command=f'_reset_unknown_task_statuses "{_PREVIOUS_SHA}" "{_TARGET_SHA}"',
+        )
+        await env.db.refresh(env.repository)
+        assert env.repository.test_profile is None
+        env.repository.test_profile = {"commands": {"unit": "echo edited"}}
+        await env.db.flush()
+        await self._assert_safe_refusal(env=env, stubs=stubs, install_dir=install_dir)
+        await env.db.refresh(env.repository)
+        assert env.repository.test_profile["commands"] == {"unit": "echo edited"}

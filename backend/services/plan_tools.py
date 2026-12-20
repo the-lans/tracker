@@ -7,7 +7,7 @@ from typing import Any
 
 from clients.agent_permissions import ToolDecision
 from prompts.agent import PLAN_MODE_WRITE_DENIED
-from services.plan_shell import is_plan_shell_read
+from services.plan_shell import is_plan_shell_read, plan_shell_read_suggestion
 from services.plan_tool_registry import INFORMATION_TOOLS, MIXED_TOOLS, MUTATING_TOOLS
 
 PLAN_TOOL_UNKNOWN = "Для этой операции требуется подтверждение пользователя в Tracker."
@@ -95,6 +95,12 @@ def plan_tool_permission(name: str, arguments: dict[str, Any]) -> ToolDecision:
     if name == "Bash":
         if is_plan_shell_read(arguments.get("command")):
             return ToolDecision(True)
+        suggested = plan_shell_read_suggestion(arguments.get("command"))
+        if suggested is not None:
+            return ToolDecision(
+                False,
+                "Для чтения Git повторите команду с защитными флагами:\n" + suggested,
+            )
         message = PLAN_ARGUMENTS_UNVERIFIED
         command = arguments.get("command")
         if isinstance(command, str) and command.lstrip().startswith("git "):

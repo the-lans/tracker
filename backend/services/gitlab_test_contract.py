@@ -81,6 +81,10 @@ class RemoteCheck(BaseModel):
     _poll_started: float = PrivateAttr(default=0.0)
 
     configuration_version: str = ""
+    fallback_reason: str | None = None
+    executor_switches: int = 0
+    original_check: str | None = None
+    local_revision: str | None = None
     repository_url: str | None = None
     credential_id: str | None = None
     api_url: str | None = None

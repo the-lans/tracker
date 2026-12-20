@@ -7,7 +7,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from api.schemas.test_runs import TestProfile
 from db.models.repositories import DEFAULT_REPOSITORY_BRANCH
@@ -64,6 +64,10 @@ class RepositoryDefaultBranchRequest(BaseModel):
 
 class RepositoryDefaultBranchResponse(BaseModel):
     default_branch: str
+
+
+class RepositoryGitlabProjectResponse(BaseModel):
+    project_id: int = Field(gt=0)
 
 
 class TemplateCreateRequest(BaseModel):

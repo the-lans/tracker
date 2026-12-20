@@ -41,6 +41,7 @@ from tests.test_pipeline_orchestrator import _add_node, _make_task_with_pipeline
 from tests.test_plan_mode import _TEST_TOOL_CONTEXT, _non_closing_session_factory, _question
 
 if TYPE_CHECKING:
+    from claude_agent_sdk import Message
     from claude_agent_sdk.types import CanUseTool
     from httpx import AsyncClient
     from redis.asyncio import Redis
@@ -133,15 +134,26 @@ class TestPlanImplementation:
     @pytest.mark.parametrize(
         "option", [None, PlanDecisionOption.ACCEPT_AUTO, PlanDecisionOption.ACCEPT_DEFAULT]
     )
+    @pytest.mark.parametrize("extra_node", [False, True])
     async def test_implements_before_review(
         self,
+        *,
         db_session: AsyncSession,
         redis_client: Redis,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         option: PlanDecisionOption | None,
+        extra_node: bool,
     ) -> None:
         task, context, callback = await setup_plan(db_session, redis_client)
+        if extra_node:
+            await _add_node(
+                db_session,
+                task,
+                order_index=2,
+                node_type=NodeType.PLAIN_PROMPT,
+                prompt_template="Collect diagnostics. Do not modify files.",
+            )
         task.auto_accept_plan = option is None
         marker = tmp_path / "implemented.txt"
         decisions = []
@@ -191,12 +203,15 @@ class TestPlanImplementation:
             else:
                 assert marker.read_text() == "done"
 
+        messages: list[list[Message]] = [
+            [make_result_message(is_error=True, terminal_reason="aborted_tools")],
+            [make_result_message()],
+            [make_result_message()],
+        ]
+        if extra_node:
+            messages.append([make_result_message()])
         fake = FakeClaudeAgentClient(
-            messages_per_query=[
-                [make_result_message(is_error=True, terminal_reason="aborted_tools")],
-                [make_result_message()],
-                [make_result_message()],
-            ],
+            messages_per_query=messages,
             on_query=turn,
         )
         outcome = await run_pipeline(
@@ -211,6 +226,7 @@ class TestPlanImplementation:
             "Plan then implement",
             implementation_prompt("Add validation"),
             "Review. Do not modify files.",
+            *(["Collect diagnostics. Do not modify files."] if extra_node else []),
         ]
         assert decisions == ([] if option is None else ["Add validation"])
         assert fake.permission_modes == [
@@ -218,6 +234,8 @@ class TestPlanImplementation:
             "default" if option == PlanDecisionOption.ACCEPT_DEFAULT else "acceptEdits",
         ]
         logs = await _node_logs_for(db_session, task.id)
+        assert len(logs) == (3 if extra_node else 2)
+        assert all(log.status is NodeLogStatus.SUCCESS for log in logs)
         assert logs[0].status is NodeLogStatus.SUCCESS
         assert logs[0].plan_execution is not None
         assert logs[0].plan_execution["phase"] == PLAN_COMPLETE

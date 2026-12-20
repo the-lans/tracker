@@ -32,6 +32,9 @@ class TestProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     gitlab: GitlabTestConfig | None = None
+    full_runner: Literal["auto", "gitlab", "local"] = Field(
+        default="auto", exclude_if=lambda value: value == "auto"
+    )
     local_runner: Literal["compose", "session"] = Field(
         default="compose", exclude_if=lambda value: value == "compose"
     )
@@ -129,6 +132,9 @@ class TestExecutionProfile(TestProfile):
     runner_image: str | None = None
     services: list[Literal["mysql", "postgres", "redis"]] = Field(default_factory=list)
     command_request: dict[str, Any] | None = None
+    local_commands: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     infrastructure_attempts: list[dict[str, Any]] = Field(default_factory=list)
     test_environment_cleaned: bool = False
     infrastructure_retry_pending: bool = False

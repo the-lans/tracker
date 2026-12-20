@@ -7,6 +7,7 @@ import { Input, Textarea } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useUpdateRepository } from "@/hooks/useRepositories";
 import { api } from "@/lib/apiClient";
 import { toastError } from "@/lib/errors";
@@ -21,6 +22,7 @@ const CHECKS = [{ key: "lint", label: "Линтеры" }, { key: "unit", label: 
 
 export function RepositoryTestingForm({ repository }: { repository: Repository }) {
   const [profile, setProfile] = useState(repository.test_profile ?? DEFAULT_PROFILE);
+  const [checkTab, setCheckTab] = useState("unit");
   const [files, setFiles] = useState(profile.compose_files.join("\n"));
   const [reports, setReports] = useState(profile.report_paths.join("\n"));
   const [requiredEnvironment, setRequiredEnvironment] = useState((profile.required_environment ?? []).join("\n"));
@@ -29,13 +31,33 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
   );
   const [environment, setEnvironment] = useState(Object.entries(profile.environment).map(([k, v]) => `${k}=${v}`).join("\n"));
   const save = useUpdateRepository(repository.id);
+  const project = useMutation<{ project_id: number }, Error, number>({
+    mutationFn: async () => {
+      const result = await api.post<{ project_id: number }>("/repositories/gitlab-project", {
+        git_url: repository.git_url, git_credential_id: repository.git_credential_id,
+      });
+      if (!Number.isInteger(result?.project_id) || result.project_id < 1) {
+        throw new Error("GitLab API не вернул действительный Project ID");
+      }
+      return result;
+    },
+    onSuccess: (result, expectedId) => setProfile(current => (
+      current.gitlab && current.gitlab.project_id === expectedId
+        ? { ...current, gitlab: { ...current.gitlab, project_id: result.project_id } }
+        : current
+    )),
+    onError: toastError("Не удалось определить Project ID"),
+  });
   const detect = useMutation({
     mutationFn: () => api.post<TestProfile>("/repositories/test-profile/detect", {
       git_url: repository.git_url, git_credential_id: repository.git_credential_id,
       branch: repository.default_branch,
+      detect_gitlab: profile.gitlab === undefined,
     }),
     onSuccess: (value) => {
-      setProfile({ ...value, gitlab: profile.gitlab });
+      setProfile({ ...value,
+        ...(profile.full_runner === undefined ? {} : { full_runner: profile.full_runner }),
+        gitlab: profile.gitlab === undefined ? value.gitlab : profile.gitlab });
       setFailureCodes(Object.fromEntries(Object.entries(value.failure_exit_codes ?? {}).map(([key, codes]) => [key, codes.join(", ")])));
       setFiles(value.compose_files.join("\n"));
       setReports(value.report_paths.join("\n"));
@@ -46,6 +68,12 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     onError: toastError("Не удалось заполнить профиль"),
   });
   function handleSave() {
+    if (profile.gitlab && (!Number.isInteger(profile.gitlab.project_id) || profile.gitlab.project_id < 1)) {
+      toast.error("Сначала определите Project ID через GitLab API"); return;
+    }
+    if (profile.gitlab && !profile.gitlab.configuration_version.trim()) {
+      toast.error("Укажите версию конфигурации GitLab"); return;
+    }
     const timeouts = [profile.timeout_seconds, profile.preparation_timeout_seconds];
     if (timeouts.some((value) => value != null && (!Number.isInteger(value) || value < 10 || value > 7200))) {
       toast.error("Таймаут должен быть целым числом от 10 до 7200 секунд"); return;
@@ -71,6 +99,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     for (const [key, value] of Object.entries(failureCodes)) {
       const codes = value.trim() ? value.split(",").map((part) => Number(part.trim())) : [];
       if (value.trim() && (!/^\s*\d+(\s*,\s*\d+)*\s*$/.test(value) || codes.some((code) => code < 1 || code > 124))) {
+        if (CHECKS.some(check => check.key === key)) setCheckTab(key);
         toast.error("Коды провала проверки задаются числами от 1 до 124 через запятую"); return;
       }
       failureExitCodes[key] = codes;
@@ -83,6 +112,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
     }
     save.mutate({ test_profile: {
       ...profile, required_environment: requiredNames, environment: variables, failure_exit_codes: failureExitCodes,
+      start_dependencies: profile.local_runner === "session" ? {} : profile.start_dependencies,
       commands: Object.fromEntries(Object.entries(profile.commands).filter(([, value]) => value.trim())),
       compose_files: files.split("\n").map((value) => value.trim()).filter(Boolean),
       report_paths: reports.split("\n").map((value) => value.trim()).filter(Boolean),
@@ -113,29 +143,55 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
         onChange={(e) => setProfile({ ...profile, memory_reservation_mb: Number(e.target.value) })} />
       <p className="text-small text-text-3">По умолчанию 256 МиБ. Стартовая оценка уточняется по истории и текущим замерам. Память приложения этим значением не ограничивается.</p>
     </div>
-    <GitlabTestingSettings repositoryName={repository.name} value={profile.gitlab} onChange={gitlab => setProfile({ ...profile, gitlab })} />
+    <div><Label htmlFor="full-runner">Полный прогон тестов</Label>
+      <Select value={profile.full_runner ?? "auto"}
+        onValueChange={value => setProfile({ ...profile, full_runner: value as TestProfile["full_runner"] })}>
+        <SelectTrigger id="full-runner"><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="auto">GitLab, при отсутствии TEST_ONLY — локально</SelectItem>
+          <SelectItem value="gitlab">Только GitLab</SelectItem>
+          <SelectItem value="local">Локально: TEST_ONLY отсутствует</SelectItem>
+        </SelectContent>
+      </Select>
+      <p className="text-small text-text-3">Локально выполняются все настроенные unit-тесты и линтеры либо интеграционный набор. Для интеграционных тестов подготовьте зависимости. Падение тестов не переключает исполнитель.</p>
+    </div>
+    <GitlabTestingSettings value={profile.gitlab} detectingProject={project.isPending}
+      onDetectProject={() => project.mutate(profile.gitlab?.project_id ?? 0)}
+      onChange={gitlab => {
+        setProfile({ ...profile, gitlab });
+        if (gitlab && !profile.gitlab && gitlab.project_id === 0) project.mutate(0);
+      }} />
     <div><Label htmlFor="check-service">Сервис выполнения</Label>
       <Input id="check-service" value={profile.service} onChange={(e) => setProfile({ ...profile, service: e.target.value })} /></div>
     <div><Label htmlFor="check-workdir">Рабочая директория в контейнере</Label>
       <Input id="check-workdir" placeholder="Из настроек сервиса или образа"
         value={profile.working_directory ?? ""}
         onChange={(e) => setProfile({ ...profile, working_directory: e.target.value || null })} /></div>
-    {CHECKS.map(({ key, label }) => <div key={key}><Label htmlFor={`check-${key}`}>{label}</Label>
+    <fieldset className="min-w-0 space-y-3 rounded border border-border p-3">
+      <legend className="px-1 text-sm font-bold text-text">Локальные проверки</legend>
+      <Tabs value={checkTab} onValueChange={setCheckTab} className="min-w-0 space-y-3">
+        <TabsList aria-label="Тип локальной проверки" className="flex w-full flex-wrap">
+          {CHECKS.map(({ key, label }) => <TabsTrigger key={key} value={key} className="grow px-2">{label}</TabsTrigger>)}
+        </TabsList>
+    {CHECKS.map(({ key }) => <TabsContent key={key} value={key} className="space-y-3">
+      <div><Label htmlFor={`check-${key}`}>Команда</Label>
       <Input id={`check-${key}`} placeholder={`sh /app/scripts/${key}.sh`} value={profile.commands[key] ?? ""}
-        onChange={(e) => setProfile({ ...profile, commands: { ...profile.commands, [key]: e.target.value } })} />
-      <div className="my-2 flex items-center gap-2">
+        onChange={(e) => setProfile({ ...profile, commands: { ...profile.commands, [key]: e.target.value } })} /></div>
+      {profile.local_runner !== "session" && <div className="my-2 flex items-center gap-2">
         <Switch id={`dependencies-${key}`} checked={profile.start_dependencies?.[key] ?? key !== "lint"}
           onCheckedChange={(checked) => setProfile({ ...profile, start_dependencies: {
             ...profile.start_dependencies, [key]: checked,
           } })} />
-        <Label htmlFor={`dependencies-${key}`}>{label}: запускать зависимости Compose</Label>
-      </div>
-      <Label htmlFor={`failure-${key}`}>{label}: коды провала проверки</Label>
+        <Label htmlFor={`dependencies-${key}`}>Запускать зависимости Compose</Label>
+      </div>}
+      <div><Label htmlFor={`failure-${key}`}>Коды провала проверки</Label>
       <Input id={`failure-${key}`} placeholder="Например: 1"
         value={failureCodes[key] ?? ""}
         onChange={(e) => setFailureCodes({ ...failureCodes, [key]: e.target.value })} />
-      <p className="text-small text-text-3">Коды от 1 до 124, которыми команда сообщает именно о провале проверки. Без настройки результат ненулевого завершения будет неопределённым.</p>
-    </div>)}
+      <p className="mt-1 text-small text-text-3">Коды от 1 до 124, которыми команда сообщает именно о провале проверки. Без настройки результат ненулевого завершения будет неопределённым.</p></div>
+    </TabsContent>)}
+      </Tabs>
+    </fieldset>
     <div><Label htmlFor="check-environment">Переменные окружения</Label>
       <Textarea id="check-environment" value={environment} placeholder="POSTGRES_HOST=db"
         onChange={(e) => setEnvironment(e.target.value)} /></div>
@@ -170,7 +226,7 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
       <Button variant="secondary" disabled={detect.isPending || save.isPending} onClick={() => detect.mutate()}>
         {detect.isPending ? "Чтение репозитория…" : "Заполнить из репозитория"}
       </Button>
-      <Button disabled={save.isPending || detect.isPending || !profile.service || !files.trim()} onClick={handleSave}>Сохранить</Button>
+      <Button disabled={save.isPending || detect.isPending || (project.isPending && !!profile.gitlab) || !profile.service || !files.trim()} onClick={handleSave}>Сохранить</Button>
     </div>
   </div>;
 }

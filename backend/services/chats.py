@@ -26,6 +26,8 @@ async def unread_count(db: AsyncSession, *, user: User) -> int:
         .select_from(Chat)
         .where(
             Chat.user_id == user.id,
+            allowed_chat(),
+            Chat.hidden.is_(False),
             Chat.unread_at.is_not(None),
             sa.or_(Chat.read_at.is_(None), Chat.unread_at > Chat.read_at),
         )

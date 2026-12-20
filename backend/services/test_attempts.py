@@ -32,6 +32,19 @@ def restart_attempt(run: TestRun) -> None:
             "execution_result": run.execution_result,
         },
     ]
+    if run.remote:
+        run.remote = {
+            key: value
+            for key, value in run.remote.items()
+            if key
+            not in {
+                "fallback_pending",
+                "fallback_blocked",
+                "fallback_preflight_attempts",
+                "fallback_warning",
+                "fallback_original_status",
+            }
+        }
     run.status = "queued"
     run.cancel_requested = False
     run.started_at = run.finished_at = run.next_attempt_at = run.heartbeat_at = None

@@ -26,8 +26,20 @@ original_reports = test_runs.save_reports
 original_finish = Monitor.finish
 original_cleanup = test_runs._locked_cleanup_run
 original_budget = test_runs._finalization_seconds
+original_isolated_config = test_runs.isolated_config
 failed_reports: set[uuid.UUID] = set()
 delayed_diagnostics: set[uuid.UUID] = set()
+
+
+async def isolated_config(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    config = await original_isolated_config(*args, **kwargs)
+    # Только стенд сквозных тестов: не зависит от свободных автоматических
+    # подсетей Docker Desktop и не использует сети других проектов.
+    if subnet := os.environ.get("TRACKER_STABILITY_SUBNET"):
+        for network in config["networks"].values():
+            network["ipam"] = {"config": [{"subnet": subnet}]}
+            network["internal"] = True
+    return config
 
 
 async def store(
@@ -83,6 +95,7 @@ def budget(run: TestRun) -> int | float:
 
 
 if __name__ == "__main__":
+    test_runs.isolated_config = isolated_config
     test_runs._store_execution_result = store
     test_runs.save_reports = reports
     test_runs._locked_cleanup_run = cleanup

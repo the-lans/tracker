@@ -18,6 +18,7 @@ class DetectProfileRequest(BaseModel):
     git_url: str
     git_credential_id: uuid.UUID | None = None
     branch: str = "master"
+    detect_gitlab: bool = Field(default=False, strict=True)
 
 
 class StartTestRunRequest(BaseModel):

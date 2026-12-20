@@ -945,6 +945,45 @@ step_wait_idle() {
 # здесь возвращает код на прежний коммит — сервер не изменён.
 _reset_unknown_task_statuses() {
   local commit="$1" previous="$2" query=""
+  # Строгие JSON-схемы старого кода не знают выбор полного исполнителя
+  # и внутренние команды резерва. Храним обе стороны преобразования:
+  # правка профиля старой версией отменяет автоматическое восстановление.
+  local removed_profile_fields=""
+  if ! git -C "${INSTALL_DIR}" grep -q 'full_runner' "${commit}" -- backend/services/test_profile_types.py; then
+    removed_profile_fields+=" - 'full_runner'"
+  fi
+  if ! git -C "${INSTALL_DIR}" grep -q 'local_commands' "${commit}" -- backend/services/test_profile_types.py; then
+    removed_profile_fields+=" - 'local_commands'"
+  fi
+  local legacy_profile_fields="" supports_local_runner="1"
+  if ! git -C "${INSTALL_DIR}" grep -q 'local_runner' "${commit}" -- backend/services/test_profile_types.py; then
+    legacy_profile_fields+=" - 'local_runner'"
+    supports_local_runner="0"
+  fi
+  if ! git -C "${INSTALL_DIR}" grep -q 'failure_exit_codes' "${commit}" -- backend/services/test_profile_types.py; then
+    legacy_profile_fields+=" - 'failure_exit_codes'"
+  fi
+  if [ -n "${removed_profile_fields}" ]; then
+    query+="CREATE TABLE IF NOT EXISTS deploy_full_test_profile_backups (entity text NOT NULL, entity_id uuid NOT NULL, original_profile jsonb NOT NULL, compatible_profile jsonb NOT NULL, PRIMARY KEY (entity, entity_id)); "
+    query+="LOCK TABLE repositories, test_runs IN SHARE ROW EXCLUSIVE MODE; "
+    local entity table column compatible_profile
+    for entity in repositories test_runs; do
+      table="${entity}"
+      column="test_profile"
+      [ "${entity}" != "test_runs" ] || column="profile"
+      compatible_profile="${table}.${column}${removed_profile_fields}${legacy_profile_fields}"
+      if [ "${entity}" = "repositories" ] && [ "${supports_local_runner}" = "0" ]; then
+        # Старый механизм возвращает профиль репозитория до удаления legacy-полей.
+        # У test_runs такого восстановления нет: им нужен конечный совместимый JSON.
+        compatible_profile="CASE WHEN ${table}.${column} ? 'local_runner' THEN ${table}.${column}${removed_profile_fields} ELSE ${compatible_profile} END"
+      fi
+      # Сначала сравниваем со старой совместимой стороной, затем пересчитываем её:
+      # иначе INSERT мог бы ошибочно заменить исходную резервную копию.
+      query+="INSERT INTO deploy_full_test_profile_backups SELECT '${entity}', id, ${table}.${column}, ${compatible_profile} FROM ${table} WHERE ${table}.${column} IS DISTINCT FROM (${table}.${column}${removed_profile_fields}) ON CONFLICT (entity, entity_id) DO UPDATE SET original_profile = EXCLUDED.original_profile, compatible_profile = EXCLUDED.compatible_profile WHERE deploy_full_test_profile_backups.compatible_profile IS DISTINCT FROM EXCLUDED.original_profile; "
+      query+="UPDATE deploy_full_test_profile_backups SET compatible_profile = ${compatible_profile} FROM ${table} WHERE deploy_full_test_profile_backups.entity = '${entity}' AND deploy_full_test_profile_backups.entity_id = ${table}.id AND ${table}.${column} IS NOT DISTINCT FROM deploy_full_test_profile_backups.compatible_profile; "
+      query+="UPDATE ${table} SET ${column} = ${column}${removed_profile_fields} WHERE ${column} IS DISTINCT FROM (${column}${removed_profile_fields}); "
+    done
+  fi
   # Резервная копия живёт в БД вместе с профилем, включая секретные переменные.
   # Обе стороны преобразования сохраняются: изменения администратора при откате
   # не должны быть перезаписаны при следующем обновлении.
@@ -1103,9 +1142,22 @@ _finish_update() {
 step_restore_test_profiles() {
   git -C "${INSTALL_DIR}" grep -q 'local_runner' HEAD -- backend/services/test_profile_types.py || return 0
   local query="CREATE TABLE IF NOT EXISTS deploy_test_profile_backups (repository_id uuid PRIMARY KEY, original_profile jsonb NOT NULL, compatible_profile jsonb); "
-  query+="LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE; "
+  # Тестовый воркер может менять profile: проверка и восстановление должны видеть
+  # одно состояние. Ошибка ниже откатывает всю транзакцию psql, включая DELETE.
+  query+="LOCK TABLE repositories, test_runs IN SHARE ROW EXCLUSIVE MODE; "
   query+="UPDATE repositories SET test_profile = deploy_test_profile_backups.original_profile FROM deploy_test_profile_backups WHERE repositories.id = deploy_test_profile_backups.repository_id AND repositories.test_profile IS NOT DISTINCT FROM deploy_test_profile_backups.compatible_profile; "
-  query+="DELETE FROM deploy_test_profile_backups; "
+  query+="DELETE FROM deploy_test_profile_backups WHERE NOT EXISTS (SELECT 1 FROM repositories WHERE repositories.id = deploy_test_profile_backups.repository_id) OR EXISTS (SELECT 1 FROM repositories WHERE repositories.id = deploy_test_profile_backups.repository_id AND repositories.test_profile IS NOT DISTINCT FROM deploy_test_profile_backups.original_profile); "
+  if git -C "${INSTALL_DIR}" grep -q 'full_runner' HEAD -- backend/services/test_profile_types.py \
+    && git -C "${INSTALL_DIR}" grep -q 'local_commands' HEAD -- backend/services/test_profile_types.py; then
+    query+="CREATE TABLE IF NOT EXISTS deploy_full_test_profile_backups (entity text NOT NULL, entity_id uuid NOT NULL, original_profile jsonb NOT NULL, compatible_profile jsonb NOT NULL, PRIMARY KEY (entity, entity_id)); "
+    query+="UPDATE repositories SET test_profile = deploy_full_test_profile_backups.original_profile FROM deploy_full_test_profile_backups WHERE deploy_full_test_profile_backups.entity = 'repositories' AND repositories.id = deploy_full_test_profile_backups.entity_id AND repositories.test_profile IS NOT DISTINCT FROM deploy_full_test_profile_backups.compatible_profile; "
+    query+="UPDATE test_runs SET profile = deploy_full_test_profile_backups.original_profile FROM deploy_full_test_profile_backups WHERE deploy_full_test_profile_backups.entity = 'test_runs' AND test_runs.id = deploy_full_test_profile_backups.entity_id AND test_runs.profile IS NOT DISTINCT FROM deploy_full_test_profile_backups.compatible_profile; "
+    # Полностью восстановленная новая копия заменяет и промежуточную legacy-копию.
+    query+="DELETE FROM deploy_test_profile_backups USING repositories, deploy_full_test_profile_backups WHERE repositories.id = deploy_test_profile_backups.repository_id AND deploy_full_test_profile_backups.entity = 'repositories' AND deploy_full_test_profile_backups.entity_id = repositories.id AND repositories.test_profile IS NOT DISTINCT FROM deploy_full_test_profile_backups.original_profile; "
+    query+="DELETE FROM deploy_full_test_profile_backups WHERE (entity = 'repositories' AND (NOT EXISTS (SELECT 1 FROM repositories WHERE repositories.id = deploy_full_test_profile_backups.entity_id) OR EXISTS (SELECT 1 FROM repositories WHERE repositories.id = deploy_full_test_profile_backups.entity_id AND repositories.test_profile IS NOT DISTINCT FROM deploy_full_test_profile_backups.original_profile))) OR (entity = 'test_runs' AND (NOT EXISTS (SELECT 1 FROM test_runs WHERE test_runs.id = deploy_full_test_profile_backups.entity_id) OR EXISTS (SELECT 1 FROM test_runs WHERE test_runs.id = deploy_full_test_profile_backups.entity_id AND test_runs.profile IS NOT DISTINCT FROM deploy_full_test_profile_backups.original_profile))); "
+    query+="DO \$\$ DECLARE pending bigint; sample text; BEGIN SELECT COUNT(*), MIN(entity || ':' || entity_id::text) INTO pending, sample FROM deploy_full_test_profile_backups; IF pending > 0 THEN RAISE EXCEPTION 'Автоматическое восстановление тестовых профилей остановлено: % записей, пример %. Текущие настройки и резервные копии сохранены.', pending, sample USING HINT = 'Профиль изменён или преобразован старым установщиком. Сверьте его с deploy_full_test_profile_backups, подтвердите настройки вручную и повторите обновление.'; END IF; END \$\$; "
+  fi
+  query+="DO \$\$ DECLARE pending bigint; sample text; BEGIN SELECT COUNT(*), MIN(repository_id::text) INTO pending, sample FROM deploy_test_profile_backups; IF pending > 0 THEN RAISE EXCEPTION 'Автоматическое восстановление тестовых профилей остановлено: % записей, пример %. Текущие настройки и резервные копии сохранены.', pending, sample USING HINT = 'Профиль изменён или преобразован старым установщиком. Сверьте его с deploy_test_profile_backups, подтвердите настройки вручную и повторите обновление.'; END IF; END \$\$; "
   (cd "${INSTALL_DIR}" && docker compose exec -T postgres \
     sh -c 'psql -v ON_ERROR_STOP=1 -1 -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "${query}")
 }

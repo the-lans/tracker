@@ -69,6 +69,7 @@ from services.llm_accounts import mark_account_rate_limited
 from services.llm_providers import get_provider, provider_effort
 from services.llm_routing import TurnRoute, llm_session_token, publish_route
 from services.llm_usage import refresh_account_usage
+from services.local_full_checks import available_local_checks
 from services.redis_connection import redis_connection
 from services.session_container import build_session_cli_env
 from services.session_test_environment import (
@@ -88,7 +89,8 @@ from services.test_command_checks import (
     create_profile_check,
 )
 from services.test_dispatch import dispatch_test
-from services.test_profile_types import TestExecutionProfile
+from services.test_executor_fallback import fallback_to_gitlab, reverse_target
+from services.test_profile_types import TestExecutionProfile, TestProfile
 from services.test_resources import TestResourceBudget
 from services.test_run_lock import execution_lock
 from services.test_run_output import (
@@ -136,6 +138,34 @@ def response(payload: Any, *, error: bool = False) -> dict[str, Any]:
     }
 
 
+def _profile_summary(repository: Repository) -> dict[str, Any]:
+    profile = TestProfile.model_validate(repository.test_profile or {})
+    gitlab = profile.gitlab
+    if profile.full_runner == "local" or (not gitlab and profile.full_runner == "auto"):
+        full_checks = available_local_checks(profile)
+    else:
+        full_checks = [
+            check
+            for check in ("unit_lint", "integration")
+            if gitlab and (gitlab.jobs.names(check) or gitlab.test_only_jobs.names(check))
+        ]
+    return {
+        "repository_id": repository.id,
+        "name": repository.name,
+        "checks": list(profile.commands),
+        "full_runner": profile.full_runner,
+        "full_checks": full_checks,
+        "full_runner_error": None
+        if full_checks
+        else "Не настроен GitLab-профиль или команды полного локального прогона.",
+        "environment": "repository_profile"
+        if repository.test_profile is not None
+        else "tracker_session",
+        "working_directory": profile.working_directory
+        or (None if repository.test_profile is not None else "/workspace/repository"),
+    }
+
+
 async def build_test_tools(task: Task) -> McpSdkServerConfig:
     task_id = task.id
 
@@ -177,26 +207,7 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                             )
                         ).all()
                     )
-                    return response(
-                        [
-                            {
-                                "repository_id": r.id,
-                                "name": r.name,
-                                "checks": list((r.test_profile or {}).get("commands", {})),
-                                "full_runner": "gitlab"
-                                if (r.test_profile or {}).get("gitlab")
-                                else None,
-                                "environment": "repository_profile"
-                                if r.test_profile is not None
-                                else "tracker_session",
-                                "working_directory": (r.test_profile or {}).get("working_directory")
-                                or (
-                                    None if r.test_profile is not None else "/workspace/repository"
-                                ),
-                            }
-                            for r in repositories
-                        ]
-                    )
+                    return response([_profile_summary(repository) for repository in repositories])
                 if name == "run_command":
                     request = CommandCheckRequest.model_validate(args)
                     run = await create_command_run(db, task=current, request=request)
@@ -234,6 +245,15 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
                     run = found
                     if run.task_id != task_id:
                         raise NotFoundError("Прогон не найден")
+                    if name == "get_check_result":
+                        if reverse_target(run):
+                            await db.commit()
+                            await fallback_to_gitlab(run.id)
+                            await db.refresh(run)
+                            if reverse_target(run):
+                                # Очередь уже владеет переходом: не выдаём промежуточный
+                                # локальный сбой за окончательный результат проверки.
+                                return response({**compact_result(run), "status": "retrying"})
                     if name == "read_check_log":
                         if run.provider == "gitlab":
                             return response(
@@ -265,7 +285,13 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
             return response(str(exc), error=True)
 
     definitions: list[tuple[str, str, dict[str, Any]]] = [
-        ("profiles", "Список репозиториев задачи и доступных проверок.", {}),
+        (
+            "profiles",
+            "Репозитории задачи: checks — точечные команды, full_checks — полные наборы. "
+            "Пустые checks не означают отсутствия тестов; full_runner_error объясняет, "
+            "какой настройки не хватает для полного прогона.",
+            {},
+        ),
         (
             "prepare_environment",
             "Prepare disposable task-local test services for direct commands. "
@@ -282,9 +308,12 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
         ),
         (
             "run_check",
-            "scope=full: полный профиль в GitLab, нужен опубликованный HEAD; "
+            "scope=full: полный набор; auto использует GitLab и локальный резерв "
+            "при отсутствии TEST_ONLY. Для GitLab нужен опубликованный HEAD; "
             "существующие проверки переиспользуются. Для точечных тестов используй run_command. "
             "scope=targeted: локальная проверка. По умолчанию scope=full. "
+            "При fallback_reason сообщи пользователю направление, причину переключения "
+            "и фактически выполненный набор. fallback_warning объясняет отказ переключения. "
             "Передай UUID idempotency_key.",
             {
                 "type": "object",
@@ -303,6 +332,8 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
             "Запустить точечную команду репозитория как прогон во вкладке тестов. "
             "Например: tracker-prepare-python && .venv/bin/pytest tests/test_feature.py. "
             "Сначала вызови profiles. С профилем используется его образ и окружение; "
+            "Общий образ Tracker не подтверждает совпадение версий инструментов с CI. "
+            "Если нужна проверка именно штатного CI, используй full_checks. "
             "start_dependencies=true включает его зависимости. Без профиля команда выполняется "
             "в /workspace/repository стандартного образа Tracker: services выбирает только "
             "нужные mysql, postgres, redis, доступны те же тестовые переменные, что у "
@@ -311,14 +342,16 @@ async def build_test_tools(task: Task) -> McpSdkServerConfig:
             "tracker-prepare-python в той же команде. Не передавай секреты в тексте команды. "
             "Новый UUID idempotency_key для новой операции; при повторе запроса сохрани параметры. "
             "retry=true задавай только для явно запрошенного повторного выполнения проверки. "
-            "Дождись get_check_result и cleanup_status=done. Сбой профиля не обходи "
-            "альтернативным окружением.",
+            "Дождись get_check_result и cleanup_status=done. Для резервного GitLab запуска "
+            "явно укажи gitlab_profile=unit_lint или integration; это расширяет проверку "
+            "до полного набора только при подтверждённом отсутствии инструмента. "
+            "Всегда сообщай пользователю fallback_reason и fallback_warning.",
             CommandCheckRequest.model_json_schema(),
         ),
         (
             "run_ci",
-            "Полный прогон unit+lint и integration в GitLab. Переиспользует "
-            "проверки текущего SHA или запускает TEST_ONLY. Перед запуском сделай commit и push. "
+            "Полный прогон unit+lint и integration. В auto использует GitLab или локальный "
+            "резерв при отсутствии TEST_ONLY. Для GitLab нужен опубликованный HEAD. "
             "Возвращает ID прогонов. Дождись их результатов и cleanup_status=done.",
             {"repository_id": str, "idempotency_key": str},
         ),
@@ -527,7 +560,9 @@ async def create_ci_runs(
             idempotency_key=uuid.uuid5(key, profile),
             expected_revision=expected_revision,
         )
-        expected_revision = run.revision
+        expected_revision = (run.remote or {}).get("sha") or (
+            run.revision if run.provider == "gitlab" else None
+        )
         dispatch_test(run)
         results.append(compact_result(run))
     return results

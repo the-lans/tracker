@@ -39,6 +39,9 @@ class CommandCheckRequest(BaseModel):
     command: str = Field(min_length=1, max_length=MAX_COMMAND_LENGTH)
     idempotency_key: uuid.UUID
     retry: bool = False
+    gitlab_profile: Literal["unit_lint", "integration"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     check: str = Field(default="focused", pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     start_dependencies: bool = Field(default=False, strict=True)
     services: list[Literal["mysql", "postgres", "redis"]] = Field(default_factory=list)
@@ -182,9 +185,9 @@ async def create_profile_check(
     )
     if existing is not None:
         if (
-            existing.provider != "tracker"
+            (existing.provider != "tracker" and not (existing.remote or {}).get("original_check"))
             or existing.repository_id != repository_id
-            or existing.check != check
+            or ((existing.remote or {}).get("original_check") or existing.check) != check
         ):
             raise ConflictError("Ключ повторного запуска уже используется другой проверкой")
         return existing  # Повтор запроса использует исходный снимок профиля, включая старые записи.
@@ -202,6 +205,11 @@ async def create_profile_check(
         repository_id=repository_id,
         check=check,
         command=profile.commands[check],
+        gitlab_profile="unit_lint"
+        if check in {"unit", "lint", "unit_lint"}
+        else "integration"
+        if check == "integration"
+        else None,
         idempotency_key=idempotency_key,
         start_dependencies=profile.start_dependencies.get(
             check, profile.local_runner == "compose" and check != "lint"

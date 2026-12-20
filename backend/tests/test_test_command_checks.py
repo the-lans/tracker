@@ -331,14 +331,36 @@ class TestCommandChecks:
         run = await db_session.get(TestRun, run.id, populate_existing=True)
         assert run is not None and run.cancel_requested
 
-    async def test_profiles_advertise_repositories_without_profile(
+    @pytest.mark.parametrize(
+        "gitlab,full_checks",
+        [
+            (None, []),
+            (
+                {"project_id": 77, "configuration_version": "test-only-v1.7.0"},
+                ["unit_lint", "integration"],
+            ),
+            (
+                {
+                    "project_id": 77,
+                    "configuration_version": "test-only-v1.7.0",
+                    "jobs": {"integration": []},
+                    "test_only_jobs": {"integration": []},
+                },
+                ["unit_lint"],
+            ),
+        ],
+    )
+    async def test_profiles_advertise_repositories_without_local_checks(
         self,
+        *,
         configured_task: tuple[Task, Repository],
         db_session: AsyncSession,
         monkeypatch: pytest.MonkeyPatch,
+        gitlab: dict[str, Any] | None,
+        full_checks: list[str],
     ) -> None:
         task, repository = configured_task
-        repository.test_profile = None
+        repository.test_profile = {"gitlab": gitlab} if gitlab else None
         await db_session.commit()
         monkeypatch.setattr(
             test_agent, "async_session_factory", _non_closing_session_factory(db_session)
@@ -351,9 +373,13 @@ class TestCommandChecks:
                 "repository_id": str(repository.id),
                 "name": repository.name,
                 "checks": [],
-                "full_runner": None,
-                "environment": "tracker_session",
-                "working_directory": "/workspace/repository",
+                "full_runner": "auto",
+                "full_checks": full_checks,
+                "full_runner_error": None
+                if gitlab
+                else "Не настроен GitLab-профиль или команды полного локального прогона.",
+                "environment": "repository_profile" if gitlab else "tracker_session",
+                "working_directory": None if gitlab else "/workspace/repository",
             }
         ]
         invalid = await tools["run_command"].handler({"repository_id": str(repository.id)})

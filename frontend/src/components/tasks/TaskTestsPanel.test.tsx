@@ -281,3 +281,34 @@ test("предыдущая попытка сохраняет отдельные 
   expect(reports.map(link => link.getAttribute("href"))).toContain("/api/tasks/task/artifacts/test-runs/run/junit.xml");
   expect(reports.map(link => link.getAttribute("href"))).toContain("/api/tasks/task/artifacts/test-runs/run/attempt-2/junit.xml");
 });
+
+for (const provider of ["tracker", "gitlab"]) {
+  test(`переключение ${provider}: причина видна отдельно от результата`, async ({ api }) => {
+    api.respond("GET /tasks/task/test-runs", [{
+      id: "run", task_id: "task", repository_id: "repo", check: "unit_lint", source: "agent", provider,
+      status: "passed", cleanup_status: "done", exit_code: 0, logs: "", error: null,
+      report_files: [], created_at: "2026-12-20T12:00:00Z", started_at: null, finished_at: null,
+      remote: { ref: "feature/test", sha: "abc", jobs: [], executor_switches: 1,
+        fallback_reason: provider === "gitlab" ? "Отсутствует Go; выполнен полный набор вместо точечного" : "TEST_ONLY pipeline пуст" },
+    }]);
+    renderWithProviders(<TaskTestsPanel taskId="task" />);
+    expect(await screen.findByText(provider === "gitlab" ? /Переключение локально → GitLab TEST_ONLY/ : /Переключение GitLab → локально/)).toBeVisible();
+    expect(screen.getByText(/Причина:/)).toHaveTextContent(provider === "gitlab" ? "полный набор вместо точечного" : "TEST_ONLY pipeline пуст");
+    expect(screen.getByText(/Успешно/)).toBeInTheDocument();
+  });
+}
+
+
+test("подготовка переключения показывает восстановление вместо окончательной ошибки", async ({ api }) => {
+  api.respond("GET /tasks/task/test-runs", [{
+    id: "run", task_id: "task", repository_id: "repo", check: "unit", source: "agent",
+    status: "retrying", cleanup_status: "done", cleanup_error: null,
+    exit_code: 127, logs: "go: not found", error: "Инструмент отсутствует",
+    remote: { fallback_pending: true }, report_files: [],
+    created_at: "2026-12-21T12:00:00Z", started_at: null, finished_at: null,
+  }]);
+  renderWithProviders(<TaskTestsPanel taskId="task" />);
+  expect(await screen.findByText(/Проверяем возможность переключения в GitLab/)).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Остановить" })).toBeEnabled();
+});

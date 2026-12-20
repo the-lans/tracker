@@ -557,7 +557,7 @@ class TestAgentChecks:
             },
         ],
     )
-    async def test_full_ci_requires_gitlab_without_model_probe(
+    async def test_full_ci_uses_available_runner_without_model_probe(
         self,
         configured_task: tuple[Task, Repository],
         db_session: AsyncSession,
@@ -572,10 +572,21 @@ class TestAgentChecks:
             raise AssertionError("GitLab не должен вызывать LLM-агента")
 
         monkeypatch.setattr(test_agent, "ci_agent_route", unavailable)
-        with pytest.raises(ValidationError, match="GitLab"):
-            await test_agent.create_ci_runs(
+        dispatched: list[TestRun] = []
+        monkeypatch.setattr(test_agent, "dispatch_test", dispatched.append)
+        if profile is None:
+            with pytest.raises(ValidationError, match="полного локального"):
+                await test_agent.create_ci_runs(
+                    db_session, task=task, repository_id=repository.id, key=uuid.uuid4()
+                )
+            assert dispatched == []
+        else:
+            results = await test_agent.create_ci_runs(
                 db_session, task=task, repository_id=repository.id, key=uuid.uuid4()
             )
+            assert len(results) == 2
+            assert {run.check for run in dispatched} == {"unit_lint", "integration"}
+            assert all(run.provider == "tracker" for run in dispatched)
 
     async def test_ci_reservations_exclude_current_agent(self, redis_client: Redis) -> None:
 

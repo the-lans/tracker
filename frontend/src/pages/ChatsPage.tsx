@@ -607,13 +607,16 @@ export function ChatsPage() {
     queryFn: () => api.get<Chat>(`/chats/${selected}`),
     enabled: selected !== null,
   });
-  const unreadCount = useQuery({
-    queryKey: ["chats", "unread-count"], queryFn: () => api.get<{ count: number }>("/chats/unread-count"), refetchInterval: 5000, refetchIntervalInBackground: true,
-  });
-  useChatUnreadNotification((unreadCount.data?.count ?? 0) > 0);
   const chats = useQuery({
     queryKey: ["chats", search, showHidden], queryFn: () => api.get<Chat[]>("/chats", { search, include_hidden: showHidden }), refetchInterval: 10000,
   });
+  const unreadChats = useQuery({
+    queryKey: ["chats", "unread-count"],
+    queryFn: () => api.get<{ count: number }>("/chats/unread-count"),
+    refetchInterval: 10000,
+    refetchIntervalInBackground: true,
+  });
+  useChatUnreadNotification((unreadChats.data?.count ?? 0) > 0);
   const visibility = useMutation({
     mutationFn: ({ id, hidden }: { id: string; hidden: boolean }) => api.put<Chat>(`/chats/${id}/visibility`, { hidden }),
     onSuccess: (chat) => {
