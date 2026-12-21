@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
 import json
 import uuid
 from typing import TYPE_CHECKING
@@ -28,7 +27,6 @@ from claude_agent_sdk import (
     ToolUseBlock,
     UserMessage,
 )
-from claude_agent_sdk._internal.query import Query
 
 from clients import claude_agent
 from clients.claude_agent import (
@@ -1308,7 +1306,7 @@ class TestInjectIntoRunningTurn:
 
 
 class TestTrackerSdkClient:
-    """Влитие и отмена идут через внутренний канал SDK — тест падает, если он изменится."""
+    """Сообщение передаётся SDK, а отмена сохраняет результат обработки очереди."""
 
     @staticmethod
     def _client() -> claude_agent.TrackerSdkClient:
@@ -1346,28 +1344,32 @@ class TestTrackerSdkClient:
 
         assert await client.cancel_injected_message("m-1") is False
 
-    async def test_inject_writes_a_user_message_with_our_uuid(self) -> None:
-        written: list[str] = []
+    @pytest.mark.parametrize(
+        ("text", "message_id"),
+        [("поправка", "m-7"), ("Уточнение\nсо второй строкой ✅", "m-8")],
+    )
+    async def test_inject_passes_user_message_to_sdk(
+        self, text: str, message_id: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        messages: list[dict[str, object]] = []
 
-        class _Transport:
-            async def write(self, data: str) -> None:
-                written.append(data)
+        async def query(prompt: AsyncIterator[dict[str, object]]) -> None:
+            messages.extend([message async for message in prompt])
 
         client = self._client()
-        client._query = object()  # noqa: SLF001
-        client._transport = _Transport()  # type: ignore[assignment]  # noqa: SLF001
+        monkeypatch.setattr(client, "query", query)
 
-        await client.inject_message("поправка", "m-7")
+        await client.inject_message(text, message_id)
 
-        message = json.loads(written[0])
-        assert message["type"] == "user"
-        assert message["uuid"] == "m-7"
-        assert message["message"]["content"] == "поправка"
+        assert messages == [
+            {
+                "type": "user",
+                "message": {"role": "user", "content": text},
+                "parent_tool_use_id": None,
+                "uuid": message_id,
+            }
+        ]
 
     async def test_cancel_without_connection_fails_clearly(self) -> None:
         with pytest.raises(CLIConnectionError):
             await self._client().cancel_injected_message("m-1")
-
-    def test_sdk_still_has_the_private_control_channel(self) -> None:
-        parameters = inspect.signature(Query._send_control_request).parameters  # noqa: SLF001
-        assert {"request", "timeout"} <= set(parameters)

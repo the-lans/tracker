@@ -4,30 +4,30 @@ version = "0.1.0"
 description = "AI-трекер задач — backend API и оркестрация Celery-задач"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi==0.166.0",
+    "fastapi==0.168.2",
     # 1.46.0 нарушает контракт telemetry FastAPI; 1.46.1 восстановила совместимость.
-    "opentelemetry-api==1.46.1",
-    "uvicorn[standard]==0.56.0",
+    "opentelemetry-api==1.46.2",
+    "uvicorn[standard]==0.58.0",
     "sqlalchemy[asyncio]==2.1.10",
     "asyncpg==0.32.0",
     "alembic==1.20.1",
     "celery==5.7.0",
     # Redis-транспорт Kombu импортирует packaging во время работы.
     "packaging==26.4",
-    "redis==8.2.0",
+    "redis==8.2.1",
     "structlog==26.1.0",
-    "claude-agent-sdk==0.2.190",
-    "openai-codex==0.175.0",
+    "claude-agent-sdk==0.2.198",
+    "openai-codex==0.178.0",
     "cryptography==51.0.1",
     "httpx==0.29.0",
-    "croniter==7.0.0",
-    "google-auth==2.63.4",
+    "croniter==8.0.0",
+    "google-auth==2.63.7",
     "requests==2.34.2",
     "pywebpush==2.5.0",
     "asyncssh==2.24.2",
     # Раздел 20.4: бэкап в S3-совместимое хранилище.
-    "boto3==1.44.22",
-    "pyyaml==6.0.4",
+    "boto3==1.45.2",
+    "pyyaml==6.0.5",
 ]
 
 [project.optional-dependencies]
@@ -35,11 +35,11 @@ dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
-    "ruff==0.17.6",
-    "mypy==2.4.1",
+    "ruff==0.17.7",
+    "mypy==2.5.0",
     # Типы парсера Compose-профиля.
-    "types-PyYAML==6.0.12.20261206",
-    "boto3-stubs[s3]==1.44.22",
+    "types-PyYAML==6.0.12.20261217",
+    "boto3-stubs[s3]==1.45.2",
     # Известные уязвимости зависимостей (`make audit`, .github/workflows/security.yml).
     "pip-audit==2.10.1",
 ]

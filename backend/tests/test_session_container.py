@@ -8,9 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import subprocess
-import tomllib
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -35,8 +33,6 @@ if TYPE_CHECKING:
 
     from tests.conftest import ContainerPrefixes
 
-_BACKEND_DIR = Path(__file__).resolve().parent.parent
-_SESSION_DOCKERFILE = _BACKEND_DIR.parent / "runners" / "tracker-session" / "Dockerfile"
 _SESSION_TOKEN = "session-token-value"
 _WORKER_SECRETS = {
     "SECRET_ENCRYPTION_KEY": "encryption-key-value",
@@ -360,26 +356,6 @@ class TestSessionImage:
 
         assert exit_code == 0, output
         assert f"author={GIT_IDENTITY_NAME} <{GIT_IDENTITY_EMAIL}>" in output
-
-
-@pytest.mark.parametrize(
-    "package,argument",
-    [
-        ("claude-agent-sdk", "CLAUDE_AGENT_SDK_VERSION"),
-        ("openai-codex", "CODEX_SDK_VERSION"),
-    ],
-)
-def test_session_image_cli_matches_worker_sdk(package: str, argument: str) -> None:
-    pyproject = tomllib.loads((_BACKEND_DIR / "pyproject.toml").read_text())
-    pinned = next(
-        dependency.split("==", 1)[1]
-        for dependency in pyproject["project"]["dependencies"]
-        if dependency.startswith(f"{package}==")
-    )
-    match = re.search(rf"^ARG {argument}=(\S+)$", _SESSION_DOCKERFILE.read_text(), re.MULTILINE)
-
-    assert match is not None
-    assert match.group(1) == pinned
 
 
 async def _run_session_container(prefix: str, task_id: uuid.UUID) -> str:

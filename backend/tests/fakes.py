@@ -257,6 +257,12 @@ def patch_plan_mode_signals(
         yield SimpleNamespace(wait=wait)
 
     monkeypatch.setattr("services.plan_mode.subscribe_task_signal", signals)
+    # Решения plan mode не проверяют maintenance; его реальные сценарии тестируются отдельно.
+    async def maintenance_is_inactive() -> None:
+        return None
+
+    monkeypatch.setattr("services.plan_mode.wait_for_maintenance_end", maintenance_is_inactive)
+    monkeypatch.setattr("services.maintenance.wait_for_maintenance_end", maintenance_is_inactive)
 
 
 FAKE_ROUTE = TurnRoute(

@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
+import subprocess
 import uuid
 from collections.abc import Callable, Coroutine
 from pathlib import Path
@@ -56,6 +58,56 @@ async def docker(*args: str) -> str:
     return output.decode().strip()
 
 
+@pytest.fixture(autouse=True)
+def reserve_live_subnets(monkeypatch: pytest.MonkeyPatch) -> None:
+    identifiers = subprocess.check_output(["docker", "network", "ls", "-q"], text=True).split()
+    networks = json.loads(subprocess.check_output(["docker", "network", "inspect", *identifiers]))
+    used = [
+        ipaddress.ip_network(entry["Subnet"])
+        for network in networks
+        for entry in ((network.get("IPAM") or {}).get("Config") or [])
+        if entry.get("Subnet")
+    ]
+    reserved: list[ipaddress.IPv4Network] = []
+    original_docker = docker
+    original_isolated_config = test_runs.isolated_config
+
+    def next_subnet() -> ipaddress.IPv4Network:
+        subnet = next(
+            (
+                candidate
+                for candidate in ipaddress.ip_network("198.18.0.0/15").subnets(new_prefix=28)
+                if isinstance(candidate, ipaddress.IPv4Network)
+                if not any(
+                    candidate.overlaps(existing)
+                    for existing in (*used, *reserved)
+                    if existing.version == 4
+                )
+            ),
+            None,
+        )
+        if subnet is None:
+            raise RuntimeError("Нет отдельной подсети для live pool теста")
+        reserved.append(subnet)
+        return subnet
+
+    async def run(*args: str) -> str:
+        if args[:2] == ("network", "create"):
+            subnet = next_subnet()
+            args = (*args[:2], "--subnet", str(subnet), *args[2:])
+        return await original_docker(*args)
+
+    async def isolated_config(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        config = await original_isolated_config(*args, **kwargs)
+        for network in config["networks"].values():
+            network["ipam"] = {"config": [{"subnet": str(next_subnet())}]}
+            network["internal"] = True
+        return config
+
+    monkeypatch.setitem(globals(), "docker", run)
+    monkeypatch.setattr(test_runs, "isolated_config", isolated_config)
+
+
 @pytest.fixture
 def deliver_check(
     monkeypatch: pytest.MonkeyPatch,
@@ -94,7 +146,11 @@ class TestLivePool:
                 await asyncio.gather(
                     *(
                         pool.provision(
-                            docker, run, slot, ["postgres", "mysql", "redis"], django_workers=2
+                            docker,
+                            run,
+                            slot,
+                            ["postgres", "mysql", "redis"],
+                            django_workers=2,
                         )
                         for slot, run in enumerate(runs)
                     )
@@ -409,6 +465,18 @@ class TestLivePool:
                     break
                 await asyncio.sleep(0.2)
             await execution
+            async with factory() as db:
+                rows = list((await db.scalars(sa.select(Run))).all())
+            if not overlapped:
+                details = [
+                    {
+                        "status": row.status,
+                        "error": row.error,
+                        "logs": str(row.logs or "")[-2000:],
+                    }
+                    for row in rows
+                ]
+                pytest.fail(f"Три контейнера не перекрылись; результаты: {details}")
             assert overlapped, "Три контейнера должны реально работать одновременно"
             async with factory() as db:
                 rows = list((await db.scalars(sa.select(Run))).all())

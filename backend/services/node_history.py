@@ -89,7 +89,12 @@ async def accepted_plan_text(db_session: AsyncSession, task_id: uuid.UUID) -> st
         ),
     )
     return await db_session.scalar(
-        sa.select(sa.case((accepted, sa.func.coalesce(saved_plan, NodeLog.pending_plan_text))))
+        sa.select(
+            sa.type_coerce(
+                sa.case((accepted, sa.func.coalesce(saved_plan, NodeLog.pending_plan_text))),
+                sa.String,
+            )
+        )
         .select_from(NodeLog)
         .outerjoin(Node, Node.id == NodeLog.node_id)
         .where(

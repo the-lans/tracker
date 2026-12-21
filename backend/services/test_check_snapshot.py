@@ -113,7 +113,7 @@ async def create_frozen_command(
         return run
     finally:
         cleanup = asyncio.create_task(
-            asyncio.to_thread(shutil.rmtree, temporary, ignore_errors=True)
+            asyncio.to_thread(shutil.rmtree, temporary, ignore_errors=True, onerror=None)
         )
         try:
             await asyncio.shield(cleanup)
