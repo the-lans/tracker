@@ -90,8 +90,51 @@ class TestForward:
         env.client.start_test_pipeline.assert_not_awaited()
 
     @pytest.mark.parametrize("check", ["unit_lint", "integration"])
-    async def test_empty_pipeline_switches(self, fallback_env: SimpleNamespace, check: str) -> None:
+    @pytest.mark.parametrize("shared", [False, True])
+    async def test_local_services(
+        self,
+        fallback_env: SimpleNamespace,
+        check: str,
+        shared: bool,
+    ) -> None:
         env = fallback_env
+        env.repository.test_profile = {
+            **env.repository.test_profile,
+            "full_runner": "local",
+            "services": ["postgres", "redis"],
+            "shared_services": shared,
+        }
+        await env.db.commit()
+        run = await gitlab_test_runs.create_gitlab_run(
+            db=env.db,
+            task=env.task,
+            repository_id=env.repository.id,
+            check=check,
+            source="agent",
+            idempotency_key=uuid.uuid4(),
+        )
+        assert run.profile["shared_services"] is shared
+        assert run.provider == "tracker"
+        assert run.profile["services"] == ["postgres", "redis"]
+        assert run.profile["start_dependencies"][check] is True
+        assert run.profile["environment"]["POSTGRES_HOST"] == "test-postgres"
+        assert "test-redis" in run.profile["environment"]["TEST_REDIS_URL"]
+        request = run.profile["command_request"]
+        assert request["services"] == ["postgres", "redis"]
+        assert request["start_dependencies"] is False
+        env.client.start_test_pipeline.assert_not_awaited()
+
+    @pytest.mark.parametrize("check", ["unit_lint", "integration"])
+    @pytest.mark.parametrize("services", [[], ["postgres", "redis"]])
+    async def test_empty_pipeline_switches(
+        self,
+        fallback_env: SimpleNamespace,
+        check: str,
+        services: list[str],
+    ) -> None:
+        env = fallback_env
+        env.repository.test_profile = {**env.repository.test_profile, "services": services}
+        await env.db.commit()
         env.client.test_pipelines.return_value = []
         env.client.start_test_pipeline.side_effect = GitlabRequestRejectedError(
             "The resulting pipeline would have been empty", 400
@@ -106,6 +149,9 @@ class TestForward:
         )
         assert not await gitlab_test_runs.poll_remote(run.id)
         await env.db.refresh(run)
+        assert run.profile["services"] == services
+        assert run.profile["command_request"]["services"] == services
+        assert run.profile["command_request"]["start_dependencies"] is False
         assert run.provider == "tracker" and run.status == "queued"
         assert remote_state(run)["executor_switches"] == 1
         assert "GitLab TEST_PROFILE" not in run.profile["commands"][check]

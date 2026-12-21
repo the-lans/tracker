@@ -10,11 +10,23 @@ from typing import Any
 
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
-from services import test_runs
+from services import disk_monitor, test_runs
 from services.test_run_metrics import RunResources
 from services.test_run_metrics import TestRunMonitor as Monitor
 from services.test_run_results import ExecutionResult
 from tasks.celery_app import celery_app
+from tests.disk_support import sample
+
+
+# Эти сценарии проверяют выполнение и очистку, а не свободное место компьютера.
+# Проверки допуска при нехватке диска находятся в test_disk_cleanup/test_test_admission.
+def sample_test_filesystems(
+    paths: list[Path] | None = None,
+) -> tuple[list[disk_monitor.FilesystemSample], list[str]]:
+    return [sample(30)], []
+
+
+disk_monitor.sample_filesystems = sample_test_filesystems
 
 queue = os.environ["TRACKER_STABILITY_QUEUE"]
 celery_app.conf.task_routes = {

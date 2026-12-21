@@ -113,10 +113,9 @@ async def create_command_run(
     if request.timeout_seconds is not None:
         profile.timeout_seconds = request.timeout_seconds
     if not configured:
-        profile.pool_adapter = "generic"
         profile.environment = {**profile.environment, **connection_environment(request.services)}
     snapshot = TestExecutionProfile(
-        **profile.model_dump(),
+        **profile.model_dump(exclude={"services"}),
         runner_image=None
         if configured
         else os.environ.get(SESSION_IMAGE_ENV, DEFAULT_SESSION_IMAGE),
@@ -211,8 +210,8 @@ async def create_profile_check(
         if check == "integration"
         else None,
         idempotency_key=idempotency_key,
-        start_dependencies=profile.start_dependencies.get(
-            check, profile.local_runner == "compose" and check != "lint"
-        ),
+        start_dependencies=profile.local_runner == "compose"
+        and profile.start_dependencies.get(check, check != "lint"),
+        services=profile.services if profile.local_runner == "session" else [],
     )
     return await create_command_run(db, task=task, request=request, source=source)

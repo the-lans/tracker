@@ -192,7 +192,9 @@ async def create_gitlab_run(
                 check=selected,
                 idempotency_key=idempotency_key,
                 command=snapshot.commands[selected],
-                start_dependencies=snapshot.start_dependencies[selected],
+                start_dependencies=profile.local_runner == "compose"
+                and snapshot.start_dependencies[selected],
+                services=snapshot.services if profile.local_runner == "session" else [],
                 failure_exit_codes=snapshot.failure_exit_codes.get(selected),
             ),
         )

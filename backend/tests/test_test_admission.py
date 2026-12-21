@@ -21,7 +21,7 @@ from services.test_container_memory import MemorySnapshotError
 from services.test_resources import MIB
 from tasks.test_runs import execute_test_run
 
-PROFILE = {"pool_adapter": "generic", "memory_reservation_mb": 768}
+PROFILE = {"runner_image": "tracker-session:test", "memory_reservation_mb": 768}
 REAL_OBSERVE_STARTUP = admission.observe_startup
 
 
@@ -212,7 +212,11 @@ class TestAdmission:
 
     async def test_cold_pool(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(0, {})))
-        profile = {"pool_adapter": "shop-service", "memory_reservation_mb": 768}
+        profile = {
+            "runner_image": "tracker-session:test",
+            "services": ["postgres", "mysql", "redis"],
+            "memory_reservation_mb": 768,
+        }
         answers = [
             await admission.acquire(
                 AsyncMock(), uuid.uuid4(), profile, build=False, limits=admission.Policy()
@@ -295,7 +299,7 @@ class TestAdmission:
         ticket, reason = await admission.acquire(
             AsyncMock(),
             run,
-            {"pool_adapter": "shop-service"},
+            {"runner_image": "tracker-session:test", "services": ["postgres", "mysql", "redis"]},
             build=True,
             limits=admission.Policy(),
         )

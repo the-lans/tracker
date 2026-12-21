@@ -53,7 +53,6 @@ from services.test_build_context import prepare_local_base_images
 from services.test_command_checks import session_check_config
 from services.test_preflight import validate_docker_storage, validate_environment, validate_storage
 from services.test_processes import capture_command
-from services.test_profile import detect_pool_adapter
 from services.test_profile_types import TestExecutionProfile
 from services.test_pytest_diagnostics import FailureStream, reporter_command, reporter_volume
 from services.test_resources import (
@@ -925,11 +924,6 @@ async def prepare(executor: ComposeExecutor) -> None:
         # Поток копирования должен закончить запись до удаления снимка.
         await copying
         raise
-    if profile.shared_services and profile.pool_adapter is None and not profile.runner_image:
-        profile.pool_adapter = detect_pool_adapter(snapshot)
-        if profile.pool_adapter is not None:
-            run.profile = {**run.profile, "pool_adapter": profile.pool_adapter}
-            await update_run(run.id, profile=run.profile)
     if executor.resource_monitor is not None and run.profile.get("memory_history"):
         keys = await asyncio.to_thread(
             test_memory_history.configuration_keys, run.profile, snapshot, run.check
@@ -995,18 +989,10 @@ async def prepare(executor: ComposeExecutor) -> None:
     validate_storage(executor.directory, profile)
     validate_storage(resolve_user_files_root(), profile)
     await validate_docker_storage(docker_command, profile)
-    if profile.pool_adapter in {"shop-service", "master-api"}:
-        app_environment.setdefault("PYTEST_WORKERS", profile.environment.get("PYTEST_WORKERS", "1"))
-    workers = str(
-        profile.environment.get("PYTEST_WORKERS", app_environment.get("PYTEST_WORKERS", "0"))
-    )
-    django_workers = (
-        int(workers)
-        if workers.isdecimal() and int(workers) <= test_service_pool.MAX_DJANGO_WORKERS
-        else None
-    )
     pooled_roles: list[str] = []
-    if profile.shared_services and (profile.pool_adapter or profile.runner_image) and ticket:
+    # Общий пул применяется только к внутреннему образу с известным контрактом DSN.
+    # Compose репозитория всегда сохраняет собственные зависимости и подключения.
+    if profile.shared_services and profile.runner_image and ticket:
         candidates = {
             key: value for key, value in config["services"].items() if key != profile.service
         }
@@ -1038,13 +1024,7 @@ async def prepare(executor: ComposeExecutor) -> None:
         custom_connection = bool(
             connection_keys & {"DATABASE_URL", "SQLALCHEMY_DATABASE_URI", "DB_URL"}
         )
-        django_supported = profile.pool_adapter != "shop-service" or django_workers is not None
-        if (
-            candidates
-            and len(supported) == len(candidates)
-            and not custom_connection
-            and django_supported
-        ):
+        if candidates and len(supported) == len(candidates) and not custom_connection:
             pooled_roles = sorted(set(supported.values()))
             config["services"] = {profile.service: config["services"][profile.service]}
             config["services"][profile.service]["depends_on"] = {}
@@ -1129,21 +1109,7 @@ async def prepare(executor: ComposeExecutor) -> None:
             run.id,
             ticket["slot"],
             pooled_roles,
-            **(
-                {"django_workers": django_workers or 0}
-                if profile.pool_adapter == "shop-service"
-                else {}
-            ),
         )
-        if "postgres" in pooled_roles and profile.pool_adapter == "shop-service":
-            values["PYTEST_ADDOPTS"] = (
-                str(
-                    profile.environment.get(
-                        "PYTEST_ADDOPTS", app_environment.get("PYTEST_ADDOPTS") or ""
-                    )
-                )
-                + " --reuse-db"
-            )
         run.profile = {**run.profile, "environment": {**profile.environment, **values}}
         await update_run(run.id, profile=run.profile)
         network = project_name(run.id) + "-services"

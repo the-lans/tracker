@@ -87,13 +87,19 @@ test("lint по умолчанию без зависимостей, при не�
   })));
 });
 
-test("адаптер пула включается только явным выбором", async ({ api }) => {
+test("локальное окружение выбирается без адаптера репозитория", async ({ api }) => {
   const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository, test_profile: profile }} />);
-  await user.click(screen.getByRole("combobox", { name: "Переиспользование тестовых сервисов" }));
-  await user.click(screen.getByRole("option", { name: "Адаптер shop-service" }));
+  expect(screen.getByLabelText("Compose-файлы")).toBeVisible();
+  expect(screen.queryByText("Адаптер shop-service")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("combobox", { name: "Локальное окружение" }));
+  await user.click(screen.getByRole("option", { name: "Контейнер сессии Tracker" }));
+  expect(screen.queryByLabelText("Compose-файлы")).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Сервис выполнения")).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Запускать зависимости Compose")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("switch", { name: "PostgreSQL" }));
   await user.click(screen.getByRole("button", { name: "Сохранить" }));
   await waitFor(() => expect(api.mutations()).toContainEqual(expect.objectContaining({
-    method: "PATCH", body: { test_profile: expect.objectContaining({ pool_adapter: "shop-service", shared_services: true }) },
+    method: "PATCH", body: { test_profile: expect.objectContaining({ local_runner: "session", services: ["postgres"], start_dependencies: {} }) },
   })));
 });
 
@@ -322,4 +328,16 @@ test("общий образ не предлагает несовместимый
   }
   await user.click(screen.getByRole("button", { name: "Сохранить" }));
   expect(api.mutations()[0]).toMatchObject({ body: { test_profile: { local_runner: "session", start_dependencies: {} } } });
+});
+
+test("сохранение профиля сохраняет прежний запрет переиспользования сервисов", async ({ api }) => {
+  const { user } = renderWithProviders(<RepositoryTestingForm repository={{ ...repository,
+    test_profile: { ...profile, local_runner: "session", services: ["redis"], shared_services: false },
+  }} />);
+  await user.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(api.mutations()).toContainEqual(expect.objectContaining({
+    method: "PATCH", body: { test_profile: expect.objectContaining({
+      local_runner: "session", services: ["redis"], shared_services: false,
+    }) },
+  })));
 });

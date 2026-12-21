@@ -120,23 +120,31 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
       onError: toastError("Не удалось сохранить профиль") });
   }
   return <div className="flex flex-col gap-3">
-    <div><Label htmlFor="check-files">Compose-файлы</Label>
-      <Textarea id="check-files" value={files} onChange={(e) => setFiles(e.target.value)} />
-      <p className="text-small text-text-3">Относительные пути, каждый с новой строки. Порядок учитывается.</p></div>
-    <div><Label htmlFor="check-pool-adapter">Переиспользование тестовых сервисов</Label>
-      <Select value={profile.shared_services === false ? "none" : profile.pool_adapter ?? "none"}
-        onValueChange={(value) => setProfile({ ...profile, shared_services: value !== "none",
-          pool_adapter: value === "none" ? null : value as TestProfile["pool_adapter"] })}>
-        <SelectTrigger id="check-pool-adapter"><SelectValue /></SelectTrigger>
+    <div><Label htmlFor="local-runner">Локальное окружение</Label>
+      <Select value={profile.local_runner ?? "compose"}
+        onValueChange={value => setProfile({ ...profile, local_runner: value as TestProfile["local_runner"] })}>
+        <SelectTrigger id="local-runner"><SelectValue /></SelectTrigger>
         <SelectContent>
-          <SelectItem value="none">Отдельное окружение Compose</SelectItem>
-          <SelectItem value="shop-service">Адаптер shop-service</SelectItem>
-          <SelectItem value="master-api">Адаптер master-api</SelectItem>
-          <SelectItem value="generic">Стандартные тестовые DSN Tracker</SelectItem>
+          <SelectItem value="compose">Отдельное окружение Compose</SelectItem>
+          <SelectItem value="session">Контейнер сессии Tracker</SelectItem>
         </SelectContent>
       </Select>
-      <p className="text-small text-text-3">Адаптер выбирается явно. Пользовательские адреса подключения и инициализация БД остаются в отдельном окружении.</p>
+      <p className="text-small text-text-3">Compose запускает сервисы репозитория отдельно для каждого прогона. В контейнере сессии команды используют установленные в его образе инструменты; необходимые подключения и подготовку задайте явно.</p>
     </div>
+    {profile.local_runner === "session" && <fieldset className="space-y-2 rounded border border-border p-3">
+      <legend className="px-1 text-sm font-bold text-text">Тестовые сервисы</legend>
+      {(["postgres", "mysql", "redis"] as const).map(service => <div key={service} className="flex items-center gap-2">
+        <Switch id={`test-service-${service}`} checked={(profile.services ?? []).includes(service)}
+          onCheckedChange={checked => setProfile({ ...profile, services: checked
+            ? [...(profile.services ?? []), service]
+            : (profile.services ?? []).filter(value => value !== service) })} />
+        <Label htmlFor={`test-service-${service}`}>{({ postgres: "PostgreSQL", mysql: "MySQL", redis: "Redis" })[service]}</Label>
+      </div>)}
+      <p className="text-small text-text-3">Для полного локального прогона Tracker подготовит изолированные подключения TEST_POSTGRES_DSN, TEST_MYSQL_DSN и TEST_REDIS_URL к выбранным сервисам. Если приложение использует другие имена переменных, задайте их в команде. Схему БД готовит команда тестов.</p>
+    </fieldset>}
+    {profile.local_runner !== "session" && <div><Label htmlFor="check-files">Compose-файлы</Label>
+      <Textarea id="check-files" value={files} onChange={(e) => setFiles(e.target.value)} />
+      <p className="text-small text-text-3">Тестовые Compose-файлы по порядку, каждый с новой строки. Они должны описывать зависимости, подключения и подготовку БД. Tracker не подставляет настройки конкретного репозитория.</p></div>}
     <div><Label htmlFor="check-memory-estimate">Оценка памяти прогона: RAM + swap, МиБ</Label>
       <Input id="check-memory-estimate" type="number" min={128} max={1048576}
         value={profile.memory_reservation_mb ?? 256}
@@ -161,8 +169,8 @@ export function RepositoryTestingForm({ repository }: { repository: Repository }
         setProfile({ ...profile, gitlab });
         if (gitlab && !profile.gitlab && gitlab.project_id === 0) project.mutate(0);
       }} />
-    <div><Label htmlFor="check-service">Сервис выполнения</Label>
-      <Input id="check-service" value={profile.service} onChange={(e) => setProfile({ ...profile, service: e.target.value })} /></div>
+    {profile.local_runner !== "session" && <div><Label htmlFor="check-service">Сервис выполнения</Label>
+      <Input id="check-service" value={profile.service} onChange={(e) => setProfile({ ...profile, service: e.target.value })} /></div>}
     <div><Label htmlFor="check-workdir">Рабочая директория в контейнере</Label>
       <Input id="check-workdir" placeholder="Из настроек сервиса или образа"
         value={profile.working_directory ?? ""}

@@ -18,6 +18,7 @@ from db.models.tasks import Task
 from db.models.test_runs import TestRun
 from services.errors import ConflictError, ValidationError
 from services.session_container import DEFAULT_SESSION_IMAGE, SESSION_IMAGE_ENV
+from services.session_test_environment import connection_environment
 from services.task_workspace import task_repos_path
 from services.test_attempts import MAX_SAVED_ATTEMPTS, restart_attempt
 from services.test_check_snapshot import freeze_snapshot
@@ -79,7 +80,8 @@ def local_profile(profile: TestProfile, check: str) -> TestExecutionProfile:
     )
     if profile.local_runner == "session":
         snapshot.runner_image = os.environ.get(SESSION_IMAGE_ENV, DEFAULT_SESSION_IMAGE)
-        snapshot.pool_adapter = "generic"
+        snapshot.start_dependencies[check] = bool(snapshot.services)
+        snapshot.environment = {**snapshot.environment, **connection_environment(snapshot.services)}
     return snapshot
 
 
@@ -109,7 +111,9 @@ async def freeze_local_run(
         idempotency_key=run.idempotency_key,
         command=snapshot.commands[run.check],
         check=run.check,
-        start_dependencies=snapshot.start_dependencies[run.check],
+        start_dependencies=snapshot.local_runner == "compose"
+        and snapshot.start_dependencies[run.check],
+        services=snapshot.services if snapshot.local_runner == "session" else [],
         failure_exit_codes=snapshot.failure_exit_codes.get(run.check),
         gitlab_profile="unit_lint" if run.check == "unit_lint" else "integration",
     ).model_dump(mode="json", exclude={"retry"})
