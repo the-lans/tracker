@@ -61,7 +61,7 @@ class TestDiskAdmission:
         free = [4]
         monkeypatch.setattr(disk, "sample_filesystems", lambda: ([sample(free[0])], []))
         run = uuid.uuid4()
-        profile = {"pool_adapter": "generic", "memory_reservation_mb": 128}
+        profile = {"runner_image": "tracker-session:test", "memory_reservation_mb": 128}
 
         async def acquire() -> tuple[dict[str, Any] | None, str | None]:
             return await admission.acquire(
@@ -94,7 +94,7 @@ class TestDiskAdmission:
         ticket, reason = await admission.acquire(
             AsyncMock(),
             uuid.uuid4(),
-            {"pool_adapter": "generic"},
+            {"runner_image": "tracker-session:test"},
             build=True,
             limits=admission.Policy(),
             diagnostics=details,
@@ -106,7 +106,7 @@ class TestDiskAdmission:
         _, reason = await admission.acquire(
             AsyncMock(),
             uuid.uuid4(),
-            {"pool_adapter": "generic"},
+            {"runner_image": "tracker-session:test"},
             build=True,
             limits=admission.Policy(),
             diagnostics=details,

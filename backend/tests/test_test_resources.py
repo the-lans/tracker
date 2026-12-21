@@ -14,6 +14,8 @@ import pytest
 from db.models.test_runs import TestRun
 from services import docker_mounts, test_admission, test_runs, test_service_pool
 from services.errors import ValidationError
+from services.local_full_checks import local_profile
+from services.test_profile_types import TestProfile as Profile
 from services.test_resources import MIB, limit_test_services, memory_bytes
 from services.test_resources import TestResourceBudget as Budget
 from services.test_run_metrics import RunResources, TestRunMonitor
@@ -410,109 +412,6 @@ class TestBuilderDiagnosticOrder:
         )
 
 
-@pytest.mark.parametrize(
-    "adapter,custom,legacy",
-    [
-        (None, False, False),
-        ("shop-service", True, False),
-        ("shop-service", False, False),
-        ("master-api", False, False),
-        ("generic", False, False),
-        (None, False, True),
-        (None, True, True),
-    ],
-)
-@pytest.mark.parametrize("named_volume", [False, True])
-@pytest.mark.parametrize("check", ["unit", "focused", "lint"])
-async def test_pool_adapter_preserves_unknown_contract(
-    *,
-    repos_root: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    adapter: str | None,
-    custom: bool,
-    legacy: bool,
-    named_volume: bool,
-    check: str,
-) -> None:
-    repository = repos_root / "repository"
-    (repository / ".git").mkdir(parents=True)
-    (repository / "compose.yml").write_text("services: {}")
-    if legacy:
-        settings = repository / "app/shop_service/settings.py"
-        settings.parent.mkdir(parents=True)
-        settings.touch()
-    directory = repos_root / "runs" / "run"
-    directory.mkdir(parents=True)
-    run = TestRun(
-        id=uuid.uuid4(),
-        task_id=uuid.uuid4(),
-        logs="",
-        check=check,
-        repository_name="repository",
-        profile={
-            "pool_adapter": adapter,
-            "commands": {check: "true"},
-            "start_dependencies": {check: True},
-        },
-    )
-    executor = test_runs.ComposeExecutor(run, directory)
-    executor.admission = {"slot": 0, "memory": 2048 * MIB}
-    config = {
-        "services": {
-            "app": {
-                "environment": {"DATABASE_URL": "postgres://db/test"} if custom else {},
-                "depends_on": {"db": {}},
-            },
-            "db": {"image": "postgres:16-alpine"},
-        }
-    }
-    monkeypatch.setattr(executor, "command", AsyncMock(return_value=json.dumps(config)))
-    mount = (
-        docker_mounts.RootMount("volume", "tracker_task_repos", str(repos_root))
-        if named_volume
-        else None
-    )
-    monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=mount))
-    monkeypatch.setattr(docker_mounts, "resolve_root_mount", AsyncMock(return_value=mount))
-    monkeypatch.setattr(test_runs, "prepare_local_base_images", AsyncMock())
-    monkeypatch.setattr(test_runs, "update_run", AsyncMock())
-    monkeypatch.setattr(test_service_pool, "resolve_repos_root", lambda: repos_root)
-    provision = AsyncMock(return_value={"POSTGRES_HOST": "pooled"})
-    monkeypatch.setattr(test_service_pool, "provision", provision)
-    monkeypatch.setattr(test_service_pool, "attach_network", AsyncMock())
-    monkeypatch.setattr(test_admission, "runtime", AsyncMock(return_value=2048 * MIB))
-    monkeypatch.setattr(test_admission, "reserve_pool", AsyncMock(return_value=2048 * MIB))
-    await test_runs.prepare(executor)
-    result = json.loads((directory / "compose.json").read_text())
-    assert executor.pytest_reporter
-    reporter = next(
-        volume
-        for volume in result["services"]["app"]["volumes"]
-        if volume["target"] == "/opt/tracker-pytest"
-    )
-    assert reporter["read_only"] is True
-    if named_volume:
-        assert reporter["type"] == "volume"
-        assert result["volumes"][reporter["source"]] == {
-            "external": True,
-            "name": "tracker_task_repos",
-        }
-        assert reporter["volume"]["subpath"] == "runs/run/pytest-reporter"
-    else:
-        assert reporter["type"] == "bind"
-    if (adapter is None and not legacy) or custom:
-        provision.assert_not_awaited()
-        assert "db" in result["services"]
-        if custom:
-            assert result["services"]["app"]["environment"]["DATABASE_URL"] == "postgres://db/test"
-    else:
-        provision.assert_awaited_once()
-        assert "db" not in result["services"]
-        assert run.profile["pool_adapter"] == (adapter or "shop-service")
-        if adapter != "generic":
-            assert result["services"]["app"]["environment"]["PYTEST_WORKERS"] == "1"
-
-
 class TestCombinedLimits:
     def test_swap_and_repeated_configuration(self) -> None:
         services: dict[str, Any] = {"app": {}}
@@ -581,3 +480,151 @@ class TestApplicationMemoryPolicy:
             assert "memory" not in app["deploy"]["resources"]["reservations"]
             assert "cpus" not in app and app["pids_limit"] == 32
             assert app["read_only"] and app["security_opt"] == ["no-new-privileges:true"]
+
+
+class TestComposeEnvironment:
+    @pytest.mark.parametrize(
+        "adapter,custom,legacy",
+        [
+            (None, False, False),
+            ("shop-service", True, False),
+            ("shop-service", False, False),
+            ("master-api", False, False),
+            ("generic", False, False),
+            (None, False, True),
+            (None, True, True),
+        ],
+    )
+    @pytest.mark.parametrize("named_volume", [False, True])
+    @pytest.mark.parametrize("check", ["unit", "focused", "lint"])
+    async def test_connections(
+        self,
+        *,
+        repos_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        adapter: str | None,
+        custom: bool,
+        legacy: bool,
+        named_volume: bool,
+        check: str,
+    ) -> None:
+        repository = repos_root / "repository"
+        (repository / ".git").mkdir(parents=True)
+        (repository / "compose.yml").write_text("services: {}")
+        if legacy:
+            settings = repository / "app/shop_service/settings.py"
+            settings.parent.mkdir(parents=True)
+            settings.touch()
+        directory = repos_root / "runs" / "run"
+        directory.mkdir(parents=True)
+        run = TestRun(
+            id=uuid.uuid4(),
+            task_id=uuid.uuid4(),
+            logs="",
+            check=check,
+            repository_name="repository",
+            profile={
+                "pool_adapter": adapter,
+                "commands": {check: "true"},
+                "environment": {"PYTEST_WORKERS": "4", "PYTEST_ADDOPTS": "--maxfail=1"},
+                "start_dependencies": {check: True},
+            },
+        )
+        executor = test_runs.ComposeExecutor(run, directory)
+        executor.admission = {"slot": 0, "memory": 2048 * MIB}
+        config = {
+            "services": {
+                "app": {
+                    "environment": {"DATABASE_URL": "postgres://db/test"} if custom else {},
+                    "depends_on": {"db": {}},
+                },
+                "db": {"image": "postgres:16-alpine"},
+            }
+        }
+        monkeypatch.setattr(executor, "command", AsyncMock(return_value=json.dumps(config)))
+        mount = (
+            docker_mounts.RootMount("volume", "tracker_task_repos", str(repos_root))
+            if named_volume
+            else None
+        )
+        monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=mount))
+        monkeypatch.setattr(docker_mounts, "resolve_root_mount", AsyncMock(return_value=mount))
+        monkeypatch.setattr(test_runs, "prepare_local_base_images", AsyncMock())
+        monkeypatch.setattr(test_runs, "update_run", AsyncMock())
+        monkeypatch.setattr(test_service_pool, "resolve_repos_root", lambda: repos_root)
+        provision = AsyncMock(return_value={"POSTGRES_HOST": "pooled"})
+        monkeypatch.setattr(test_service_pool, "provision", provision)
+        monkeypatch.setattr(test_service_pool, "attach_network", AsyncMock())
+        monkeypatch.setattr(test_admission, "runtime", AsyncMock(return_value=2048 * MIB))
+        monkeypatch.setattr(test_admission, "reserve_pool", AsyncMock(return_value=2048 * MIB))
+        await test_runs.prepare(executor)
+        result = json.loads((directory / "compose.json").read_text())
+        assert executor.pytest_reporter
+        reporter = next(
+            volume
+            for volume in result["services"]["app"]["volumes"]
+            if volume["target"] == "/opt/tracker-pytest"
+        )
+        assert reporter["read_only"] is True
+        if named_volume:
+            assert reporter["type"] == "volume"
+            assert result["volumes"][reporter["source"]] == {
+                "external": True,
+                "name": "tracker_task_repos",
+            }
+            assert reporter["volume"]["subpath"] == "runs/run/pytest-reporter"
+        else:
+            assert reporter["type"] == "bind"
+        provision.assert_not_awaited()
+        assert "db" in result["services"]
+        environment = result["services"]["app"]["environment"]
+        if custom:
+            assert environment["DATABASE_URL"] == "postgres://db/test"
+        assert environment["PYTEST_WORKERS"] == "4"
+        assert environment["PYTEST_ADDOPTS"] == "--maxfail=1"
+
+
+class TestSessionServices:
+    async def test_pool_opt_out(
+        self,
+        repos_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        repository = repos_root / "repository"
+        (repository / ".git").mkdir(parents=True)
+        directory = repos_root / "runs" / "run"
+        directory.mkdir(parents=True)
+        settings = Profile.model_validate(
+            {
+                "local_runner": "session",
+                "pool_adapter": "generic",
+                "shared_services": False,
+                "services": ["redis"],
+                "commands": {"unit": "redis-cli ACL LIST", "lint": "true"},
+            }
+        )
+        run = TestRun(
+            id=uuid.uuid4(),
+            task_id=uuid.uuid4(),
+            repository_name="repository",
+            check="unit_lint",
+            logs="",
+            profile=local_profile(settings, "unit_lint").model_dump(),
+        )
+        executor = test_runs.ComposeExecutor(run, directory)
+        executor.admission = {"slot": 0, "memory": 2048 * MIB}
+        monkeypatch.setattr(executor, "command", AsyncMock(return_value=""))
+        monkeypatch.setattr(test_runs, "resolve_root_mount", AsyncMock(return_value=None))
+        monkeypatch.setattr(docker_mounts, "resolve_root_mount", AsyncMock(return_value=None))
+        monkeypatch.setattr(test_admission, "runtime", AsyncMock(return_value=2048 * MIB))
+        provision = AsyncMock(side_effect=AssertionError("Пул отключён пользователем"))
+        monkeypatch.setattr(test_service_pool, "provision", provision)
+        await test_runs.prepare(executor)
+        config = json.loads((directory / "compose.json").read_text())
+        provision.assert_not_awaited()
+        assert run.profile["shared_services"] is False
+        assert set(config["services"]) == {"app", "test-redis"}
+        assert config["services"]["app"]["depends_on"] == {
+            "test-redis": {"condition": "service_healthy"}
+        }
+        assert "test-redis" in config["services"]["app"]["environment"]["TEST_REDIS_URL"]

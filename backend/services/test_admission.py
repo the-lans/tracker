@@ -61,12 +61,7 @@ def expected_roles(profile: dict[str, Any]) -> list[str]:
         return []
     if not profile.get("shared_services", True):
         return []
-    adapter = profile.get("pool_adapter")
-    if adapter == "shop-service":
-        return ["postgres", "mysql", "redis"]
-    if adapter == "master-api":
-        return ["mysql", "redis"]
-    if adapter == "generic" or profile.get("runner_image"):
+    if profile.get("runner_image"):
         return list(profile.get("services", []))
     return []
 

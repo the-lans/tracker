@@ -1182,9 +1182,9 @@ export interface GitlabRemoteCheck {
 export interface TestProfile {
   full_runner?: "auto" | "gitlab" | "local";
   local_runner?: "compose" | "session";
-  gitlab?: GitlabTestConfig | null;
-  pool_adapter?: "shop-service" | "master-api" | "generic" | null;
+  services?: ("mysql" | "postgres" | "redis")[];
   shared_services?: boolean;
+  gitlab?: GitlabTestConfig | null;
   memory_reservation_mb?: number;
   start_dependencies?: Record<string, boolean>;
   failure_exit_codes?: Record<string, number[]>;

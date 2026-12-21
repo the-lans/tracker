@@ -18,7 +18,6 @@ from db.models.test_runs import TestRun
 from db.session import async_session_factory
 from services.task_workspace import task_repos_path
 from services.test_build_cache import cache_state
-from services.test_profile import detect_pool_adapter
 from services.test_resources import MIB
 
 HISTORY_LIMIT = 20
@@ -128,7 +127,7 @@ def configuration_keys(profile: dict[str, Any], source: Path, check: str) -> dic
         key: profile.get(key)
         for key in (
             "start_dependencies",
-            "pool_adapter",
+            "shared_services",
             "services",
             "working_directory",
         )
@@ -183,10 +182,6 @@ async def prepare(run: TestRun) -> dict[str, Any]:
         if task is None:
             return {}
         source = Path(task_repos_path(task)) / run.repository_name
-        if run.profile.get("shared_services", True) and run.profile.get("pool_adapter") is None:
-            adapter = detect_pool_adapter(source)
-            if adapter:
-                run.profile = {**run.profile, "pool_adapter": adapter}
         keys = await asyncio.to_thread(configuration_keys, run.profile, source, run.check)
         rows = list(
             (

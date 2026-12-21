@@ -1,4 +1,6 @@
-"""Регрессии CPU, старых профилей и параллельного кеша без тестового приложения."""
+"""
+Регрессии CPU, старых профилей и параллельного кеша без тестового приложения.
+"""
 
 from __future__ import annotations
 
@@ -16,8 +18,10 @@ from db.models.test_runs import TestRun as Run
 from services import docker_mounts
 from services import test_build_cache as cache
 from services import test_service_pool as pool
+from services.local_full_checks import local_profile
+from services.test_command_checks import session_check_config
 from services.test_container_memory import container_memory
-from services.test_profile import detect_pool_adapter
+from services.test_profile import detect_directory
 from services.test_profile_types import TestProfile as Profile
 from services.test_pytest_diagnostics import reporter_volume
 from services.test_resources import MIB, limit_test_services
@@ -47,22 +51,6 @@ def test_cpu_aliases_removed_without_losing_isolation(main: str | None) -> None:
     assert app["cpu_shares"] == 1024 and app["pids_limit"] == 32
     assert "cpus" not in app["deploy"]["resources"]["limits"]
     assert "cpus" not in app["deploy"]["resources"]["reservations"]
-
-
-@pytest.mark.parametrize(
-    "paths,expected",
-    [
-        (["app/shop_service/settings.py"], "shop-service"),
-        (["app/core/settings.py", "app/external/clients/redis_client.py"], "master-api"),
-        (["app/core/settings.py"], None),
-    ],
-)
-def test_legacy_adapter_uses_files(tmp_path: Path, paths: list[str], expected: str | None) -> None:
-    for path in paths:
-        file = tmp_path / path
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.touch()
-    assert detect_pool_adapter(tmp_path) == expected
 
 
 def test_separate_time_budgets() -> None:
@@ -294,3 +282,94 @@ class TestReporterVolume:
             assert reporter["source"] == str(expected)
         repeated = await reporter_volume(directory, tmp_path, volumes=volumes)
         assert repeated == reporter  # Повтор не создаёт ещё одно объявление тома.
+
+
+class TestProfileCompatibility:
+    @pytest.mark.parametrize(
+        "paths",
+        [
+            ["app/shop_service/settings.py"],
+            ["app/core/settings.py", "app/external/clients/redis_client.py"],
+            ["app/core/settings.py"],
+        ],
+    )
+    def test_compose_detection(self, tmp_path: Path, paths: list[str]) -> None:
+        for path in paths:
+            file = tmp_path / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+        (tmp_path / "compose.yml").write_text("services: {app: {image: python:3.12}}")
+        profile = detect_directory(tmp_path)
+        assert profile.local_runner == "compose"
+        assert profile.service == "app"
+        assert "pool_adapter" not in profile.model_dump()
+
+    @pytest.mark.parametrize("adapter", ["shop-service", "master-api", "generic", None])
+    @pytest.mark.parametrize("shared", [False, True])
+    def test_legacy_settings(self, adapter: str | None, shared: bool) -> None:
+        original = {
+            "pool_adapter": adapter,
+            "shared_services": shared,
+            "compose_files": ["compose.yml", "compose.test.yml"],
+            "service": "test-runner",
+            "commands": {"unit": "pytest --reuse-db"},
+            "environment": {"PYTEST_WORKERS": "2", "DATABASE_URL": "postgres://db/test"},
+            "start_dependencies": {"unit": True, "lint": False},
+        }
+        profile = Profile.model_validate(original)
+        saved = profile.model_dump()
+        assert "pool_adapter" not in saved
+        assert saved["shared_services"] is shared
+        for key in ("compose_files", "service", "commands", "environment", "start_dependencies"):
+            assert saved[key] == original[key]
+        assert original["pool_adapter"] == adapter  # Чтение не изменяет JSON в ORM.
+        assert Profile.model_validate(saved) == profile
+
+
+class TestSessionServices:
+    @pytest.mark.parametrize("check", ["unit_lint", "integration"])
+    def test_full_profile(self, check: str) -> None:
+        profile = Profile(
+            local_runner="session",
+            services=["postgres", "redis"],
+            commands={
+                "unit": "pytest tests/unit",
+                "lint": "ruff check .",
+                "integration": "pytest tests/integration",
+            },
+            environment={"CUSTOM_TEST_FLAG": "enabled", "POSTGRES_HOST": "old-test-host"},
+        )
+        snapshot = local_profile(profile, check)
+        config = session_check_config(snapshot, Path("/tmp/snapshot"))
+        assert snapshot.start_dependencies[check]
+        assert set(config["services"]) == {"app", "test-postgres", "test-redis"}
+        assert "test-postgres" in snapshot.environment["TEST_POSTGRES_DSN"]
+        assert "test-redis" in snapshot.environment["TEST_REDIS_URL"]
+        assert snapshot.environment["CUSTOM_TEST_FLAG"] == "enabled"
+        assert profile.environment == {
+            "CUSTOM_TEST_FLAG": "enabled",
+            "POSTGRES_HOST": "old-test-host",
+        }
+        assert snapshot.environment["POSTGRES_HOST"] == "test-postgres"
+        assert (
+            profile.commands.get(check) is None
+            or profile.commands[check] == snapshot.commands[check]
+        )
+
+    def test_unique_services(self) -> None:
+        profile = Profile(local_runner="session", services=["redis", "postgres", "redis"])
+        assert profile.services == ["postgres", "redis"]
+
+    @pytest.mark.parametrize("check", ["unit_lint", "integration"])
+    def test_pool_opt_out(self, check: str) -> None:
+        profile = Profile.model_validate(
+            {
+                "local_runner": "session",
+                "pool_adapter": "generic",
+                "shared_services": False,
+                "services": ["redis"],
+                "commands": {"unit": "true", "lint": "true", "integration": "true"},
+            }
+        )
+        assert Profile.model_validate(profile.model_dump()).shared_services is False
+        assert local_profile(profile, check).shared_services is False

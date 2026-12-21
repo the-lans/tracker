@@ -106,18 +106,21 @@ class TestCommandChecks:
         task, repository = configured_task
         repository.test_profile = {
             "local_runner": "session",
+            "services": ["postgres", "redis"],
             "commands": {"unit": "true"},
             "start_dependencies": {"unit": True},
         }
         await db_session.commit()
-        with pytest.raises(ValidationError, match="services вместо start_dependencies"):
-            await create_profile_check(
-                db=db_session,
-                task=task,
-                repository_id=repository.id,
-                check="unit",
-                idempotency_key=uuid.uuid4(),
-            )
+        run = await create_profile_check(
+            db=db_session,
+            task=task,
+            repository_id=repository.id,
+            check="unit",
+            idempotency_key=uuid.uuid4(),
+        )
+        assert run.profile["services"] == ["postgres", "redis"]
+        assert run.profile["start_dependencies"]["unit"] is True
+        assert "test-postgres" in run.profile["environment"]["TEST_POSTGRES_DSN"]
 
     async def test_profile_snapshot(
         self, configured_task: tuple[Task, Repository], db_session: AsyncSession
@@ -200,7 +203,7 @@ class TestCommandChecks:
         )
         assert run.provider == "tracker"
         assert run.profile["runner_image"] == "tracker-session:recorded"
-        assert run.profile["pool_adapter"] == "generic"
+        assert "pool_adapter" not in run.profile
         assert run.profile["environment"]["EXAMPLE_TEST_FLAG"] == "yes"
         assert run.profile["services"] == services
         assert run.profile["gitlab"]["project_id"] == 77
@@ -255,7 +258,7 @@ class TestCommandChecks:
         executor.command = AsyncMock(return_value="")  # type: ignore[method-assign]
         await test_runs.prepare(executor)
         manifest = json.loads((directory / "compose.json").read_text())
-        assert run.profile["pool_adapter"] == "generic"
+        assert "pool_adapter" not in run.profile
         assert executor.pytest_reporter
         reporter = next(
             volume

@@ -150,6 +150,16 @@ _GIT_STUB = f"""#!/bin/sh
 echo "git $*" >> "$STUB_LOG"
 case "$*" in
   *"rev-parse --verify"*) echo "{_TARGET_SHA}" ;;
+  *"show "*":backend/services/test_profile_types.py"*)
+    case "$*" in
+      *" HEAD:"*) printf 'class TestProfile:\n    services: list\n' ;;
+      *)
+        if [ -f "$STUB_DIR/pre-full-runner" ]; then
+          printf 'class TestProfile:\n    pass\nclass TestExecutionProfile:\n    services: list\n'
+        else
+          printf 'class TestProfile:\n    services: list\n'
+        fi ;;
+    esac ;;
   *"grep -q full_runner"*)
     case "$*" in
       *" HEAD "*) ;;
@@ -1800,7 +1810,8 @@ class TestProfileRollback:
     @pytest.fixture(autouse=True)
     async def _isolate_backups(self, db_session: AsyncSession) -> AsyncIterator[None]:
         cleanup = sa.text(
-            "DROP TABLE IF EXISTS deploy_full_test_profile_backups, deploy_test_profile_backups",
+            "DROP TABLE IF EXISTS deploy_full_test_profile_backups, deploy_test_profile_backups, "
+            "deploy_test_service_profile_backups",
         )
         await db_session.execute(cleanup)
         await db_session.commit()
@@ -1853,7 +1864,11 @@ class TestProfileRollback:
                 )
             ).all()
             backups: dict[str, list[Any]] = {}
-            for table in ("deploy_full_test_profile_backups", "deploy_test_profile_backups"):
+            for table in (
+                "deploy_full_test_profile_backups",
+                "deploy_test_profile_backups",
+                "deploy_test_service_profile_backups",
+            ):
                 exists = await env.db.scalar(sa.text("SELECT to_regclass(:name)"), {"name": table})
                 if exists:
                     backups[table] = (

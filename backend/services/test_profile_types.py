@@ -8,7 +8,7 @@ import re
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from services.gitlab_test_contract import GitlabTestConfig
 from services.test_run_results import (
@@ -46,6 +46,8 @@ class TestProfile(BaseModel):
     start_dependencies: dict[str, bool] = Field(default_factory=dict)
     failure_exit_codes: dict[str, list[int]] = Field(default_factory=dict)
     environment: dict[str, str] = Field(default_factory=dict)
+    services: list[Literal["mysql", "postgres", "redis"]] = Field(default_factory=list)
+    shared_services: bool = True
     timeout_seconds: int = Field(
         default=DEFAULT_TEST_TIMEOUT_SECONDS,
         ge=MIN_TEST_TIMEOUT_SECONDS,
@@ -65,9 +67,17 @@ class TestProfile(BaseModel):
     min_free_disk_mb: int = Field(default=0, ge=0, le=MAX_FREE_DISK_MB)
     min_free_inodes: int = Field(default=0, ge=0, le=MAX_FREE_INODES)
     report_paths: list[str] = Field(default_factory=list)
-    pool_adapter: Literal["shop-service", "master-api", "generic"] | None = None
-    shared_services: bool = True
     memory_reservation_mb: int = Field(default=256, ge=128, le=1048576)
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_settings(cls, value: Any) -> Any:
+        # Старые JSON-профили читаются без изменения команд и подключений.
+        # Compose больше не переводится в общий пул по имени репозитория.
+        if isinstance(value, dict):
+            value = dict(value)
+            value.pop("pool_adapter", None)
+        return value
 
     @property
     def total_timeout_seconds(self) -> int:
@@ -85,6 +95,11 @@ class TestProfile(BaseModel):
             if not value or path.is_absolute() or ".." in path.parts:
                 raise ValueError("Укажите относительный путь внутри репозитория")
         return paths
+
+    @field_validator("services")
+    @classmethod
+    def unique_services(cls, services: list[str]) -> list[str]:
+        return sorted(set(services))
 
     @field_validator("commands")
     @classmethod
@@ -130,7 +145,6 @@ class TestExecutionProfile(TestProfile):
     )
     memory_history: dict[str, Any] = Field(default_factory=dict)
     runner_image: str | None = None
-    services: list[Literal["mysql", "postgres", "redis"]] = Field(default_factory=list)
     command_request: dict[str, Any] | None = None
     local_commands: dict[str, str] | None = Field(
         default=None, exclude_if=lambda value: value is None

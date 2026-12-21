@@ -933,6 +933,23 @@ step_wait_idle() {
   done
 }
 
+# services раньше существовало только во внутреннем снимке TestExecutionProfile.
+# Проверяем объявление именно публичного поля, не исполняя код целевой версии.
+_repository_profile_supports_services() {
+  git -C "${INSTALL_DIR}" show "$1:backend/services/test_profile_types.py" 2>/dev/null | python3 -c '
+import ast, sys
+try:
+    tree = ast.parse(sys.stdin.read())
+except SyntaxError:
+    sys.exit(1)
+sys.exit(not any(
+    isinstance(node, ast.ClassDef) and node.name == "TestProfile" and any(
+        isinstance(field, ast.AnnAssign) and isinstance(field.target, ast.Name)
+        and field.target.id == "services" for field in node.body
+    ) for node in tree.body
+))'
+}
+
 # Откат на версию, которая не знает новых статусов задач (раздел 20.6):
 # прежний код не прочитал бы задачу с незнакомым статусом. Ждущие лимита
 # задачи уходят в failed (точка перезапуска — нода, которая ждала) или
@@ -945,6 +962,15 @@ step_wait_idle() {
 # здесь возвращает код на прежний коммит — сервер не изменён.
 _reset_unknown_task_statuses() {
   local commit="$1" previous="$2" query=""
+  # Отдельная копия позволяет промежуточной версии восстановить известные ей
+  # поля, не вернув services в несовместимый публичный профиль. Снимки test_runs
+  # не меняем: в них список сервисов поддерживался и раньше.
+  if ! _repository_profile_supports_services "${commit}"; then
+    query+="CREATE TABLE IF NOT EXISTS deploy_test_service_profile_backups (repository_id uuid PRIMARY KEY, original_profile jsonb NOT NULL, compatible_profile jsonb NOT NULL); "
+    query+="LOCK TABLE repositories IN SHARE ROW EXCLUSIVE MODE; "
+    query+="INSERT INTO deploy_test_service_profile_backups SELECT id, test_profile, test_profile - 'services' FROM repositories WHERE test_profile ? 'services' ON CONFLICT (repository_id) DO UPDATE SET original_profile = EXCLUDED.original_profile, compatible_profile = EXCLUDED.compatible_profile WHERE deploy_test_service_profile_backups.compatible_profile IS DISTINCT FROM EXCLUDED.original_profile; "
+    query+="UPDATE repositories SET test_profile = test_profile - 'services' WHERE test_profile ? 'services'; "
+  fi
   # Строгие JSON-схемы старого кода не знают выбор полного исполнителя
   # и внутренние команды резерва. Храним обе стороны преобразования:
   # правка профиля старой версией отменяет автоматическое восстановление.
@@ -1158,6 +1184,12 @@ step_restore_test_profiles() {
     query+="DO \$\$ DECLARE pending bigint; sample text; BEGIN SELECT COUNT(*), MIN(entity || ':' || entity_id::text) INTO pending, sample FROM deploy_full_test_profile_backups; IF pending > 0 THEN RAISE EXCEPTION 'Автоматическое восстановление тестовых профилей остановлено: % записей, пример %. Текущие настройки и резервные копии сохранены.', pending, sample USING HINT = 'Профиль изменён или преобразован старым установщиком. Сверьте его с deploy_full_test_profile_backups, подтвердите настройки вручную и повторите обновление.'; END IF; END \$\$; "
   fi
   query+="DO \$\$ DECLARE pending bigint; sample text; BEGIN SELECT COUNT(*), MIN(repository_id::text) INTO pending, sample FROM deploy_test_profile_backups; IF pending > 0 THEN RAISE EXCEPTION 'Автоматическое восстановление тестовых профилей остановлено: % записей, пример %. Текущие настройки и резервные копии сохранены.', pending, sample USING HINT = 'Профиль изменён или преобразован старым установщиком. Сверьте его с deploy_test_profile_backups, подтвердите настройки вручную и повторите обновление.'; END IF; END \$\$; "
+  if _repository_profile_supports_services HEAD; then
+    query+="CREATE TABLE IF NOT EXISTS deploy_test_service_profile_backups (repository_id uuid PRIMARY KEY, original_profile jsonb NOT NULL, compatible_profile jsonb NOT NULL); "
+    query+="UPDATE repositories SET test_profile = deploy_test_service_profile_backups.original_profile FROM deploy_test_service_profile_backups WHERE repositories.id = deploy_test_service_profile_backups.repository_id AND repositories.test_profile IS NOT DISTINCT FROM deploy_test_service_profile_backups.compatible_profile; "
+    query+="DELETE FROM deploy_test_service_profile_backups WHERE NOT EXISTS (SELECT 1 FROM repositories WHERE repositories.id = deploy_test_service_profile_backups.repository_id) OR EXISTS (SELECT 1 FROM repositories WHERE repositories.id = deploy_test_service_profile_backups.repository_id AND repositories.test_profile IS NOT DISTINCT FROM deploy_test_service_profile_backups.original_profile); "
+    query+="DO \$\$ DECLARE pending bigint; sample text; BEGIN SELECT COUNT(*), MIN(repository_id::text) INTO pending, sample FROM deploy_test_service_profile_backups; IF pending > 0 THEN RAISE EXCEPTION 'Автоматическое восстановление тестовых профилей остановлено: % записей сервисов, пример %. Текущие настройки и резервные копии сохранены.', pending, sample USING HINT = 'Сверьте настройки с deploy_test_service_profile_backups и подтвердите изменённый профиль вручную.'; END IF; END \$\$; "
+  fi
   (cd "${INSTALL_DIR}" && docker compose exec -T postgres \
     sh -c 'psql -v ON_ERROR_STOP=1 -1 -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "${query}")
 }
