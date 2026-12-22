@@ -4,18 +4,14 @@
 
 from __future__ import annotations
 
-import json
-import re
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from clients.agent_types import TurnPayload
 from services.llm_routing import TurnRoute
+from services.token_pricing import MILLION, PRICE_CATALOG, model_rates
 from services.token_usage_types import TokenMeasurement
 
-PRICE_CATALOG = json.loads(Path(__file__).with_name("token_prices.json").read_text())
-MILLION = Decimal(1_000_000)
 ONE_HOUR_CACHE_MULTIPLIER = Decimal(2)
 
 
@@ -96,15 +92,12 @@ def measurement(
         cache_write_tokens=written,
         reasoning_tokens=reasoning,
     )
-    canonical = re.sub(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$", "", model.rsplit("/", 1)[-1])
-    rates = PRICE_CATALOG["models"].get(canonical)
+    rates, fallback = model_rates(model, provider)
     reported = money(reported_cost)
     if reported is not None and (reported > 0 or incoming == outgoing == 0):
         result.cost_usd, result.cost_source = reported, "sdk"
-    elif rates is not None and incoming is not None and outgoing is not None:
-        input_price, output_price, cache_price, write_price = [
-            Decimal(str(value)) for value in rates
-        ]
+    elif incoming is not None and outgoing is not None:
+        input_price, output_price, cache_price, write_price = rates
         cache_detail = raw.get("cache_creation")
         if not isinstance(cache_detail, dict):
             cache_detail = {}
@@ -116,8 +109,7 @@ def measurement(
             + (written - one_hour) * write_price
             + one_hour * input_price * ONE_HOUR_CACHE_MULTIPLIER
         ) / MILLION
-        result.cost_source = "standard_tariff"
-    if rates is not None:
-        result.pricing_version = PRICE_CATALOG["version"]
-        result.rates_per_million = [str(value) for value in rates]
+        result.cost_source = "estimated_tariff" if fallback else "standard_tariff"
+    result.pricing_version = PRICE_CATALOG["version"]
+    result.rates_per_million = [str(value) for value in rates]
     return result

@@ -65,7 +65,11 @@ class TestDiskAdmission:
 
         async def acquire() -> tuple[dict[str, Any] | None, str | None]:
             return await admission.acquire(
-                AsyncMock(), run, profile, build=True, limits=admission.Policy()
+                docker=AsyncMock(),
+                run_id=run,
+                profile=profile,
+                build=True,
+                limits=admission.Policy(),
             )
 
         ticket, reason = await acquire()
@@ -92,26 +96,26 @@ class TestDiskAdmission:
         )
         details: dict[str, Any] = {}
         ticket, reason = await admission.acquire(
-            AsyncMock(),
-            uuid.uuid4(),
-            {"runner_image": "tracker-session:test"},
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={"runner_image": "tracker-session:test"},
             build=True,
             limits=admission.Policy(),
             diagnostics=details,
         )
         assert ticket is None and reason and "слота" in reason
-        assert details["disk"] and not details.get("disk_pressure")
+        assert not details.get("disk_pressure")
         monkeypatch.setattr(disk, "sample_filesystems", lambda: ([sample(1)], []))
         details = {}
         _, reason = await admission.acquire(
-            AsyncMock(),
-            uuid.uuid4(),
-            {"runner_image": "tracker-session:test"},
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={"runner_image": "tracker-session:test"},
             build=True,
             limits=admission.Policy(),
             diagnostics=details,
         )
-        assert reason and "диск" in reason and details["disk_pressure"] is True
+        assert reason and "слота" in reason and not details.get("disk_pressure")
 
     @pytest.mark.parametrize("disk_pressure", [False, True])
     async def test_cleanup_on_disk_pressure(
@@ -156,6 +160,110 @@ class TestDiskAdmission:
         monkeypatch.setattr(disk_cleanup, "request_cleanup_for_wait", cleanup)
         assert await test_runs._execute_attempt(run.id) is None
         assert cleanup.await_count == int(disk_pressure)
+
+    async def test_successful_cleanup_rechecks_admission(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = SimpleNamespace(
+            id=uuid.uuid4(),
+            status="queued",
+            execution_result=None,
+            cancel_requested=False,
+            profile={},
+            check="unit",
+            resource_usage={},
+        )
+        db = AsyncMock()
+        db.get.return_value = run
+
+        @asynccontextmanager
+        async def session() -> AsyncIterator[AsyncMock]:
+            yield db
+
+        @contextmanager
+        def lock(*args: object) -> Iterator[bool]:
+            yield True
+
+        calls = 0
+
+        async def acquire(
+            *args: object, diagnostics: dict[str, Any], **kwargs: object
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                diagnostics["disk_pressure"] = True
+                return None, "Мало места"
+            return {"decision": {}}, None
+
+        async def cleanup(details: dict[str, Any]) -> None:
+            details["cache_cleanup"] = {"status": "cleaned", "freed_bytes": 123}
+
+        execute = AsyncMock(return_value=True)
+        defer = AsyncMock()
+        monkeypatch.setattr(test_runs, "execution_lock", lock)
+        monkeypatch.setattr(test_runs, "async_session_factory", session)
+        monkeypatch.setattr(test_runs, "prepare_admission_profile", AsyncMock())
+        monkeypatch.setattr(admission, "acquire", acquire)
+        monkeypatch.setattr(test_runs, "_defer_for_resources", defer)
+        monkeypatch.setattr(test_runs, "_execute_owned_attempt", execute)
+        monkeypatch.setattr(disk_cleanup, "request_cleanup_for_wait", cleanup)
+        assert await test_runs._execute_attempt(run.id) is True
+        assert calls == 2
+        execute.assert_awaited_once_with(
+            run.id,
+            admission={"decision": {"cache_cleanup": {"status": "cleaned", "freed_bytes": 123}}},
+        )
+        defer.assert_not_awaited()
+
+    async def test_insufficient_cache_reason_is_visible(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run = SimpleNamespace(
+            id=uuid.uuid4(),
+            status="queued",
+            execution_result=None,
+            cancel_requested=False,
+            profile={},
+            check="unit",
+            resource_usage={},
+        )
+        db = AsyncMock()
+        db.get.return_value = run
+
+        @asynccontextmanager
+        async def session() -> AsyncIterator[AsyncMock]:
+            yield db
+
+        @contextmanager
+        def lock(*args: object) -> Iterator[bool]:
+            yield True
+
+        async def acquire(
+            *args: object, diagnostics: dict[str, Any], **kwargs: object
+        ) -> tuple[None, str]:
+            diagnostics["disk_pressure"] = True
+            return None, "Мало места"
+
+        async def cleanup(details: dict[str, Any]) -> None:
+            details["cache_cleanup"] = {
+                "status": "skipped",
+                "reason": "Кеша недостаточно",
+                "deficit_bytes": 3 * disk.GIB,
+                "reclaimable_bytes": disk.GIB,
+            }
+
+        defer = AsyncMock(return_value=True)
+        monkeypatch.setattr(test_runs, "execution_lock", lock)
+        monkeypatch.setattr(test_runs, "async_session_factory", session)
+        monkeypatch.setattr(test_runs, "prepare_admission_profile", AsyncMock())
+        monkeypatch.setattr(admission, "acquire", acquire)
+        monkeypatch.setattr(test_runs, "_defer_for_resources", defer)
+        monkeypatch.setattr(disk_cleanup, "request_cleanup_for_wait", cleanup)
+        assert await test_runs._execute_attempt(run.id) is None
+        assert defer.await_args is not None
+        reason = defer.await_args.args[1]
+        assert "Кеша недостаточно" in reason and "3.00 ГиБ" in reason and "1.00 ГиБ" in reason
 
 
 class TestSessionFiles:

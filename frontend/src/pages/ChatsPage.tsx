@@ -329,7 +329,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
       const updated = current?.generation_id && ACTIVE.includes(current.generation_status)
         ? await api.post<Chat>(`/chats/${chatId}/followups`, { prompt: text, generation_id: current.generation_id })
         : await api.post<Chat>(`/chats/${chatId}/generate`, { prompt: text, mode: "discussion" });
-      const cleared = clearPrompt && editor.clearPrompt(revision.prompt, text);
+      const cleared = clearPrompt && editor.clearPrompt(revision.prompt, prompt);
       return { updated, cleared };
     }),
     onSuccess: ({ updated, cleared }) => { if (cleared) setPromptOpen(false); queryClient.setQueryData(["chat", chatId], updated); refresh(); },
@@ -340,7 +340,7 @@ function ChatDetail({ chatId, onVisibilityChange, visibilityPending, onBack, doc
       await editor.flush();
       await api.post<Message>(`/chats/${chatId}/send`);
       await queryClient.cancelQueries({ queryKey: ["chat", chatId], exact: true });
-      queryClient.setQueryData<Chat>(["chat", chatId], (current) => current ? { ...current, draft: "" } : current);
+      queryClient.setQueryData<Chat>(["chat", chatId], (current) => current ? { ...current, draft: "", draft_attachments: [] } : current);
       editor.acceptDraft("", revision.draft);
     }),
     onSuccess: () => { setDraftOpen(false); refresh(); },

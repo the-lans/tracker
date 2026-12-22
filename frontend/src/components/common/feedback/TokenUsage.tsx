@@ -7,7 +7,7 @@ export function TokenUsageBadge({ usage }: { usage: TokenUsageSummary | null }) 
     <span>вх {tokenCount(usage?.input_tokens, true)}</span>
     <span>вых {tokenCount(usage?.output_tokens, true)}</span>
     <span>{tokenCost(usage?.cost_usd)}</span>
-    {usage && (usage.measured_turns < usage.turns || usage.priced_turns < usage.turns) && <span>· частично</span>}
+    {usage && usage.measured_turns < usage.turns && <span>· частично</span>}
   </span>;
 }
 
@@ -38,9 +38,10 @@ export function TokenUsageDetails({ usage }: { usage: TokenUsageSummary | null |
         <span className="tabular-nums">вх {tokenCount(model.input_tokens)} · вых {tokenCount(model.output_tokens)} · {tokenCost(model.cost_usd)}</span>
       </div>)}
     </div>}
-    {(usage.measured_turns < usage.turns || usage.priced_turns < usage.turns) && <p className="mt-2 text-small text-warning">
-      Данные неполные: токены получены для {usage.measured_turns} из {usage.turns} ходов, стоимость — для {usage.priced_turns}.
+    {usage.measured_turns < usage.turns && <p className="mt-2 text-small text-warning">
+      Токены записаны для {usage.measured_turns} из {usage.turns} ходов. Стоимость — приблизительная оценка по доступным данным.
     </p>}
-    <p className="mt-2 text-caption text-text-3">Условная стоимость по тарифам модели или оценке SDK. Это не списание с подписки. Дополнительные сборы за инструменты могут отличаться.</p>
+    {usage.cost_source === "text_estimate" && <p className="mt-2 text-caption text-text-3">Стоимость оценена по объёму доступного текста запроса и ответа.</p>}
+    <p className="mt-2 text-caption text-text-3">Условная стоимость по тарифам модели, тарифу-аналогу или данным SDK. Это не списание с подписки. Дополнительные сборы за инструменты могут отличаться.</p>
   </section>;
 }

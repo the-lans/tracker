@@ -1,4 +1,4 @@
-import { Card } from "@/components/ui/card";
+import { TaskCollapsibleCard } from "./TaskCollapsibleCard";
 import { StartLlmAccountSelect } from "@/components/common/inputs/StartLlmAccountSelect";
 import { useLlmAccounts } from "@/hooks/useLlmAccounts";
 import { startAccountOptions } from "@/lib/llmAccounts";
@@ -24,8 +24,7 @@ export function TaskStartAccountCard({
   const editable = isPreLaunch(task.status);
 
   return (
-    <Card>
-      <div className="text-body font-bold">Стартовый LLM-аккаунт</div>
+    <TaskCollapsibleCard taskId={task.id} section="start-account" title="Стартовый LLM-аккаунт">
       <StartLlmAccountSelect value={task.llm_account_id} accounts={options?.choices ?? []}
         disabled={!editable || pending} label="Стартовый LLM-аккаунт" className="mt-2"
         onChange={(id) => onUpdate({ llm_account_id: id })} />
@@ -39,6 +38,6 @@ export function TaskStartAccountCard({
           ? "С выбранного аккаунта задача начнёт работу, если его окно лимита свободно или запущено; «Автоматически» — аккаунт выберет трекер."
           : "Сменить можно, вернув задачу в статус до запуска, — новый прогон начнётся с выбранного аккаунта."}
       </div>
-    </Card>
+    </TaskCollapsibleCard>
   );
 }

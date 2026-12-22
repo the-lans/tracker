@@ -1715,9 +1715,9 @@ class TestMemoryHistoryIntegration:
             "partial_samples": int(not complete),
         }
         ticket, _ = await test_admission.acquire(
-            AsyncMock(),
-            current.id,
-            {**current.profile, "memory_history": learned},
+            docker=AsyncMock(),
+            run_id=current.id,
+            profile={**current.profile, "memory_history": learned},
             build=False,
             limits=test_admission.Policy(),
         )
@@ -1749,7 +1749,11 @@ class TestAdmissionCleanup:
             idempotency_key=uuid.uuid4(),
         )
         ticket, _ = await test_admission.acquire(
-            AsyncMock(), run.id, run.profile, build=False, limits=test_admission.Policy()
+            docker=AsyncMock(),
+            run_id=run.id,
+            profile=run.profile,
+            build=False,
+            limits=test_admission.Policy(),
         )
         assert ticket
         return run
@@ -1773,7 +1777,11 @@ class TestAdmissionCleanup:
         held = pool.read_json(pool.root() / "tickets.json")[str(run.id)]
         assert held["stage"] == "cleanup" and held["memory"] > 0
         next_ticket, _ = await test_admission.acquire(
-            AsyncMock(), uuid.uuid4(), {}, build=False, limits=test_admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={},
+            build=False,
+            limits=test_admission.Policy(),
         )
         assert next_ticket and next_ticket["slot"] != held["slot"]
 
@@ -2191,6 +2199,9 @@ class TestAdmissionDeferralRace:
             test_admission,
             "usage",
             AsyncMock(return_value=((950 if impossible == "shared" else 500) * 1024 * 1024, {})),
+        )
+        monkeypatch.setattr(
+            test_admission, "build_admission_disk_reason", lambda *a, **k: (None, {})
         )
         reason = await test_admission.queue_predecessor(new, AsyncMock())
         assert bool(reason) == (not impossible and not cancelled)

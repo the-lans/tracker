@@ -825,7 +825,11 @@ class TestLiveGradualAdmission:
                 async with asyncio.timeout(90):
                     while True:
                         ticket, _ = await admission.acquire(
-                            docker, run, {}, build=False, limits=admission.Policy()
+                            docker=docker,
+                            run_id=run,
+                            profile={},
+                            build=False,
+                            limits=admission.Policy(),
                         )
                         if ticket:
                             break
@@ -855,7 +859,11 @@ class TestLiveGradualAdmission:
                 row["HostConfig"]["Memory"] == row["HostConfig"]["MemorySwap"] == 0 for row in info
             )
             fourth, reason = await admission.acquire(
-                docker, uuid.uuid4(), {}, build=False, limits=admission.Policy()
+                docker=docker,
+                run_id=uuid.uuid4(),
+                profile={},
+                build=False,
+                limits=admission.Policy(),
             )
             assert fourth is None and reason and "слота" in reason
             tickets = pool.read_json(pool.root() / "tickets.json")

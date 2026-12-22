@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from httpx import HTTPError
-from kombu.exceptions import OperationalError
 from pydantic import ValidationError
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -334,25 +333,12 @@ async def run_cleanup_job() -> None:
         await cleanup_disk(db, redis, force=True)
 
 
-async def request_cleanup_for_wait() -> None:
-    """
-    Одна внеочередная очистка на 5 минут, вне общей блокировки допуска.
-    """
-    # periodic → test_runs: импорт обработчика только после регистрации модулей.
-    from tasks.periodic import cleanup_disk_space
+async def request_cleanup_for_wait(details: dict[str, Any] | None = None) -> None:
+    """Очистка ради запуска не затрагивает сессии, образы, контейнеры или тома."""
+    from services.test_disk_cleanup import cleanup_for_admission
 
-    try:
-        with cleanup_lock() as owned:
-            if not owned:
-                return
-            last = read_state(REQUEST_STATE_FILE).get("at")
-            now = datetime.now(UTC)
-            if last and now - datetime.fromisoformat(last) < CLEANUP_REQUEST_INTERVAL:
-                return
-            (state_root() / REQUEST_STATE_FILE).write_text(json.dumps({"at": now.isoformat()}))
-        await asyncio.to_thread(cleanup_disk_space.apply_async, retry=False)
-    except (OSError, RedisError, OperationalError):
-        logger.debug("disk_cleanup_enqueue_deferred")
+    if details is not None:
+        details["cache_cleanup"] = await cleanup_for_admission(details)
 
 
 def read_disk_snapshot() -> dict[str, Any] | None:

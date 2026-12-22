@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Card } from "@/components/ui/card";
+import { TaskCollapsibleCard } from "./TaskCollapsibleCard";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { OccupiesSlotField } from "@/components/tasks/OccupiesSlotField";
@@ -41,8 +41,7 @@ export function TaskQueueCard({
   }
 
   return (
-    <Card>
-      <div className="text-body font-bold">Очередь</div>
+    <TaskCollapsibleCard taskId={task.id} section="queue" title="Очередь">
       <div className="mt-2 flex items-center gap-3">
         <Label htmlFor={`queue-priority-${task.id}`} className="text-note text-text-2">
           Приоритет
@@ -90,6 +89,6 @@ export function TaskQueueCard({
           )}
         </div>
       )}
-    </Card>
+    </TaskCollapsibleCard>
   );
 }

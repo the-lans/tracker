@@ -2,7 +2,7 @@ import { Badge } from "@/components/ui/badge";
 import { useState } from "react";
 import { Play, Plus, Square, Trash2 } from "lucide-react";
 import { toast } from "sonner";
-import { Card, CardTitle } from "@/components/ui/card";
+import { TaskCollapsibleCard } from "@/components/tasks/TaskCollapsibleCard";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -124,8 +124,7 @@ export function TaskLibraryPromptsCard({
   }
 
   return (
-    <Card>
-      <CardTitle>Системные промты задачи</CardTitle>
+    <TaskCollapsibleCard taskId={task.id} section="prompts" title="Системные промты задачи">
       <div className="flex flex-col">
         {(prompts ?? []).map((prompt) => {
           const activeRequestId = prompt.active_request_id;
@@ -233,7 +232,7 @@ export function TaskLibraryPromptsCard({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </Card>
+    </TaskCollapsibleCard>
   );
 }
 

@@ -1,7 +1,7 @@
 import { useRef, type ChangeEvent } from "react";
 import { Upload } from "lucide-react";
 import { toast } from "sonner";
-import { Card, CardTitle } from "@/components/ui/card";
+import { TaskCollapsibleCard } from "@/components/tasks/TaskCollapsibleCard";
 import { Button } from "@/components/ui/button";
 import { TaskArtifactList } from "@/components/tasks/TaskArtifactList";
 import {
@@ -51,9 +51,11 @@ export function TaskArtifactsCard({ task }: { task: Task }) {
   }
 
   return (
-    <Card>
-      <CardTitle>
-        <span>Артефакты</span>
+    <TaskCollapsibleCard
+      taskId={task.id}
+      section="artifacts"
+      title="Артефакты"
+      actions={
         <Button
           size="sm"
           variant="secondary"
@@ -62,7 +64,8 @@ export function TaskArtifactsCard({ task }: { task: Task }) {
         >
           <Upload className="size-3.5" /> Загрузить
         </Button>
-      </CardTitle>
+      }
+    >
       <input
         ref={inputRef}
         type="file"
@@ -83,6 +86,6 @@ export function TaskArtifactsCard({ task }: { task: Task }) {
         showEmpty={!copyingFromJira}
         emptyHint={`Загрузите файлы для агента — в промтах их каталог подставляется как {{task.artifacts_path}}. Агент сохраняет туда результаты; по SFTP каталог виден как ${task.code}/artifacts.`}
       />
-    </Card>
+    </TaskCollapsibleCard>
   );
 }

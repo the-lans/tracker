@@ -666,11 +666,12 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
         await prepare_admission_profile(run)
         admission_details: dict[str, Any] = {}
         ticket, wait_reason = await test_admission.acquire(
-            docker_command,
-            run_id,
-            {**run.profile, "_check": run.check, "_agent": True},
+            docker=docker_command,
+            run_id=run_id,
+            profile={**run.profile, "_check": run.check, "_agent": True},
             build=not bool(run.profile.get("runner_image")),
             diagnostics=admission_details,
+            queued_run=run,
         )
         if ticket is None:
             if getattr(run, "created_at", None):

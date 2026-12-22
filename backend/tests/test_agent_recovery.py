@@ -92,6 +92,162 @@ async def reader_request(runtime: CodexRuntime) -> dict[str, Any]:
         await asyncio.to_thread(thread.join, 2)
 
 
+class TestCodexContainerShutdown:
+    @pytest.mark.parametrize(
+        "responses",
+        [
+            [(0, b"removed", b"")],
+            [(1, b"", b"removal already in progress"), (1, b"", b"No such object: test")],
+            [(1, b"", b"removal already in progress"), (0, b"false\n", b"")],
+            [(1, b"", b"temporary failure"), (0, b"true\n", b""), (0, b"removed", b"")],
+            [TimeoutError(), (1, b"", b"No such container: test")],
+        ],
+    )
+    async def test_confirms_actual_stop(
+        self, config: CodexRuntimeConfig, responses: list[Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config.env = {"TRACKER_SESSION_DOCKER_SPEC": json.dumps({"name_prefix": "test-"})}
+        runtime = CodexRuntime(config)
+        client = Mock()
+        runtime._client = client
+        runtime._turn_id = "completed-turn"
+        command = AsyncMock(side_effect=responses)
+        monkeypatch.setattr(runtime, "_container_command", command)
+        monkeypatch.setattr("clients.codex_agent.CONTAINER_STOP_RETRY_SECONDS", 0)
+        await runtime.close()
+        client.close.assert_called_once()
+        assert runtime._turn_id is None
+        assert command.await_count == len(responses)
+        if len(responses) > 1:
+            assert command.await_args_list[1].args[0] == "inspect"
+
+    @pytest.mark.parametrize("state", [b"true", b"invalid", None])
+    async def test_unconfirmed_stop_fails_and_can_be_retried(
+        self, config: CodexRuntimeConfig, state: bytes | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config.env = {"TRACKER_SESSION_DOCKER_SPEC": json.dumps({"name_prefix": "test-"})}
+        runtime = CodexRuntime(config)
+        runtime._client = Mock()
+        command = AsyncMock(
+            side_effect=[
+                (1, b"", b"daemon error"),
+                (0, state, b"") if state is not None else (1, b"", b"Cannot connect to Docker"),
+            ]
+            * 3
+        )
+        monkeypatch.setattr(runtime, "_container_command", command)
+        monkeypatch.setattr("clients.codex_agent.CONTAINER_STOP_RETRY_SECONDS", 0)
+        with pytest.raises(AgentError, match="Не подтверждена остановка"):
+            await runtime.close()
+        # Повторный close обязан убрать контейнер и после отсоединения SDK-клиента.
+        command.side_effect = [(0, b"removed", b"")]
+        await runtime.close()
+        assert command.await_args is not None
+        assert command.await_args.args[0] == "rm"
+
+    async def test_client_failure_still_removes_container(
+        self, config: CodexRuntimeConfig, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runtime = CodexRuntime(config)
+        runtime._client = Mock(close=Mock(side_effect=RuntimeError("close failed")))
+        stop = AsyncMock(return_value=False)
+        monkeypatch.setattr(runtime, "_stop_container", stop)
+        with pytest.raises(RuntimeError, match="close failed"):
+            await runtime.close()
+        stop.assert_awaited_once()
+
+    @pytest.mark.parametrize("sdk_error", ["timeout", "exception"])
+    @pytest.mark.parametrize("confirmed", [True, False])
+    async def test_sdk_close_failure_depends_on_actual_container_state(
+        self,
+        config: CodexRuntimeConfig,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        sdk_error: str,
+        confirmed: bool,
+    ) -> None:
+        runtime = CodexRuntime(config)
+        release = threading.Event()
+
+        def close_client() -> None:
+            if sdk_error == "timeout":
+                release.wait()
+            else:
+                raise RuntimeError("private-secret")
+
+        runtime._client = Mock(close=close_client)
+        runtime._turn_id = "completed-turn"
+        stop = (
+            AsyncMock(return_value=True)
+            if confirmed
+            else AsyncMock(side_effect=AgentError("Не подтверждена остановка"))
+        )
+        monkeypatch.setattr(runtime, "_stop_container", stop)
+        monkeypatch.setattr("clients.codex_agent.CLIENT_CLOSE_TIMEOUT_SECONDS", 0.01)
+        try:
+            if confirmed:
+                await runtime.close()
+            else:
+                with pytest.raises(AgentError, match="Не подтверждена остановка"):
+                    await runtime.close()
+            assert runtime._turn_id is None
+            stop.assert_awaited_once()
+            captured = capsys.readouterr()
+            assert "private-secret" not in captured.out + captured.err
+            assert ("codex_client_close_failed_after_container_stop" in captured.out) is confirmed
+        finally:
+            release.set()
+
+    async def test_cancellation_is_not_reported_as_success(
+        self,
+        config: CodexRuntimeConfig,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        runtime = CodexRuntime(config)
+        runtime._client = Mock(close=Mock(side_effect=asyncio.CancelledError()))
+        stop = AsyncMock(return_value=True)
+        monkeypatch.setattr(runtime, "_stop_container", stop)
+        with pytest.raises(asyncio.CancelledError):
+            await runtime.close()
+        stop.assert_awaited_once()
+
+    @pytest.mark.parametrize("failure", ["timeout", "cancel"])
+    async def test_docker_cli_is_reaped_on_interruption(
+        self, config: CodexRuntimeConfig, failure: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runtime = CodexRuntime(config)
+        entered = asyncio.Event()
+
+        async def communicate() -> tuple[bytes, bytes]:
+            entered.set()
+            await asyncio.Event().wait()
+            return b"", b""
+
+        proc = Mock(returncode=None)
+        calls = 0
+
+        async def communicate_twice() -> tuple[bytes, bytes]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return await communicate()
+            return b"", b""
+
+        proc.communicate = AsyncMock(side_effect=communicate_twice)
+        monkeypatch.setattr(
+            "clients.codex_agent.asyncio.create_subprocess_exec", AsyncMock(return_value=proc)
+        )
+        monkeypatch.setattr("clients.codex_agent.CONTAINER_STOP_TIMEOUT_SECONDS", 0.02)
+        task = asyncio.create_task(runtime._container_command("rm", "-f", "test"))
+        await entered.wait()
+        if failure == "cancel":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if failure == "cancel" else TimeoutError):
+            await task
+        proc.kill.assert_called_once()
+        assert proc.communicate.await_count == 2
+
+
 class TestRequestLifecycle:
     async def test_owner_context(self, config: CodexRuntimeConfig) -> None:
         loop = asyncio.get_running_loop()

@@ -15,7 +15,7 @@ function Statistics({ stats, title }: { stats: NodeUsageStatistics; title: strin
       <div><dt className="text-text-3">Входящие · в среднем</dt><dd className="tabular-nums">{tokenCount(stats.average_input_tokens)}</dd></div>
       <div><dt className="text-text-3">Исходящие · в среднем</dt><dd className="tabular-nums">{tokenCount(stats.average_output_tokens)}</dd></div>
     </dl>
-    <p className="mt-2 text-caption text-text-3">Токены записаны для {stats.measured_runs} из {stats.runs} запусков, стоимость — для {stats.priced_runs}. Средние рассчитаны по запускам с полными данными. Повторные попытки учитываются отдельно.</p>
+    <p className="mt-2 text-caption text-text-3">Токены записаны для {stats.measured_runs} из {stats.runs} запусков, стоимость — для {stats.priced_runs}. Средний расход рассчитан по измеренным запускам, средняя стоимость — по запускам с рассчитанной ценой, включая приблизительные оценки. Повторные попытки учитываются отдельно.</p>
   </section>;
 }
 

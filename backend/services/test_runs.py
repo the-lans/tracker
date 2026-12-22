@@ -1697,17 +1697,42 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
         await prepare_admission_profile(run)
         admission_details: dict[str, Any] = {}
         ticket, reason = await test_admission.acquire(
-            docker_command,
-            run_id,
-            {**run.profile, "_check": run.check},
+            docker=docker_command,
+            run_id=run_id,
+            profile={**run.profile, "_check": run.check},
             build=not bool(run.profile.get("runner_image")),
             diagnostics=admission_details,
+            queued_run=run,
         )
         if ticket is None:
             if admission_details.get("disk_pressure"):
                 from services.disk_cleanup import request_cleanup_for_wait
 
-                await request_cleanup_for_wait()
+                await request_cleanup_for_wait(admission_details)
+                if admission_details.get("cache_cleanup", {}).get("status") == "cleaned":
+                    refreshed: dict[str, Any] = {}
+                    ticket, reason = await test_admission.acquire(
+                        docker=docker_command,
+                        run_id=run_id,
+                        profile={**run.profile, "_check": run.check},
+                        build=not bool(run.profile.get("runner_image")),
+                        diagnostics=refreshed,
+                        queued_run=run,
+                    )
+                    refreshed["cache_cleanup"] = admission_details["cache_cleanup"]
+                    admission_details = refreshed
+                    if ticket is not None:
+                        ticket["decision"]["cache_cleanup"] = admission_details["cache_cleanup"]
+                        return await _execute_owned_attempt(run_id, admission=ticket)
+            cleanup = admission_details.get("cache_cleanup")
+            if cleanup:
+                reason = f"{reason}. {cleanup['reason']}"
+                estimate = cleanup.get("previous", cleanup)
+                if "reclaimable_bytes" in estimate:
+                    reason += (
+                        f" (дефицит: {estimate.get('deficit_bytes', 0) / 1024**3:.2f} ГиБ; "
+                        f"пригодный кеш: {estimate['reclaimable_bytes'] / 1024**3:.2f} ГиБ)"
+                    )
             if not await _defer_for_resources(run, reason, admission_details):
                 return False
             if reason != (run.resource_usage or {}).get("wait_reason"):
@@ -2118,6 +2143,10 @@ async def _execute_owned_attempt(
             tickets = test_service_pool.read_json(test_service_pool.root() / "tickets.json")
             if str(run_id) in tickets:
                 tickets[str(run_id)]["directory"] = str(directory)
+                if admission.get("decision", {}).get("cache_cleanup"):
+                    tickets[str(run_id)]["decision"]["cache_cleanup"] = admission["decision"][
+                        "cache_cleanup"
+                    ]
                 test_service_pool.write_json(test_service_pool.root() / "tickets.json", tickets)
     run.profile = {
         **run.profile,

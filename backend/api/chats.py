@@ -36,7 +36,7 @@ from services.slack_delivery import resolve_delivery, send_slack_draft
 from services.slack_events import chat_artifact_dir
 from services.slack_metadata import display_mentions, mentioned_user_ids, message_text_parts
 from services.task_artifacts import resolve_inside
-from services.token_usage_types import TokenUsageSummary
+from services.token_usage_types import TokenUsageSummary, with_text_cost
 
 router = APIRouter(prefix="/chats", tags=["chats"])
 logger = get_logger("chats_api")
@@ -134,6 +134,14 @@ class MessageResponse(BaseModel):
     deleted: bool
     reactions: list[ReactionResponse] = Field(default_factory=list)
     emoji: list[ReactionResponse] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def estimate_legacy_cost(self) -> MessageResponse:
+        if self.local_prompt is not None:
+            self.token_usage = with_text_cost(
+                self.token_usage, self.rendered_prompt or self.local_prompt, self.content
+            )
+        return self
 
 
 class MessagePageResponse(BaseModel):

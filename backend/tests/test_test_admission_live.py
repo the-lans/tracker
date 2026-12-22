@@ -53,9 +53,9 @@ class TestLiveAdmission:
             async with asyncio.timeout(90):
                 while True:
                     ticket, reason = await admission.acquire(
-                        docker_command,
-                        request,
-                        {**profile, "_agent": True},
+                        docker=docker_command,
+                        run_id=request,
+                        profile={**profile, "_agent": True},
                         build=True,
                         limits=policy,
                     )
@@ -79,7 +79,11 @@ class TestLiveAdmission:
                     ).strip()
                     containers.append(agent)
                     handed, reason = await admission.acquire(
-                        docker_command, request, profile, build=True, limits=policy
+                        docker=docker_command,
+                        run_id=request,
+                        profile=profile,
+                        build=True,
+                        limits=policy,
                     )
                     assert handed and handed["kind"] == "run", reason
                     app = (

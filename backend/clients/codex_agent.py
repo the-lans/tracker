@@ -35,6 +35,8 @@ COMPACT_TIMEOUT_SECONDS = 600
 COMPACT_POLL_SECONDS = 0.25
 CLIENT_CLOSE_TIMEOUT_SECONDS = 10
 CONTAINER_STOP_TIMEOUT_SECONDS = 15
+CONTAINER_STOP_ATTEMPTS = 3
+CONTAINER_STOP_RETRY_SECONDS = 0.25
 INSTANCE_ID_LENGTH = 12
 CODEX_HOME_DIRECTORY = "codex"
 _RESERVED_MCP_PREFIX = "mcp__"
@@ -347,37 +349,82 @@ class CodexRuntime:
 
     async def close(self) -> None:
         self._closing = True
-        await self._policy.close()
-        await self._cancel_requests()
         client, self._client = self._client, None
-        if client is not None:
+        close_error: Exception | None = None
+        stopped = False
+        try:
             try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(client.close), timeout=CLIENT_CLOSE_TIMEOUT_SECONDS
-                )
+                await self._policy.close()
             finally:
-                await self._stop_container()
-        self._turn_id = None
+                await self._cancel_requests()
+            if client is not None:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(client.close), timeout=CLIENT_CLOSE_TIMEOUT_SECONDS
+                    )
+                except Exception as exc:
+                    close_error = exc
+        finally:
+            try:
+                stopped = await self._stop_container()
+            finally:
+                self._turn_id = None
+        if close_error is not None:
+            if not stopped:
+                raise close_error
+            logger.warning(
+                "codex_client_close_failed_after_container_stop",
+                error_type=type(close_error).__name__,
+            )
 
-    async def _stop_container(self) -> None:
+    async def _stop_container(self) -> bool:
         spec = json.loads(self.config.env.get("TRACKER_SESSION_DOCKER_SPEC", "{}"))
         prefix = spec.get("name_prefix")
         if not prefix:
-            return
+            return False
         name = f"{prefix}{self._instance}"
+        for attempt in range(CONTAINER_STOP_ATTEMPTS):
+            try:
+                code, _, _ = await self._container_command("rm", "-f", name)
+                if code == 0:
+                    return True
+            except (OSError, TimeoutError):
+                pass
+            # --rm может удалять контейнер одновременно с завершением SDK.
+            # Ошибка команды удаления сама по себе не доказывает, что он ещё работает.
+            try:
+                code, output, error = await self._container_command(
+                    "inspect", "--format", "{{.State.Running}}", name
+                )
+                if code == 0 and output.strip() == b"false":
+                    logger.warning("codex_container_stopped_removal_unconfirmed", container=name)
+                    return True
+                if code != 0 and (b"No such container" in error or b"No such object" in error):
+                    return True
+            except (OSError, TimeoutError):
+                pass
+            if attempt + 1 < CONTAINER_STOP_ATTEMPTS:
+                await asyncio.sleep(CONTAINER_STOP_RETRY_SECONDS)
+        raise AgentError("Не подтверждена остановка контейнера Codex")
+
+    async def _container_command(self, *args: str) -> tuple[int, bytes, bytes]:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
-            "rm",
-            "-f",
-            name,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            "docker", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
-        _, error = await asyncio.wait_for(
-            proc.communicate(), timeout=CONTAINER_STOP_TIMEOUT_SECONDS
-        )
-        if proc.returncode and b"No such container" not in error:
-            raise AgentError("Не подтверждена остановка контейнера Codex")
+        try:
+            output, error = await asyncio.wait_for(
+                proc.communicate(), timeout=CONTAINER_STOP_TIMEOUT_SECONDS
+            )
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            await proc.communicate()
+            raise
+        assert proc.returncode is not None
+        return proc.returncode, output, error
 
     async def _cancel_requests(self) -> None:
         with self._requests_lock:
