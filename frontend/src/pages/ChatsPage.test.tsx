@@ -149,13 +149,13 @@ test("показывает имя и аватар Slack с запасным ID �
   expect(container.querySelector('img[src="https://avatars.slack-edge.com/a.png"]')).toBeInTheDocument();
 });
 
-test("генерирует ответ без промпта и блокирует повторный запуск", async ({ api }) => {
+test.for(["", "Составь короткий ответ"])("генерация сохраняет промпт и блокирует повторный запуск: %s", async (prompt, { api }) => {
   api.respond("GET /chats", [chat]);
   api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/messages/page", messagePage([{ id: "m1", author: "U2", content: "Когда релиз?", attachments: [] }]));
   api.respond("GET /chats/c1/outputs", []);
   api.respond("POST /chats/c1/generate", () => {
-    const queued = { ...chat, generation_status: "queued" };
+    const queued = { ...chat, reply_prompt: prompt, generation_status: "queued" };
     api.respond("GET /chats/c1", queued);
     return queued;
   });
@@ -164,11 +164,16 @@ test("генерирует ответ без промпта и блокируе�
   await openFields(user);
   await user.click(screen.getByRole("button", { name: "Свернуть поле «Черновик ответа»" }));
   expect(screen.queryByRole("textbox", { name: "Черновик ответа" })).toBeNull();
+  if (prompt) {
+    api.respond("PUT /chats/c1/draft", { ...chat, reply_prompt: prompt });
+    await user.type(screen.getByLabelText("Промт для ответа"), prompt);
+  }
   const generate = await screen.findByRole("button", { name: "Сформировать ответ" });
   expect(generate).toBeEnabled();
   await user.click(generate);
   expect(screen.getByRole("textbox", { name: "Черновик ответа" })).toBeVisible();
-  await waitFor(() => expect(api.mutations()).toContainEqual({ method: "POST", path: "/chats/c1/generate", body: { prompt: "" } }));
+  await waitFor(() => expect(api.mutations()).toContainEqual({ method: "POST", path: "/chats/c1/generate", body: { prompt } }));
+  expect(screen.getByLabelText("Промт для ответа")).toHaveValue(prompt);
   expect(generate).toBeDisabled();
 });
 
@@ -348,7 +353,7 @@ test("показывает аккаунт выбранного чата спра
   expect(badge.closest("[role=region]")).toBeNull();
 });
 
-test("локальный промпт добавляется в ленту и не отправляет черновик", async ({ api }) => {
+test.for(["Почему выбран этот подход?", "  Почему выбран этот подход?  "])("локальный промпт очищается после отправки без потери черновика: %s", async (text, { api }) => {
   const queued = { ...chat, generation_status: "queued", generation_mode: "discussion" };
   api.respond("GET /chats", [chat]); api.respond("GET /chats/c1", chat);
   api.respond("GET /chats/c1/messages/page", messagePage([])); api.respond("GET /chats/c1/outputs", []);
@@ -366,7 +371,7 @@ test("локальный промпт добавляется в ленту и н
   await openFields(user);
   const action = await screen.findByRole("button", { name: "Обсудить в чате" });
   expect(action).toBeDisabled();
-  await user.type(screen.getByLabelText("Промт для ответа"), "Почему выбран этот подход?");
+  await user.type(screen.getByLabelText("Промт для ответа"), text);
   const draft = screen.getByLabelText("Черновик ответа");
   await user.clear(draft); await user.type(draft, "Не терять этот черновик");
   await user.click(action);
@@ -374,6 +379,8 @@ test("локальный промпт добавляется в ленту и н
     method: "POST", path: "/chats/c1/generate", body: { prompt: "Почему выбран этот подход?", mode: "discussion" },
   }]);
   expect(draft).toHaveValue("Не терять этот черновик");
+  await user.click(screen.getByRole("button", { name: "Открыть поле «Промт для ответа»" }));
+  expect(screen.getByLabelText("Промт для ответа")).toHaveValue("");
 });
 
 test("поля изначально свёрнуты и сохраняют текст и высоту после повторного раскрытия", async ({ api }) => {
@@ -443,12 +450,29 @@ test("переключатель показывает скрытые чаты, �
   expect(screen.getByRole("button",{name:"Вернуть чат «Обсуждение» в список"})).toBeVisible();
 });
 
-test("после отправки не возвращает старый черновик при медленном обновлении", async ({ api }) => {
-  api.respond("GET /chats", [chat]);
-  api.respond("GET /chats/c1", chat);
+test("ошибка отправки сохраняет текст и прикреплённые файлы", async ({ api }) => {
+  const attached = { ...chat, draft_attachments: ["output/report.pdf"] };
+  api.respond("GET /chats", [attached]);
+  api.respond("GET /chats/c1", attached);
   api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
-  api.respond("PUT /chats/c1/draft", { ...chat, draft: "Новый ответ" });
+  api.respond("POST /chats/c1/send", { error: { status: 503, message: "Нет связи со Slack" } });
+  const { user } = renderWithProviders(<ChatsPage />);
+  await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
+  await openFields(user);
+  await user.click(screen.getByRole("button", { name: "Отправить в Slack" }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Отправить в Slack" })).toBeEnabled());
+  expect(screen.getByLabelText("Черновик ответа")).toHaveValue(chat.draft);
+  expect(screen.getByRole("list", { name: "Вложения черновика" })).toBeVisible();
+});
+
+test("после отправки очищает черновик и вложения до обновления сервера", async ({ api }) => {
+  const attached = { ...chat, draft_attachments: ["output/report.pdf"] };
+  api.respond("GET /chats", [chat]);
+  api.respond("GET /chats/c1", attached);
+  api.respond("GET /chats/c1/messages/page", messagePage([]));
+  api.respond("GET /chats/c1/outputs", []);
+  api.respond("PUT /chats/c1/draft", { ...attached, draft: "Новый ответ" });
   api.respond("POST /chats/c1/send", { id: "sent", content: "Новый ответ", author: "Я" });
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
@@ -456,12 +480,14 @@ test("после отправки не возвращает старый чер�
   const draft = screen.getByRole("textbox", { name: "Черновик ответа" });
   await user.clear(draft);
   await user.type(draft, "Новый ответ");
+  expect(screen.getByRole("list", { name: "Вложения черновика" })).toBeVisible();
   let release: ((value: typeof chat) => void) | undefined;
   api.respond("GET /chats/c1", () => new Promise<typeof chat>((resolve) => { release = resolve; }));
   await user.click(screen.getByRole("button", { name: "Отправить в Slack" }));
   await user.click(await screen.findByRole("button", { name: "Открыть поле «Черновик ответа»" }));
   expect(screen.getByRole("textbox", { name: "Черновик ответа" })).toHaveValue("");
   expect(screen.getByRole("button", { name: "Отправить в Slack" })).toBeDisabled();
+  expect(screen.queryByRole("list", { name: "Вложения черновика" })).not.toBeInTheDocument();
   release?.({ ...chat, draft: "" });
   await waitFor(() => expect(draft).toHaveValue(""));
 });

@@ -21,6 +21,7 @@ export interface TokenUsageSummary {
   priced_turns: number;
   models: string[];
   pricing_versions: string[];
+  cost_source?: string | null;
   by_model: TokenMeasurement[];
 }
 

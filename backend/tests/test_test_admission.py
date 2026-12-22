@@ -8,10 +8,12 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from db.models.test_runs import TestRun
 from services import session_test_environment as environment
 from services import session_test_environment_worker as worker
 from services import test_admission as admission
@@ -44,9 +46,9 @@ class TestAdmission:
         answers = await asyncio.gather(
             *[
                 admission.acquire(
-                    docker,
-                    run,
-                    {**PROFILE, "memory_reservation_mb": 512},
+                    docker=docker,
+                    run_id=run,
+                    profile={**PROFILE, "memory_reservation_mb": 512},
                     build=False,
                     limits=admission.Policy(),
                 )
@@ -64,11 +66,11 @@ class TestAdmission:
         limits = admission.Policy()
         for _ in range(2):
             ticket, reason = await admission.acquire(
-                docker, uuid.uuid4(), PROFILE, build=False, limits=limits
+                docker=docker, run_id=uuid.uuid4(), profile=PROFILE, build=False, limits=limits
             )
             assert ticket and reason is None
         ticket, reason = await admission.acquire(
-            docker, uuid.uuid4(), PROFILE, build=False, limits=limits
+            docker=docker, run_id=uuid.uuid4(), profile=PROFILE, build=False, limits=limits
         )
         assert ticket is None and reason is not None and "памяти" in reason
 
@@ -76,10 +78,10 @@ class TestAdmission:
         run = uuid.uuid4()
         docker = AsyncMock()
         first, _ = await admission.acquire(
-            docker, run, PROFILE, build=False, limits=admission.Policy()
+            docker=docker, run_id=run, profile=PROFILE, build=False, limits=admission.Policy()
         )
         second, _ = await admission.acquire(
-            docker, run, PROFILE, build=False, limits=admission.Policy()
+            docker=docker, run_id=run, profile=PROFILE, build=False, limits=admission.Policy()
         )
         assert first == second
         await admission.release(run)
@@ -89,11 +91,19 @@ class TestAdmission:
     async def test_build_budget(self, isolated: None) -> None:
         docker = AsyncMock()
         ticket, _ = await admission.acquire(
-            docker, uuid.uuid4(), PROFILE, build=True, limits=admission.Policy()
+            docker=docker,
+            run_id=uuid.uuid4(),
+            profile=PROFILE,
+            build=True,
+            limits=admission.Policy(),
         )
         assert ticket and ticket["memory"] == 768 * MIB
         second, reason = await admission.acquire(
-            docker, uuid.uuid4(), PROFILE, build=True, limits=admission.Policy()
+            docker=docker,
+            run_id=uuid.uuid4(),
+            profile=PROFILE,
+            build=True,
+            limits=admission.Policy(),
         )
         assert second and reason is None
         assert second["memory"] == 768 * MIB
@@ -102,9 +112,9 @@ class TestAdmission:
         run = uuid.uuid4()
         docker = AsyncMock()
         await admission.acquire(
-            docker,
-            run,
-            {**PROFILE, "memory_reservation_mb": 512},
+            docker=docker,
+            run_id=run,
+            profile={**PROFILE, "memory_reservation_mb": 512},
             build=False,
             limits=admission.Policy(),
         )
@@ -121,7 +131,11 @@ class TestAdmission:
             ),
         )
         ticket, reason = await admission.acquire(
-            docker, uuid.uuid4(), PROFILE, build=False, limits=admission.Policy()
+            docker=docker,
+            run_id=uuid.uuid4(),
+            profile=PROFILE,
+            build=False,
+            limits=admission.Policy(),
         )
         assert ticket is None and reason is not None and "памяти" in reason
 
@@ -129,20 +143,20 @@ class TestAdmission:
         run = uuid.uuid4()
         docker = AsyncMock()
         old, _ = await admission.acquire(
-            docker, run, PROFILE, build=False, limits=admission.Policy()
+            docker=docker, run_id=run, profile=PROFILE, build=False, limits=admission.Policy()
         )
         current, _ = await admission.acquire(
-            docker,
-            run,
-            PROFILE,
+            docker=docker,
+            run_id=run,
+            profile=PROFILE,
             build=False,
             limits=admission.Policy(memory=1024 * MIB, parallel=1),
         )
         assert old == current
         other, reason = await admission.acquire(
-            docker,
-            uuid.uuid4(),
-            {},
+            docker=docker,
+            run_id=uuid.uuid4(),
+            profile={},
             build=False,
             limits=admission.Policy(memory=1024 * MIB, parallel=1),
         )
@@ -151,7 +165,11 @@ class TestAdmission:
     async def test_host_pressure(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(admission, "host_available", lambda: 256 * MIB)
         ticket, reason = await admission.acquire(
-            AsyncMock(), uuid.uuid4(), PROFILE, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile=PROFILE,
+            build=False,
+            limits=admission.Policy(),
         )
         assert ticket is None and reason is not None and "сервере" in reason
 
@@ -219,7 +237,11 @@ class TestAdmission:
         }
         answers = [
             await admission.acquire(
-                AsyncMock(), uuid.uuid4(), profile, build=False, limits=admission.Policy()
+                docker=AsyncMock(),
+                run_id=uuid.uuid4(),
+                profile=profile,
+                build=False,
+                limits=admission.Policy(),
             )
             for _ in range(3)
         ]
@@ -297,9 +319,12 @@ class TestAdmission:
         monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
         run = uuid.uuid4()
         ticket, reason = await admission.acquire(
-            AsyncMock(),
-            run,
-            {"runner_image": "tracker-session:test", "services": ["postgres", "mysql", "redis"]},
+            docker=AsyncMock(),
+            run_id=run,
+            profile={
+                "runner_image": "tracker-session:test",
+                "services": ["postgres", "mysql", "redis"],
+            },
             build=True,
             limits=admission.Policy(),
         )
@@ -380,9 +405,9 @@ class TestCombinedMemory:
         for _ in range(3):
             run = uuid.uuid4()
             ticket, _ = await admission.acquire(
-                AsyncMock(),
-                run,
-                {"memory_reservation_mb": 768},
+                docker=AsyncMock(),
+                run_id=run,
+                profile={"memory_reservation_mb": 768},
                 build=False,
                 limits=admission.Policy(),
             )
@@ -405,7 +430,7 @@ class TestCombinedMemory:
         monkeypatch.setattr(admission, "usage", AsyncMock(side_effect=failure))
         run = uuid.uuid4()
         ticket, reason = await admission.acquire(
-            AsyncMock(), run, {}, build=False, limits=admission.Policy()
+            docker=AsyncMock(), run_id=run, profile={}, build=False, limits=admission.Policy()
         )
         assert ticket is None and reason and "замер" in reason
         assert str(run) not in pool.read_json(pool.root() / "tickets.json")
@@ -489,9 +514,9 @@ class TestSoftAdmission:
     ) -> None:
         run = uuid.uuid4()
         ticket, _ = await admission.acquire(
-            AsyncMock(),
-            run,
-            {"memory_reservation_mb": 128},
+            docker=AsyncMock(),
+            run_id=run,
+            profile={"memory_reservation_mb": 128},
             build=False,
             limits=admission.Policy(),
         )
@@ -509,9 +534,9 @@ class TestSoftAdmission:
             ),
         )
         next_ticket, reason = await admission.acquire(
-            AsyncMock(),
-            uuid.uuid4(),
-            {"memory_reservation_mb": 128},
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={"memory_reservation_mb": 128},
             build=False,
             limits=admission.Policy(),
         )
@@ -558,21 +583,29 @@ class TestGradualAdmission:
     ) -> None:
         run = uuid.uuid4()
         first, _ = await admission.acquire(
-            AsyncMock(), run, {}, build=True, limits=admission.Policy()
+            docker=AsyncMock(), run_id=run, profile={}, build=True, limits=admission.Policy()
         )
         assert first and first["memory"] == 512 * MIB
         measured = {f"buildx_buildkit_tracker-check-{run.hex}": 400 * MIB}
         monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(500 * MIB, measured)))
         for _ in range(3):
             ticket, reason = await admission.acquire(
-                AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+                docker=AsyncMock(),
+                run_id=uuid.uuid4(),
+                profile={},
+                build=False,
+                limits=admission.Policy(),
             )
             assert ticket is None and reason and "первых замеров" in reason
         saved = pool.read_json(pool.root() / "tickets.json")[str(run)]
         assert saved["observed_samples"] == 1
         startup[0] += 10
         second, _ = await admission.acquire(
-            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={},
+            build=False,
+            limits=admission.Policy(),
         )
         assert second and second["slot"] != first["slot"]
 
@@ -580,18 +613,28 @@ class TestGradualAdmission:
         self, startup: list[float], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         run = uuid.uuid4()
-        await admission.acquire(AsyncMock(), run, {}, build=False, limits=admission.Policy())
+        await admission.acquire(
+            docker=AsyncMock(), run_id=run, profile={}, build=False, limits=admission.Policy()
+        )
         monkeypatch.setattr(
             admission,
             "usage",
             AsyncMock(return_value=(500 * MIB, {f"tracker-check-{run.hex}-run": 1900 * MIB})),
         )
         await admission.acquire(
-            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={},
+            build=False,
+            limits=admission.Policy(),
         )
         startup[0] += 10
         ticket, reason = await admission.acquire(
-            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={},
+            build=False,
+            limits=admission.Policy(),
         )
         assert ticket is None and reason and "памяти" in reason
         assert str(run) in pool.read_json(pool.root() / "tickets.json")
@@ -610,7 +653,7 @@ class TestGradualAdmission:
             }
         }
         ticket, _ = await admission.acquire(
-            AsyncMock(), run, profile, build=True, limits=admission.Policy()
+            docker=AsyncMock(), run_id=run, profile=profile, build=True, limits=admission.Policy()
         )
         assert ticket and ticket["memory"] == 1200 * MIB
         assert await admission.runtime(AsyncMock(), run, profile) == 300 * MIB
@@ -622,7 +665,9 @@ class TestGradualAdmission:
     ) -> None:
         monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
         run = uuid.uuid4()
-        await admission.acquire(AsyncMock(), run, {}, build=True, limits=admission.Policy())
+        await admission.acquire(
+            docker=AsyncMock(), run_id=run, profile={}, build=True, limits=admission.Policy()
+        )
         monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(2500 * MIB, {})))
         with pytest.raises(admission.ResourceWait):
             await admission.runtime(AsyncMock(), run, {})
@@ -667,14 +712,18 @@ class TestCleanupObservation:
     ) -> None:
         run = uuid.uuid4()
         original, _ = await admission.acquire(
-            AsyncMock(), run, {}, build=False, limits=admission.Policy()
+            docker=AsyncMock(), run_id=run, profile={}, build=False, limits=admission.Policy()
         )
         assert original
         await admission.mark_cleanup(run)
         await admission.mark_cleanup(run)
         startup[0] += 10
         another, reason = await admission.acquire(
-            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={},
+            build=False,
+            limits=admission.Policy(),
         )
         assert another and reason is None and another["slot"] != original["slot"]
         held = pool.read_json(pool.root() / "tickets.json")[str(run)]
@@ -685,13 +734,19 @@ class TestCleanupObservation:
         self, startup: list[float], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         run = uuid.uuid4()
-        await admission.acquire(AsyncMock(), run, {}, build=False, limits=admission.Policy())
+        await admission.acquire(
+            docker=AsyncMock(), run_id=run, profile={}, build=False, limits=admission.Policy()
+        )
         tickets = pool.read_json(pool.root() / "tickets.json")
         tickets[str(run)]["observed_peak"] = 1900 * MIB
         pool.write_json(pool.root() / "tickets.json", tickets)
         await admission.mark_cleanup(run)
         another, reason = await admission.acquire(
-            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={},
+            build=False,
+            limits=admission.Policy(),
         )
         assert another is None and reason and "памяти" in reason
         assert pool.read_json(pool.root() / "tickets.json")[str(run)]["observed_peak"] == 1900 * MIB
@@ -706,7 +761,11 @@ class TestAgentHandoff:
     ) -> None:
         run = uuid.uuid4()
         original, _ = await admission.acquire(
-            AsyncMock(), run, {"_agent": True}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=run,
+            profile={"_agent": True},
+            build=False,
+            limits=admission.Policy(),
         )
         profile = {
             "memory_history": {
@@ -717,7 +776,7 @@ class TestAgentHandoff:
             }
         }
         handed, reason = await admission.acquire(
-            AsyncMock(), run, profile, build=True, limits=admission.Policy()
+            docker=AsyncMock(), run_id=run, profile=profile, build=True, limits=admission.Policy()
         )
         assert original and handed and reason is None
         assert handed["slot"] == original["slot"] and handed["kind"] == "run"
@@ -725,7 +784,11 @@ class TestAgentHandoff:
         assert await admission.build_limit(AsyncMock(), run) == 1000 * MIB
         assert await admission.runtime(AsyncMock(), run, profile) == 900 * MIB
         other, reason = await admission.acquire(
-            AsyncMock(), uuid.uuid4(), {}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={},
+            build=False,
+            limits=admission.Policy(),
         )
         assert other is None and reason and "первых замеров" in reason
 
@@ -734,13 +797,17 @@ class TestAgentHandoff:
     ) -> None:
         run = uuid.uuid4()
         original, _ = await admission.acquire(
-            AsyncMock(), run, {"_agent": True}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=run,
+            profile={"_agent": True},
+            build=False,
+            limits=admission.Policy(),
         )
         monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(2300 * MIB, {})))
         handed, reason = await admission.acquire(
-            AsyncMock(),
-            run,
-            {"memory_reservation_mb": 900},
+            docker=AsyncMock(),
+            run_id=run,
+            profile={"memory_reservation_mb": 900},
             build=False,
             limits=admission.Policy(),
         )
@@ -752,20 +819,32 @@ class TestAgentHandoff:
     ) -> None:
         run = uuid.uuid4()
         original, _ = await admission.acquire(
-            AsyncMock(), run, {"_agent": True}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=run,
+            profile={"_agent": True},
+            build=False,
+            limits=admission.Policy(),
         )
         await admission.acquire(
-            AsyncMock(), uuid.uuid4(), {"_agent": True}, build=False, limits=admission.Policy()
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={"_agent": True},
+            build=False,
+            limits=admission.Policy(),
         )
         reduced = admission.Policy(memory=1024 * MIB, parallel=1)
         handed, reason = await admission.acquire(
-            AsyncMock(), run, {"memory_reservation_mb": 900}, build=False, limits=reduced
+            docker=AsyncMock(),
+            run_id=run,
+            profile={"memory_reservation_mb": 900},
+            build=False,
+            limits=reduced,
         )
         assert original and handed and reason is None
         assert handed["slot"] == original["slot"] and handed["budget"] == original["budget"]
         assert handed["memory"] == 900 * MIB
         third, reason = await admission.acquire(
-            AsyncMock(), uuid.uuid4(), {}, build=False, limits=reduced
+            docker=AsyncMock(), run_id=uuid.uuid4(), profile={}, build=False, limits=reduced
         )
         assert third is None and reason and "слота" in reason
 
@@ -777,9 +856,9 @@ async def test_late_adapter_reserves_pool_before_provision(
     monkeypatch.setattr(admission, "usage", AsyncMock(return_value=(1000 * MIB, {})))
     run = uuid.uuid4()
     ticket, reason = await admission.acquire(
-        AsyncMock(),
-        run,
-        {"memory_reservation_mb": 256},
+        docker=AsyncMock(),
+        run_id=run,
+        profile={"memory_reservation_mb": 256},
         build=False,
         limits=admission.Policy(),
     )
@@ -801,16 +880,20 @@ class TestAgentDeadlock:
         admitted = []
         for run in runs:
             ticket, _ = await admission.acquire(
-                AsyncMock(), run, profile, build=True, limits=admission.Policy()
+                docker=AsyncMock(),
+                run_id=run,
+                profile=profile,
+                build=True,
+                limits=admission.Policy(),
             )
             if ticket:
                 admitted.append(run)
         assert len(admitted) == 1
         # Допущенный агент способен передать слот исполнителю, а не ждать двух других.
         handed, reason = await admission.acquire(
-            AsyncMock(),
-            admitted[0],
-            {k: v for k, v in profile.items() if k != "_agent"},
+            docker=AsyncMock(),
+            run_id=admitted[0],
+            profile={k: v for k, v in profile.items() if k != "_agent"},
             build=True,
             limits=admission.Policy(),
         )
@@ -866,9 +949,9 @@ class TestSnapshotDiagnostics:
         monkeypatch.setattr(admission, "usage", AsyncMock(side_effect=error))
         diagnostics: dict[str, object] = {}
         ticket, reason = await admission.acquire(
-            AsyncMock(),
-            uuid.uuid4(),
-            {},
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={},
             build=False,
             limits=admission.Policy(),
             diagnostics=diagnostics,
@@ -877,3 +960,281 @@ class TestSnapshotDiagnostics:
         assert "secret" not in str(diagnostics)
         assert "snapshot_error" in diagnostics
         assert ("Контейнеры изменились" in reason) == trusted
+
+
+class TestDiskWaiterQueue:
+    @pytest.fixture
+    def older_builder(self, isolated: None, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+        from collections.abc import AsyncIterator
+        from contextlib import asynccontextmanager
+
+        old = SimpleNamespace(id=uuid.uuid4(), profile={}, source="manual", check="unit")
+        db = AsyncMock()
+        db.execute.return_value = Mock(all=Mock(return_value=[old]))
+
+        @asynccontextmanager
+        async def session() -> AsyncIterator[AsyncMock]:
+            yield db
+
+        monkeypatch.setattr(admission, "async_session_factory", session)
+        monkeypatch.setattr(admission, "policy", AsyncMock(return_value=admission.Policy()))
+        monkeypatch.setattr(admission, "build_admission_disk_reason", lambda *a, **k: ("Диск", {}))
+        return old
+
+    def new_run(self, memory: int = 128, *, status: str = "queued") -> TestRun:
+        from datetime import UTC, datetime
+
+        return TestRun(
+            id=uuid.uuid4(),
+            status=status,
+            cancel_requested=False,
+            created_at=datetime.now(UTC),
+            profile={**PROFILE, "memory_reservation_mb": memory},
+        )
+
+    async def test_failed_admission_does_not_spend_bypasses(
+        self, older_builder: SimpleNamespace
+    ) -> None:
+        docker = AsyncMock()
+        for _ in range(admission.MAX_DISK_WAITER_BYPASSES + 1):
+            run = self.new_run(memory=5000)
+            assert await admission.queue_predecessor(run, docker) is None
+            ticket, reason = await admission.acquire(
+                docker=docker,
+                run_id=run.id,
+                profile=run.profile,
+                build=False,
+                limits=admission.Policy(),
+                queued_run=run,
+            )
+            assert ticket is None and reason and "бюджета" in reason
+        light = self.new_run()
+        ticket, reason = await admission.acquire(
+            docker=docker,
+            run_id=light.id,
+            profile=light.profile,
+            build=False,
+            limits=admission.Policy(),
+            queued_run=light,
+        )
+        assert ticket is not None and reason is None
+
+    async def test_successful_admissions_are_bounded_and_idempotent(
+        self, older_builder: SimpleNamespace
+    ) -> None:
+        docker = AsyncMock()
+        first = None
+        for _ in range(admission.MAX_DISK_WAITER_BYPASSES):
+            run = self.new_run()
+            first = first or run
+            # Любое число предварительных проверок не списывает допуск.
+            for _ in range(4):
+                assert await admission.queue_predecessor(run, docker) is None
+            ticket, reason = await admission.acquire(
+                docker=docker,
+                run_id=run.id,
+                profile=run.profile,
+                build=False,
+                limits=admission.Policy(),
+                queued_run=run,
+            )
+            assert ticket is not None and reason is None
+            assert (
+                await admission.acquire(
+                    docker=docker,
+                    run_id=run.id,
+                    profile=run.profile,
+                    build=False,
+                    limits=admission.Policy(),
+                    queued_run=run,
+                )
+            )[0] == ticket
+            await admission.release(run.id)
+            await admission.release(run.id)
+        next_run = self.new_run()
+        assert await admission.queue_predecessor(next_run, docker)
+        assert (
+            await admission.acquire(
+                docker=docker,
+                run_id=next_run.id,
+                profile=next_run.profile,
+                build=False,
+                limits=admission.Policy(),
+                queued_run=next_run,
+            )
+        )[0] is None
+        assert first is not None
+        # Явный повтор того же запроса не является новым обходом.
+        assert (
+            await admission.acquire(
+                docker=docker,
+                run_id=first.id,
+                profile=first.profile,
+                build=False,
+                limits=admission.Policy(),
+                queued_run=first,
+            )
+        )[0] is not None
+
+    async def test_parallel_admissions_recheck_last_bypass(
+        self, older_builder: SimpleNamespace
+    ) -> None:
+        pool.write_json(
+            pool.root() / admission.BYPASS_HISTORY_FILE,
+            {str(older_builder.id): [str(uuid.uuid4()), str(uuid.uuid4())]},
+        )
+        runs = [self.new_run(), self.new_run()]
+        docker = AsyncMock()
+        assert all([await admission.queue_predecessor(r, docker) is None for r in runs])
+        results = await asyncio.gather(
+            *[
+                admission.acquire(
+                    docker=docker,
+                    run_id=r.id,
+                    profile=r.profile,
+                    build=False,
+                    limits=admission.Policy(),
+                    queued_run=r,
+                )
+                for r in runs
+            ]
+        )
+        assert sum(ticket is not None for ticket, _ in results) == 1
+
+    async def test_slot_wait_does_not_spend_bypasses(self, older_builder: SimpleNamespace) -> None:
+        identifiers = [uuid.uuid4() for _ in range(3)]
+        pool.write_json(
+            pool.root() / "tickets.json",
+            {
+                str(identifier): {"slot": i, "memory": 128 * MIB, "stage": "run"}
+                for i, identifier in enumerate(identifiers)
+            },
+        )
+        docker = AsyncMock()
+        for _ in range(4):
+            run = self.new_run()
+            assert await admission.queue_predecessor(run, docker) is None
+            ticket, reason = await admission.acquire(
+                docker=docker,
+                run_id=run.id,
+                profile=run.profile,
+                build=False,
+                limits=admission.Policy(),
+                queued_run=run,
+            )
+            assert ticket is None and reason and "слота" in reason
+        await admission.release(identifiers[0])
+        light = self.new_run()
+        assert (
+            await admission.acquire(
+                docker=docker,
+                run_id=light.id,
+                profile=light.profile,
+                build=False,
+                limits=admission.Policy(),
+                queued_run=light,
+            )
+        )[0] is not None
+
+    async def test_agent_handoff_preserves_bypass(self, older_builder: SimpleNamespace) -> None:
+        docker = AsyncMock()
+        run = self.new_run(status="agent")
+        ticket, _ = await admission.acquire(
+            docker=docker,
+            run_id=run.id,
+            profile={**run.profile, "_agent": True},
+            build=False,
+            limits=admission.Policy(),
+            queued_run=run,
+        )
+        assert ticket is not None and ticket["disk_waiters"] == [str(older_builder.id)]
+        handed, _ = await admission.acquire(
+            docker=docker,
+            run_id=run.id,
+            profile=run.profile,
+            build=False,
+            limits=admission.Policy(),
+            queued_run=run,
+        )
+        assert handed is not None and handed["disk_waiters"] == ticket["disk_waiters"]
+        await admission.release(run.id)
+        assert pool.read_json(pool.root() / admission.BYPASS_HISTORY_FILE)[
+            str(older_builder.id)
+        ] == [str(run.id)]
+
+    async def test_ready_builder_keeps_priority(
+        self, older_builder: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(admission, "build_admission_disk_reason", lambda *a, **k: (None, {}))
+        run = self.new_run()
+        assert await admission.queue_predecessor(run, AsyncMock())
+        assert (
+            await admission.acquire(
+                docker=AsyncMock(),
+                run_id=run.id,
+                profile=run.profile,
+                build=False,
+                limits=admission.Policy(),
+                queued_run=run,
+            )
+        )[0] is None
+
+    async def test_release_interruption_does_not_double_count_admission(
+        self,
+        older_builder: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        docker = AsyncMock()
+        first = self.new_run()
+        ticket, _ = await admission.acquire(
+            docker=docker,
+            run_id=first.id,
+            profile=first.profile,
+            build=False,
+            limits=admission.Policy(),
+            queued_run=first,
+        )
+        assert ticket is not None
+        original_write = pool.write_json
+
+        def fail_ticket_write(path: Path, value: dict[str, Any]) -> None:
+            if path.name == "tickets.json":
+                raise OSError("temporary storage failure")
+            original_write(path, value)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(admission, "write_json", fail_ticket_write)
+            with pytest.raises(OSError):
+                await admission.release(first.id)
+        # История и активная резервация содержат один и тот же ID.
+        for _ in range(admission.MAX_DISK_WAITER_BYPASSES - 1):
+            run = self.new_run()
+            ticket, reason = await admission.acquire(
+                docker=docker,
+                run_id=run.id,
+                profile=run.profile,
+                build=False,
+                limits=admission.Policy(),
+                queued_run=run,
+            )
+            assert ticket is not None and reason is None
+            await admission.release(run.id)
+        await admission.release(first.id)
+        assert await admission.queue_predecessor(self.new_run(), docker)
+
+    async def test_memory_wait_does_not_trigger_disk_measurement(
+        self, isolated: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        disk = Mock()
+        monkeypatch.setattr(admission, "build_admission_disk_reason", disk)
+        details: dict[str, Any] = {}
+        ticket, reason = await admission.acquire(
+            docker=AsyncMock(),
+            run_id=uuid.uuid4(),
+            profile={**PROFILE, "memory_reservation_mb": 5000},
+            build=True,
+            limits=admission.Policy(),
+            diagnostics=details,
+        )
+        assert ticket is None and reason and not details.get("disk_pressure")
+        disk.assert_not_called()

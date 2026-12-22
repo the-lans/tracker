@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Plus } from "lucide-react";
-import { Card, CardTitle } from "@/components/ui/card";
+import { TaskCollapsibleCard } from "@/components/tasks/TaskCollapsibleCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { TaskEnvVariableRow } from "@/components/tasks/TaskEnvVariableRow";
@@ -36,11 +36,8 @@ export function TaskEnvVariablesCard({ task }: { task: Task }) {
   }
 
   return (
-    <Card>
-      <CardTitle>
-        <span>Переменные задачи</span>
-        {variables && <span>{variables.length}</span>}
-      </CardTitle>
+    <TaskCollapsibleCard taskId={task.id} section="variables" title="Переменные задачи"
+      actions={variables && <span>{variables.length}</span>}>
       {isLoading ? (
         <LoadingState />
       ) : variables?.length ? (
@@ -91,6 +88,6 @@ export function TaskEnvVariablesCard({ task }: { task: Task }) {
           </Button>
         </form>
       )}
-    </Card>
+    </TaskCollapsibleCard>
   );
 }

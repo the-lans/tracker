@@ -1,7 +1,7 @@
 import { Fragment, useState } from "react";
 import { Lock, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardTitle } from "@/components/ui/card";
+import { TaskCollapsibleCard } from "@/components/tasks/TaskCollapsibleCard";
 import { ConfirmDialog } from "@/components/common/dialogs/ConfirmDialog";
 import { DependentNodesDialog } from "@/components/tasks/DependentNodesDialog";
 import {
@@ -123,10 +123,12 @@ export function TaskNodesCard({
 
   return (
     <>
-      <Card>
-        <CardTitle>
-          <span>Ноды пайплайна</span>
-          {isPreLaunch(task.status) ? (
+      <TaskCollapsibleCard
+        taskId={task.id}
+        section="nodes"
+        title="Ноды пайплайна"
+        actions={
+          isPreLaunch(task.status) ? (
             <Button size="sm" variant="secondary" onClick={onChangePipeline}>
               Сменить пайплайн
             </Button>
@@ -137,8 +139,9 @@ export function TaskNodesCard({
                 {taskNodes.filter((node) => node.is_enabled).length}
               </span>
             )
-          )}
-        </CardTitle>
+          )
+        }
+      >
         <div className="flex flex-col">
           {taskNodes && taskNodes.length === 0 && (
             <EmptyState
@@ -192,7 +195,7 @@ export function TaskNodesCard({
           <Lock className="size-3" />
           {nodesHint(task)}
         </div>
-      </Card>
+      </TaskCollapsibleCard>
       <DependentNodesDialog
         pending={dependentsGuard.pending}
         onConfirm={dependentsGuard.confirm}

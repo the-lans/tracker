@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check, GitBranch, Plus } from "lucide-react";
-import { Card, CardTitle } from "@/components/ui/card";
+import { TaskCollapsibleCard } from "@/components/tasks/TaskCollapsibleCard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -99,17 +99,20 @@ export function TaskRepositoriesCard({ task }: { task: Task }) {
   const canAdd = !isReadOnly(task.status);
 
   return (
-    <Card>
-      <CardTitle>
-        <span>Репозитории</span>
-        {canAdd ? (
+    <TaskCollapsibleCard
+      taskId={task.id}
+      section="repositories"
+      title="Репозитории"
+      actions={
+        canAdd ? (
           <Button size="sm" variant="secondary" onClick={() => setAddOpen(true)}>
             <Plus className="size-3.5" /> Добавить
           </Button>
         ) : (
           taskRepositories && <span>{taskRepositories.length}</span>
-        )}
-      </CardTitle>
+        )
+      }
+    >
       {isLoading ? (
         <LoadingState />
       ) : taskRepositories?.length ? (
@@ -142,6 +145,6 @@ export function TaskRepositoriesCard({ task }: { task: Task }) {
           onOpenChange={setAddOpen}
         />
       )}
-    </Card>
+    </TaskCollapsibleCard>
   );
 }

@@ -28,7 +28,7 @@ from db.models.enums import (
     TaskStatus,
 )
 from db.models.tasks import MAX_QUEUE_PRIORITY, MIN_QUEUE_PRIORITY
-from services.token_usage_types import TokenUsageSummary
+from services.token_usage_types import TokenUsageSummary, with_text_cost
 
 # Описание сохраняется без пробелов и переводов строк по краям (раздел 15.2).
 TaskDescription = Annotated[str, AfterValidator(str.strip)]
@@ -264,6 +264,13 @@ class NodeLogResponse(BaseModel):
     pending_options: list[dict[str, str]] | None
     started_at: datetime | None
     finished_at: datetime | None
+
+    @model_validator(mode="after")
+    def estimate_legacy_cost(self) -> NodeLogResponse:
+        self.token_usage = with_text_cost(
+            self.token_usage, self.rendered_prompt, self.llm_output_text, self.llm_model
+        )
+        return self
 
 
 class DecisionRequest(BaseModel):

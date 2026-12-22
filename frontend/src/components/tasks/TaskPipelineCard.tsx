@@ -1,6 +1,6 @@
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { TaskCollapsibleCard } from "@/components/tasks/TaskCollapsibleCard";
 import { TaskNodesCard } from "@/components/tasks/TaskNodesCard";
 import type { NodeLog, Task } from "@/lib/types";
 import { isPreLaunch } from "@/lib/taskStatusTransitions";
@@ -19,7 +19,7 @@ export function TaskPipelineCard({
     return <TaskNodesCard task={task} nodeLogs={nodeLogs} onChangePipeline={onChoosePipeline} />;
   }
   return (
-    <Card>
+    <TaskCollapsibleCard taskId={task.id} section="nodes" title="Ноды пайплайна">
       <div className="mb-2 text-body text-text-2">Пайплайн не выбран</div>
       {isPreLaunch(task.status) && (
         <Button size="sm" variant="secondary" onClick={onChoosePipeline}>
@@ -27,6 +27,6 @@ export function TaskPipelineCard({
           Выбрать пайплайн
         </Button>
       )}
-    </Card>
+    </TaskCollapsibleCard>
   );
 }

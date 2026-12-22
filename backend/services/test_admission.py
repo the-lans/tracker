@@ -15,7 +15,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,8 @@ STARTUP_SAMPLES = 2
 HOST_RESERVE = 256 * MIB
 AGENT_STARTUP_MEMORY = 512 * MIB
 QUEUE_SCAN_LIMIT = 50
+MAX_DISK_WAITER_BYPASSES = 3
+BYPASS_HISTORY_FILE = "disk-waiter-admissions.json"
 RESOURCE_RETRY_SECONDS = 5
 EXECUTION_REQUESTED_KEY = "ci_agent_execution_requested"
 DEFAULT_APPLICATION_MEMORY_MB = RUN_START_MB
@@ -253,25 +255,21 @@ def free_memory(
     return free, host
 
 
-async def queue_predecessor(run: TestRun, pool_docker: Docker) -> str | None:
-    """
-    Старые ресурсные ожидания имеют приоритет перед новым допуском.
-    """
+async def waiting_candidates(run: TestRun) -> list[Any]:
     if (
-        run.status != "queued"
+        run.status not in {"queued", "agent", "retrying"}
         or run.cancel_requested
         or not getattr(run, "created_at", None)
-        or str(run.id) in read_json(root() / "tickets.json")
     ):
-        return None
-    limits = await policy()
+        return []
     async with async_session_factory() as db:
-        candidates = list(
+        return list(
             (
                 await db.execute(
                     sa.select(TestRun.id, TestRun.profile, TestRun.source, TestRun.check)
                     .where(
                         TestRun.status == "queued",
+                        TestRun.provider == "tracker",
                         TestRun.cancel_requested.is_(False),
                         TestRun.cleanup_status != "failed",
                         TestRun.resource_usage["wait_reason"].as_string().is_not(None),
@@ -282,40 +280,110 @@ async def queue_predecessor(run: TestRun, pool_docker: Docker) -> str | None:
                 )
             ).all()
         )
-    if not candidates:
-        return None
-    try:
-        shared, _ = await usage(pool_docker, include_agents=False)
-    except (RuntimeError, OSError, TimeoutError):
-        return None  # Реальный допуск безопасно отложит запуск при ошибке замера.
+
+
+def queue_decision(
+    *,
+    run: TestRun,
+    candidates: list[Any],
+    tickets: dict[str, Any],
+    limits: Policy,
+    shared: int,
+    measured: dict[str, int],
+) -> tuple[str | None, list[str]]:
+    # История завершённых допусков + активные резервации. Запрос очереди
+    # ничего не списывает; повтор и передача слота не учитываются дважды.
+    history = read_json(root() / BYPASS_HISTORY_FILE)
+    bypasses: dict[str, set[str]] = {key: set(value) for key, value in history.items()}
+    for identifier, ticket in tickets.items():
+        for waiter in ticket.get("disk_waiters", []):
+            bypasses.setdefault(waiter, set()).add(identifier)
+    reservations = sum(t.get("stage") == "build" for t in tickets.values())
+    free, _ = free_memory(limits.memory, shared, tickets, measured, reserved_pool(tickets))
+    skipped: list[str] = []
     for candidate in candidates:
-        # Невозможный даже без других прогонов запрос не держит всю очередь.
+        if str(candidate.id) in tickets:
+            continue
         profile = {**candidate.profile, "_check": candidate.check}
         startup = reserved_pool(
             {str(candidate.id): {"slot": 0, "pool_roles": expected_roles(profile)}}
         )
         needed = max(
             required_memory(profile, build=False) + startup,
-            required_memory(candidate.profile, build=True)
-            if not candidate.profile.get("runner_image")
-            else 0,
+            required_memory(profile, build=True) if not profile.get("runner_image") else 0,
         )
-        if candidate.source == "ci-agent" and not candidate.profile.get(EXECUTION_REQUESTED_KEY):
+        if candidate.source == "ci-agent" and not profile.get(EXECUTION_REQUESTED_KEY):
             needed += AGENT_STARTUP_MEMORY
-        if needed <= limits.memory - CONTROLLER_RESERVE - HEADROOM - shared:
-            return f"Ожидание более раннего прогона {candidate.id}"
-    return None
+        if needed > free:
+            continue
+        if not profile.get("runner_image") and run.profile.get("runner_image"):
+            reason, _ = build_admission_disk_reason(limits, reservations=reservations)
+            allowed = bypasses.get(str(candidate.id), set())
+            if reason and (str(run.id) in allowed or len(allowed) < MAX_DISK_WAITER_BYPASSES):
+                skipped.append(str(candidate.id))
+                continue
+        return f"Ожидание более раннего прогона {candidate.id}", []
+    return None, skipped
+
+
+async def queue_predecessor(run: TestRun, pool_docker: Docker) -> str | None:
+    if run.status != "queued" or str(run.id) in read_json(root() / "tickets.json"):
+        return None
+    candidates = await waiting_candidates(run)
+    if not candidates:
+        return None
+    limits = await policy()
+    try:
+        shared, measured = await usage(pool_docker, include_agents=False)
+        reason, _ = queue_decision(
+            run=run,
+            candidates=candidates,
+            tickets=read_json(root() / "tickets.json"),
+            limits=limits,
+            shared=shared,
+            measured=measured,
+        )
+        return reason
+    except (RuntimeError, OSError, TimeoutError):
+        return None  # Реальный допуск безопасно отложит запуск при ошибке замера.
+
+
+def build_admission_disk_reason(
+    limits: Policy, *, reservations: int, update_pressure: bool = False
+) -> tuple[str | None, dict[str, Any]]:
+    from services.disk_monitor import build_disk_reason
+
+    reason, disk = build_disk_reason(limits, reservations=reservations)
+    path = root() / "disk-pressure.json"
+    blocked = read_json(path).get("blocked")
+    if reason:
+        if blocked or update_pressure:
+            disk["required_free_bytes"] = max(
+                disk.get("required_free_bytes", 0), limits.disk_recovery_gib * 1024**3
+            )
+        if update_pressure:
+            write_json(path, {"blocked": True})
+    elif blocked:
+        threshold = max(disk.get("required_free_bytes", 0), limits.disk_recovery_gib * 1024**3)
+        disk["required_free_bytes"] = threshold
+        if any(s["free_bytes"] < threshold for s in disk["filesystems"]):
+            reason = "Ожидание восстановления запаса места на диске перед сборкой"
+        elif update_pressure:
+            write_json(path, {})
+    return reason, disk
 
 
 async def acquire(
+    *,
     docker: Docker,
     run_id: uuid.UUID,
     profile: dict[str, Any],
-    *,
     build: bool,
     limits: Policy | None = None,
     diagnostics: dict[str, Any] | None = None,
+    queued_run: TestRun | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
+    reason: str | None
     limits = limits or await policy()
     details = diagnostics if diagnostics is not None else {}
     details.update(
@@ -349,8 +417,8 @@ async def acquire(
         )
         if handoff and previous:
             # Передаём уже занятый слот, сохраняя ранее разрешённый бюджет.
-            limits = Policy(
-                max(limits.memory, int(previous.get("budget", limits.memory))), limits.parallel
+            limits = replace(
+                limits, memory=max(limits.memory, int(previous.get("budget", limits.memory)))
             )
             details["budget_bytes"] = limits.memory
         if (
@@ -363,27 +431,6 @@ async def acquire(
         ):
             return previous, None
         others = {key: value for key, value in tickets.items() if key != str(run_id)}
-        if build:
-            from services.disk_monitor import build_disk_reason
-
-            reason, disk = build_disk_reason(
-                limits, reservations=sum(t.get("stage") == "build" for t in others.values())
-            )
-            pressure_path = root() / "disk-pressure.json"
-            if reason:
-                write_json(pressure_path, {"blocked": True})
-            elif read_json(pressure_path).get("blocked"):
-                if any(
-                    s["free_bytes"] < limits.disk_recovery_gib * 1024**3
-                    for s in disk["filesystems"]
-                ):
-                    reason = "Ожидание восстановления запаса места на диске перед сборкой"
-                else:
-                    write_json(pressure_path, {})
-            details["disk"] = disk
-            if reason:
-                details["disk_pressure"] = True
-                return None, reason
         if previous is None and len(others) >= limits.parallel:
             return None, "Ожидание свободного слота тестового исполнителя"
         try:
@@ -438,9 +485,32 @@ async def acquire(
             )
         if free < required:
             return None, "Ожидание памяти в общем бюджете тестовой системы или на сервере"
+        if build:
+            reason, disk = build_admission_disk_reason(
+                limits,
+                reservations=sum(t.get("stage") == "build" for t in others.values()),
+                update_pressure=True,
+            )
+            details["disk"] = disk
+            if reason:
+                details["disk_pressure"] = True
+                return None, reason
+        skipped: list[str] = list(previous.get("disk_waiters", [])) if previous else []
+        if queued_run is not None and previous is None:
+            reason, skipped = queue_decision(
+                run=queued_run,
+                candidates=await waiting_candidates(queued_run),
+                tickets=tickets,
+                limits=limits,
+                shared=shared,
+                measured=measured,
+            )
+            if reason:
+                return None, reason
         occupied = {ticket["slot"] for ticket in others.values()}
         slot = int(previous["slot"]) if previous else next(i for i in range(3) if i not in occupied)
         ticket = {
+            "disk_waiters": skipped,
             "slot": slot,
             "budget": limits.memory,
             "memory": required,
@@ -565,6 +635,15 @@ async def release(run_id: uuid.UUID) -> None:
     async with control_lock():
         path = root() / "tickets.json"
         tickets = read_json(path)
+        ticket = tickets.get(str(run_id), {})
+        if ticket.get("disk_waiters"):
+            history_path = root() / BYPASS_HISTORY_FILE
+            history = read_json(history_path)
+            for waiter in ticket["disk_waiters"]:
+                history[waiter] = sorted({*history.get(waiter, []), str(run_id)})
+            # Сначала история, затем удаление резервации: при сбое между
+            # записями множество ID не позволит посчитать допуск дважды.
+            write_json(history_path, history)
         tickets.pop(str(run_id), None)
         write_json(path, tickets)
 

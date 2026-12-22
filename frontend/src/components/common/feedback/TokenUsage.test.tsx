@@ -42,7 +42,13 @@ describe("Расход токенов", () => {
 
   test("неполные измерения явно помечены", () => {
     renderWithProviders(<TokenUsageDetails usage={{...usage, measured_turns: 1, priced_turns: 0, cost_usd: null}} />);
-    expect(screen.getByText(/Данные неполные/)).toHaveTextContent("1 из 2");
+    expect(screen.getByText(/Токены записаны/)).toHaveTextContent("1 из 2");
+  });
+
+  test("для оценки по тексту показывает доллары и способ расчёта", () => {
+    renderWithProviders(<TokenUsageDetails usage={{...usage, cost_source: "text_estimate", cost_usd: "0.0012", measured_turns: 0}} />);
+    expect(screen.getByRole("region", {name: "Расход этого запуска"})).toHaveTextContent("≈ $0.0012");
+    expect(screen.getByText(/по объёму доступного текста/)).toBeInTheDocument();
   });
 
   test("статистика показывает число запусков, среднее и область задачи", async ({ api }) => {
@@ -52,7 +58,7 @@ describe("Расход токенов", () => {
     renderWithProviders(<NodeUsagePanel nodeId="n1" taskId="t1" />);
     expect(await screen.findByRole("region", {name: "Нода · все запуски"})).toHaveTextContent("5");
     expect(screen.getByRole("region", {name: "Нода в этой задаче"})).toBeInTheDocument();
-    expect(screen.getAllByText(/по запускам с полными данными/)).toHaveLength(2);
+    expect(screen.getAllByText(/включая приблизительные оценки/)).toHaveLength(2);
     expect(api.queriesOf("GET /nodes/n1/usage")[0]).toEqual({task_id: "t1"});
   });
 

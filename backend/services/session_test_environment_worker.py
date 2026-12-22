@@ -52,9 +52,9 @@ async def run_environment_operation(
             + ENVIRONMENT_MEMORY_RESERVE
         )
         ticket, reason = await test_admission.acquire(
-            docker_command,
-            task_id,
-            {
+            docker=docker_command,
+            run_id=task_id,
+            profile={
                 "_environment": True,
                 "memory_reservation_mb": estimate // MIB,
             },

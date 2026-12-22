@@ -12,6 +12,7 @@ from db.models.enums import ReasoningEffort
 from services.codex_token_usage import CodexTokenCounter
 from services.llm_routing import TurnRoute
 from services.token_measurement import measurements
+from services.token_usage_types import TokenUsageSummary, with_text_cost
 
 
 def route(model: str, provider: str = "anthropic") -> TurnRoute:
@@ -159,3 +160,86 @@ class TestTokenMeasurement:
         counter.start()
         result = counter.update({"total": usage(200, 20), "last": usage(200, 20)})
         assert result and result["input_tokens"] == 200 and result["output_tokens"] == 20
+
+
+class TestEstimatedPrices:
+    @pytest.mark.parametrize(
+        "model,provider",
+        [
+            ("claude-sonnet-future", "anthropic"),
+            ("gpt-future", "openai"),
+            ("custom-alias", "unknown"),
+        ],
+    )
+    def test_missing_tariff_still_has_dollar_estimate(self, model: str, provider: str) -> None:
+        result = measurements(
+            TurnPayload(session_id="test", usage={"input_tokens": 1000, "output_tokens": 100}),
+            route(model, provider),
+        )[0]
+        assert result.cost_usd is not None and result.cost_usd > 0
+        assert result.cost_source == "estimated_tariff"
+        assert result.rates_per_million
+
+    def test_partial_counters_do_not_invent_token_counts(self) -> None:
+        result = measurements(
+            TurnPayload(session_id="test", usage={"input_tokens": 1000}), route("custom-alias")
+        )[0]
+        assert result.cost_usd is not None and result.cost_usd > 0
+        assert result.output_tokens is None
+
+    def test_old_summary_is_priced_on_read(self) -> None:
+
+        result = TokenUsageSummary(
+            input_tokens=1000, output_tokens=100, models=["custom-alias"], cost_usd=None
+        )
+        assert result.cost_usd is not None and result.cost_usd > 0
+
+    def test_text_fallback_does_not_replace_measured_cost(self) -> None:
+
+        original = TokenUsageSummary(cost_usd=Decimal("0.42"))
+        assert with_text_cost(original, "Запрос", "Ответ") is original
+        estimated = with_text_cost(None, "Запрос", "Подробный ответ модели")
+        assert estimated is not None and estimated.cost_usd is not None and estimated.cost_usd > 0
+        assert estimated.cost_source == "text_estimate"
+        assert estimated.input_tokens is None and estimated.output_tokens is None
+        assert with_text_cost(None, "", "") is None
+
+    def test_cache_is_not_charged_twice_for_unknown_model(self) -> None:
+        full = measurements(
+            TurnPayload(session_id="test", usage={"input_tokens": 1000, "output_tokens": 100}),
+            route("gpt-future", "openai"),
+        )[0]
+        cached = measurements(
+            TurnPayload(
+                session_id="test",
+                usage={"input_tokens": 1000, "output_tokens": 100, "cache_read_input_tokens": 900},
+            ),
+            route("gpt-future", "openai"),
+        )[0]
+        assert full.cost_usd is not None and cached.cost_usd is not None
+        assert 0 < cached.cost_usd < full.cost_usd
+
+
+class TestModelCostFallback:
+    def test_partial_model_metadata_preserves_known_sdk_cost(
+        self,
+    ) -> None:
+
+        summary = TokenUsageSummary.model_validate(
+            {
+                "input_tokens": 1000,
+                "output_tokens": 100,
+                "cost_usd": None,
+                "models": ["sdk-model", "unmeasured-model"],
+                "by_model": [
+                    {
+                        "model": "sdk-model",
+                        "provider": "unknown",
+                        "cost_usd": "0.42",
+                        "cost_source": "sdk",
+                    },
+                    {"model": "unmeasured-model", "provider": "unknown"},
+                ],
+            }
+        )
+        assert summary.cost_usd == Decimal("0.42")
