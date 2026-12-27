@@ -28,7 +28,7 @@ ast-serialize==0.13.1
     # via mypy
 asyncpg==0.32.0
     # via tracker-backend (backend/pyproject.toml)
-asyncssh==2.24.2
+asyncssh==2.25.0
     # via tracker-backend (backend/pyproject.toml)
 attrs==26.1.0
     # via
@@ -39,11 +39,11 @@ billiard==4.3.2
     # via celery
 boolean-py==5.0
     # via license-expression
-boto3==1.45.2
+boto3==1.45.8
     # via tracker-backend (backend/pyproject.toml)
-boto3-stubs==1.45.2
+boto3-stubs==1.45.8
     # via tracker-backend (backend/pyproject.toml)
-botocore==1.45.2
+botocore==1.45.8
     # via
     #   boto3
     #   s3transfer
@@ -62,7 +62,7 @@ cffi==2.1.1 ; platform_python_implementation != 'PyPy'
     # via cryptography
 charset-normalizer==3.5.3
     # via requests
-claude-agent-sdk==0.2.198
+claude-agent-sdk==0.2.205
     # via tracker-backend (backend/pyproject.toml)
 click==8.5.1
     # via
@@ -81,7 +81,7 @@ colorama==0.4.6 ; sys_platform == 'win32'
     # via pytest
 coverage==7.18.0
     # via pytest-cov
-croniter==8.0.0
+croniter==8.0.1
     # via tracker-backend (backend/pyproject.toml)
 cryptography==51.0.1
     # via
@@ -96,9 +96,9 @@ cyclonedx-python-lib==11.14.0
     # via pip-audit
 defusedxml==0.7.1
     # via py-serializable
-fastapi==0.168.2
+fastapi==0.168.4
     # via tracker-backend (backend/pyproject.toml)
-filelock==4.6.1
+filelock==4.7.0
     # via cachecontrol
 frozenlist==1.8.0
     # via
@@ -117,13 +117,13 @@ http-ece==1.2.3
     # via pywebpush
 httpcore==1.0.9
     # via httpx
-httpcore2==2.18.1 ; sys_platform != 'emscripten'
+httpcore2==2.18.2 ; sys_platform != 'emscripten'
     # via httpx2
 httptools==0.9.0
     # via uvicorn
 httpx==0.29.0
     # via tracker-backend (backend/pyproject.toml)
-httpx2==2.18.1
+httpx2==2.18.2
     # via mcp
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
     # via httpx2
@@ -158,9 +158,9 @@ markdown-it-py==4.4.0
     # via rich
 markupsafe==3.0.4
     # via mako
-mcp==2.3.0
+mcp==2.4.1
     # via claude-agent-sdk
-mcp-types==2.3.0
+mcp-types==2.4.1
     # via mcp
 mdurl==0.1.2
     # via markdown-it-py
@@ -178,9 +178,9 @@ mypy-extensions==1.2.0
     # via
     #   librt
     #   mypy
-openai-codex==0.178.0
+openai-codex==0.180.0
     # via tracker-backend (backend/pyproject.toml)
-openai-codex-cli-bin==0.178.0
+openai-codex-cli-bin==0.180.0
     # via openai-codex
 opentelemetry-api==1.46.2
     # via
@@ -206,7 +206,7 @@ pip-audit==2.10.1
     # via tracker-backend (backend/pyproject.toml)
 pip-requirements-parser==32.0.1
     # via pip-audit
-platformdirs==4.15.1
+platformdirs==4.16.0
     # via pip-audit
 pluggy==1.7.0
     # via
@@ -236,7 +236,7 @@ pydantic==2.14.4
     #   openai-codex
 pydantic-core==2.50.5
     # via pydantic
-pygments==2.21.0
+pygments==2.21.1
     # via
     #   pytest
     #   rich
@@ -253,14 +253,14 @@ pytest-asyncio==1.5.0
     # via tracker-backend (backend/pyproject.toml)
 pytest-cov==7.1.0
     # via tracker-backend (backend/pyproject.toml)
-python-dateutil==2.9.0.post0
+python-dateutil==4.0.0
     # via
     #   botocore
     #   celery
     #   croniter
 python-dotenv==1.2.4
     # via uvicorn
-python-multipart==0.0.36
+python-multipart==0.0.37
     # via mcp
 pywebpush==2.5.0
     # via tracker-backend (backend/pyproject.toml)
@@ -288,9 +288,9 @@ rpds-py==2026.9.1
     # via
     #   jsonschema
     #   referencing
-ruff==0.17.7
+ruff==0.17.8
     # via tracker-backend (backend/pyproject.toml)
-s3transfer==0.19.4
+s3transfer==0.19.5
     # via boto3
 six==1.17.0
     # via python-dateutil
@@ -304,7 +304,7 @@ sqlalchemy==2.1.10
     #   alembic
 sse-starlette==4.0.1
     # via mcp
-starlette==1.10.0
+starlette==1.11.2
     # via
     #   fastapi
     #   mcp
@@ -319,7 +319,7 @@ truststore==0.10.5 ; sys_platform != 'emscripten'
     # via
     #   httpcore2
     #   httpx2
-types-pyyaml==6.0.12.20261217
+types-pyyaml==6.0.12.20261223
     # via tracker-backend (backend/pyproject.toml)
 types-s3transfer==0.19.3
     # via boto3-stubs
