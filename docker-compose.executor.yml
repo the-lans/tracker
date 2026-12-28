@@ -1,0 +1,101 @@
+# Opt-in, phased rollout. Apply after the existing production override.
+# See docs/docker-executor.md for draining, rollout gates and rollback.
+# Test-worker uses rootless BuildKit and fixed measurement endpoints.
+services:
+  docker-executor:
+    build:
+      context: ./deploy/docker-executor
+    image: tracker-docker-executor:local
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      TRACKER_DOCKER_PROJECT: ${COMPOSE_PROJECT_NAME:-tracker}
+      TRACKER_SESSION_IMAGE: ${TRACKER_SESSION_IMAGE:-tracker-session:latest}
+      TRACKER_SESSION_KUBERNETES_DIR: ${TRACKER_SESSION_KUBERNETES_DIR:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /sys/fs/cgroup:/host-cgroup:ro
+      - ${TRACKER_DOCKER_STORAGE_ROOT:-/var/lib/docker}:/docker-storage:ro
+      - executor_imports:/imports
+      - executor_maintenance:/run/executor/maintenance
+      - executor_sessions:/run/executor/sessions
+      - executor_backup:/run/executor/backup
+      - executor_tests:/run/executor/tests
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+
+  worker:
+    environment:
+      DOCKER_HOST: unix:///run/tracker-docker/docker.sock
+    volumes: !override
+      - task_repos:/data/repos
+      - claude_sessions:/data/claude-sessions
+      - user_files:/data/user-files
+      - knowledge:/data/knowledge
+      - log_archive:/data/log-archive
+      - executor_maintenance:/run/tracker-docker:ro
+    depends_on:
+      docker-executor:
+        condition: service_healthy
+
+  session-worker:
+    environment:
+      DOCKER_HOST: unix:///run/tracker-docker/docker.sock
+    volumes: !override
+      - task_repos:/data/repos
+      - claude_sessions:/data/claude-sessions
+      - user_files:/data/user-files
+      - knowledge:/data/knowledge
+      - log_archive:/data/log-archive
+      - executor_sessions:/run/tracker-docker:ro
+    depends_on:
+      docker-executor:
+        condition: service_healthy
+
+  test-worker:
+    environment:
+      DOCKER_HOST: unix:///run/tracker-docker/docker.sock
+      TRACKER_DOCKER_EXECUTOR: '1'
+    volumes: !override
+      - task_repos:/data/repos
+      - claude_sessions:/data/claude-sessions
+      - user_files:/data/user-files
+      - knowledge:/data/knowledge
+      - log_archive:/data/log-archive
+      - executor_tests:/run/tracker-docker:ro
+    depends_on:
+      docker-executor:
+        condition: service_healthy
+
+  backup-worker:
+    environment:
+      DOCKER_HOST: unix:///run/tracker-docker/docker.sock
+    volumes: !override
+      - task_repos:/data/backup-src/task_repos:ro
+      - user_files:/data/backup-src/user_files:ro
+      - knowledge:/data/backup-src/knowledge:ro
+      - log_archive:/data/backup-src/log_archive:ro
+      - claude_sessions:/data/backup-src/claude_sessions:ro
+      - cliproxy_data:/data/backup-src/cliproxy_data:ro
+      - sftp_host_keys:/data/backup-src/sftp_host_keys:ro
+      - ${TRACKER_ENV_DIR:-.}:/data/backup-src/env:ro
+      - backup_staging:/data/backup-staging
+      - executor_backup:/run/tracker-docker:ro
+    depends_on:
+      docker-executor:
+        condition: service_healthy
+
+volumes:
+  executor_maintenance:
+  executor_sessions:
+  executor_backup:
+  executor_tests:
+  executor_imports:

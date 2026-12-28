@@ -31,7 +31,7 @@ from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
-from services import test_admission, test_memory_history, test_service_pool
+from services import test_admission, test_builder, test_memory_history, test_service_pool
 from services.ci_log_files import LogWriter, log_relative
 from services.ci_log_files import redact as redact
 from services.ci_turn_gate import gate_key, request_key, reservation_key
@@ -797,7 +797,7 @@ async def isolated_config(
                 source.mkdir(parents=True, exist_ok=True)
             if not entry.get("read_only", False):
                 make_snapshot_mount_writable(source, snapshot)
-            if mount is not None and mount.type == "volume" and source.is_dir():
+            if mount is not None and mount.type == "volume":
                 key = f"source-{service_name}-{index}"
                 volumes[key] = {"external": True, "name": mount.name}
                 entry = {
@@ -1086,7 +1086,15 @@ async def prepare(executor: ComposeExecutor) -> None:
         raise ValidationError("Путь /opt/tracker-pytest зарезервирован для диагностики")
     app.setdefault("volumes", []).append(volume)
     executor.pytest_reporter = True
-    await prepare_local_base_images(config, executor.directory, docker_command, executor.command)
+    if test_builder.enabled():
+        await test_builder.ensure(docker_command, executor.run.id, executor.directory)
+    await prepare_local_base_images(
+        config,
+        executor.directory,
+        docker_command,
+        executor.command,
+        builder=project_name(executor.run.id) if test_builder.enabled() else "default",
+    )
     manifest = executor.directory / "compose.json"
     manifest.touch(mode=0o600)
     # config уже интерполирован. Защищаем литералы $ при втором чтении Compose.
@@ -1173,27 +1181,30 @@ async def build_test_images(executor: ComposeExecutor) -> None:
     config = executor.directory / _BUILDER_CONFIG_NAME
     config.write_text(_BUILDER_CONFIG)
     try:
-        await executor.command(
-            [
-                "docker",
-                "buildx",
-                "create",
-                "--name",
-                name,
-                "--node",
-                name,
-                "--driver",
-                _BUILDER_DRIVER,
-                "--buildkitd-config",
-                str(config),
-                "--driver-opt",
-                "cpu-shares=1024",
-                "--driver-opt",
-                "default-load=true",
-                "--driver-opt",
-                "restart-policy=no",
-            ]
-        )
+        if test_builder.enabled():
+            await test_builder.ensure(docker_command, executor.run.id, executor.directory)
+        else:
+            await executor.command(
+                [
+                    "docker",
+                    "buildx",
+                    "create",
+                    "--name",
+                    name,
+                    "--node",
+                    name,
+                    "--driver",
+                    _BUILDER_DRIVER,
+                    "--buildkitd-config",
+                    str(config),
+                    "--driver-opt",
+                    "cpu-shares=1024",
+                    "--driver-opt",
+                    "default-load=true",
+                    "--driver-opt",
+                    "restart-policy=no",
+                ]
+            )
         with build_cache(run=executor.run, manifest=executor.directory / "compose.json") as cache:
             if executor.resource_monitor is not None:
                 executor.resource_monitor.snapshot.memory_history = {
@@ -1231,7 +1242,11 @@ class BuilderCleanupFailed(RuntimeError):
 
 async def remove_test_builder(run_id: uuid.UUID, *, pending_error: BaseException | None) -> None:
     try:
-        await docker_command("buildx", "rm", "--force", project_name(run_id))
+        try:
+            await docker_command("buildx", "rm", "--force", project_name(run_id))
+        finally:
+            if test_builder.enabled():
+                await test_builder.cleanup(docker_command, run_id)
     except (RuntimeError, OSError, TimeoutError) as exc:
         if pending_error is None:
             raise BuilderCleanupFailed(

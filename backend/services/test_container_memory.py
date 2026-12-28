@@ -96,6 +96,13 @@ async def container_memory(docker: Docker, ids: list[str]) -> dict[str, MemoryUs
         return {}
     if any(len(value) != 64 or any(c not in "0123456789abcdef" for c in value) for value in ids):
         raise MemorySnapshotError("Docker вернул некорректный ID контейнера")
+    from services import test_builder
+
+    if test_builder.enabled():
+        from services.docker_executor_metrics import measure
+
+        values = await measure("memory", ids=ids)
+        return {key: MemoryUsage(**value) for key, value in values.items()}
     script = r"""set -eu
 root=/host-cgroup
 [ -f "$root/cgroup.controllers" ] || root="$root/memory"

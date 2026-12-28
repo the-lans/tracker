@@ -39,6 +39,12 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Test Docker executor policy and streaming
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/deploy/docker-executor:/src" -w /src golang:1.26.4 \
+            sh -ec 'test -z "$(gofmt -l *.go)"; go test -race ./...; go vet ./...'
+
       # Тесты script-нод запускают реальные контейнеры раннеров
       # (backend/tests/test_nodes_script.py) — образы нужно собрать заранее.
       - name: Build script runner images

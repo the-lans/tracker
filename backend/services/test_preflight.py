@@ -42,6 +42,17 @@ def validate_storage(path: Path, profile: TestProfile) -> None:
 async def validate_docker_storage(docker: Docker, profile: TestProfile) -> None:
     if not (profile.min_free_disk_mb or profile.min_free_inodes):
         return  # Docker уже проверяется при разборе Compose; дополнительных опросов нет.
+    from services import test_builder
+
+    if test_builder.enabled():
+        from services.docker_executor_metrics import measure
+
+        stats = await measure("storage")
+        if stats["free_bytes"] < max(1, profile.min_free_disk_mb * MIB):
+            raise ValidationError("Недостаточно свободного места в хранилище Docker")
+        if stats["free_inodes"] < max(1, profile.min_free_inodes):
+            raise ValidationError("Недостаточно свободных inodes в хранилище Docker")
+        return
     root = json.loads(await docker("info", "--format", "{{json .DockerRootDir}}"))
     if not isinstance(root, str) or not root.startswith("/") or "," in root:
         raise ValidationError("Docker вернул некорректный путь хранилища")
