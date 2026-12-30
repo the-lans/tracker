@@ -696,18 +696,18 @@ class TestInteractivePlanning:
                 )
                 assert isinstance(result, PermissionResultDeny) and result.interrupt
 
-        fake = FakeClaudeAgentClient(
-            messages_per_query=[
-                *[
-                    [replace(make_result_message(), result=f"Уточнение {number + 1}?")]
-                    for number in range(rounds)
-                ],
+        messages: list[list[Message]] = [
+            [replace(make_result_message(), result=f"Уточнение {number + 1}?")]
+            for number in range(rounds)
+        ]
+        messages.extend(
+            [
                 [make_result_message(is_error=True, terminal_reason="aborted_tools")],
                 [make_result_message()],
                 [make_result_message()],
-            ],
-            on_query=turn,
+            ]
         )
+        fake = FakeClaudeAgentClient(messages_per_query=messages, on_query=turn)
         session = ClaudeCodeSession(client=fake)
         context.user_wait_clock = session.user_wait_clock
         outcome = await run_pipeline(

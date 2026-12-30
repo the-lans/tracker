@@ -22,7 +22,7 @@ If any required source is missing, incomplete, contradictory or cannot be verifi
 
 1. **Parse the ticket.** Extract account_uid, server, item name, exact purchase time (convert to UTC — ticket time is usually the player's local time), amount, and the provider payment ID from the ticket (Mercado Pago etc.) — this is the payment provider's ID, not Aghanim's; it almost never matches our `external_order_id` or the Aghanim transaction ID. Keep it only as context for the player/screenshots, not as a search key — search orders and transactions by account_uid + item + time/amount.
 
-2. **Find our order** (DB or Django admin shop.riorise.com/admin):
+2. **Find our order** (DB or Django admin at the address configured for the task):
    `/admin/billing/order/?q=<account_uid>`
    Find the order by item and nearest time. Record: `Статус`, `Описание ошибки` (code), `Грант применён`, `Дата подтверждения лимита`, link to the order, link to "Товар магазина" (needed in steps 4 and 7 as store_item_id).
 

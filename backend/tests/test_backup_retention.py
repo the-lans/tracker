@@ -583,6 +583,7 @@ async def test_expired_test_logs_are_filtered_without_changing_source(
         started_at=NOW,
     )
     assert backup.status is BackupRunStatus.SUCCESS
+    assert backup.object_key is not None
     blob = client.objects[backup.object_key]
     bundle = decrypt_object(blob.body, tmp_path / "decrypted")
     sql = gzip.decompress(next(bundle.glob("*.sql.gz")).read_bytes())
