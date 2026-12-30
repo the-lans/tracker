@@ -112,11 +112,7 @@ export function DecisionWidget({ taskId, log }: { taskId: string; log: NodeLog }
             disabled={!openAnswer.trim() || submitDecision.isPending}
             onClick={() => {
               const answer = openAnswer.trim();
-              if (previous && answer === PREVIOUS_QUESTION_OPTION) {
-                submit(CUSTOM_ANSWER_OPTION, answer);
-              } else {
-                submit(answer);
-              }
+              submit(CUSTOM_ANSWER_OPTION, answer);
             }}
           >
             <Send className="size-4" />

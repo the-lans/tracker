@@ -457,7 +457,8 @@ async def execute_plan_prompt_node(
     assert node_log is not None
     state = node_log.plan_execution or {}
     plan = state.get("plan")
-    if not isinstance(plan, str) or not plan.strip():
+    planning_boundary = True
+    while not isinstance(plan, str) or not plan.strip():
         node_log.plan_execution = {"phase": PLAN_PLANNING}
         await db_session.commit()
         await claude_session.set_permission_mode("plan")
@@ -467,6 +468,7 @@ async def execute_plan_prompt_node(
             timeout_seconds=timeout_seconds,
             effort=effort,
             node_type=NodeType.PLAN_PROMPT,
+            boundary=planning_boundary,
         )
         await db_session.refresh(node_log)
         state = node_log.plan_execution or {}
@@ -493,6 +495,25 @@ async def execute_plan_prompt_node(
         if not isinstance(plan, str) or not plan.strip():
             if not outcome.success:
                 return outcome
+            candidate = outcome.result_payload or outcome.llm_output_text
+            if (
+                candidate
+                and candidate.strip()
+                and active_node_context is not None
+                and active_node_context.request_planning_input is not None
+            ):
+                # Человек может отвечать часами: read-транзакция не должна занимать соединение.
+                await db_session.commit()
+                # Отдельная задача ожидания сохраняет штатную отмену через ActiveNodeContext.
+                answer: str | None = await asyncio.ensure_future(
+                    active_node_context.request_planning_input(candidate.strip())
+                )
+                if answer is not None:
+                    prompt = claude_session.prompt_text("message.plan_clarification").format(
+                        answer=answer
+                    )
+                    planning_boundary = False
+                    continue
             return NodeExecutionOutcome(
                 success=False,
                 llm_output_text=outcome.llm_output_text,

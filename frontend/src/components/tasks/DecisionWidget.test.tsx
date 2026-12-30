@@ -139,9 +139,62 @@ describe("DecisionWidget", () => {
       await user.type(screen.getByPlaceholderText("Ваш ответ…"), "8080");
       await user.click(sendButton);
 
-      // Без вариантов backend читает ответ из option_id (plan_mode.answer_from_resolution).
-      expect(api.mutations()[0].body).toEqual({ node_log_id: "log1", option_id: "8080" });
+      expect(api.mutations()[0].body).toEqual({
+        node_log_id: "log1",
+        option_id: "custom",
+        feedback_text: "8080",
+      });
       expect(screen.getByPlaceholderText("Ваш ответ…")).toHaveValue("");
+    });
+
+    test("многострочный ответ на уточнения отправляется целиком", async ({ api }) => {
+      const { user } = renderWidget(awaitingLog({
+        pending_question: "1. Какая покупка приоритетна?\n2. Как возвращать оплату?",
+        pending_options: [],
+        pending_decision_id: "clarification-1",
+      }));
+      const answer = "1. Приоритет у последней покупки\n2. Возврат через поддержку";
+
+      await user.type(screen.getByPlaceholderText("Ваш ответ…"), answer);
+      await user.click(screen.getByRole("button"));
+
+      expect(api.mutations()[0].body).toEqual({
+        node_log_id: "log1",
+        decision_id: "clarification-1",
+        option_id: "custom",
+        feedback_text: answer,
+      });
+      expect(screen.getByPlaceholderText("Ваш ответ…")).toHaveValue("");
+    });
+
+    test("текст previous_question не заменяет нажатие «Назад»", async ({ api }) => {
+      const { user } = renderWidget(awaitingLog({
+        pending_question: "Уточните ответ",
+        pending_options: [{ id: "previous_question", label: "Назад" }],
+      }));
+
+      await user.type(screen.getByPlaceholderText("Ваш ответ…"), "previous_question");
+      await user.click(screen.getAllByRole("button")[0]);
+
+      expect(api.mutations()[0].body).toEqual({
+        node_log_id: "log1",
+        option_id: "custom",
+        feedback_text: "previous_question",
+      });
+    });
+
+    test("кнопка «Назад» отправляет команду возврата к вопросу", async ({ api }) => {
+      const { user } = renderWidget(awaitingLog({
+        pending_question: "Уточните ответ",
+        pending_options: [{ id: "previous_question", label: "Назад" }],
+      }));
+
+      await user.click(screen.getByRole("button", { name: "Назад" }));
+
+      expect(api.mutations()[0].body).toEqual({
+        node_log_id: "log1",
+        option_id: "previous_question",
+      });
     });
   });
 

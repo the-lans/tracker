@@ -51,7 +51,7 @@ class TestPromptCatalog:
         response = await admin_client.get("/agent-prompts")
         assert response.status_code == 200
         entries = response.json()
-        assert len(entries) == len(definitions()) == 16
+        assert len(entries) == len(definitions()) == 17
         assert all(not entry["overridden"] and entry["revision"] == 0 for entry in entries)
         assert await load_prompt_texts(db_session) == {
             key: entry.text for key, entry in definitions().items()
