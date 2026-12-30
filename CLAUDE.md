@@ -987,10 +987,15 @@ Readonly pytest-помощник известных Python-профилей со
 диспетчер завершает read-транзакцию; используется общий checkpoint вопросов и
 отмена через ActiveNodeContext, без дополнительных воркеров или опроса модели.
 
-### Publication instructions
+### Язык документов и инструкции публикации
 
-Write prompts and agent instructions in English; respond in Russian, concisely.
-Before and after every authorized push, follow [Tracker CI policy](docs/ci-pipeline-policy.md).
-Cancel only superseded checks of older commits of the exact destination ref in the same
-GitLab project. Preserve other branches and protected operations; verify cancellation
-and new-SHA CI. Review/comment-only work does not authorize cancellation.
+Промты и команды для агентов пишутся на английском, вывод пользователю — на русском.
+Описательные Markdown-файлы ведутся на русском. При сокращении сохраняются все
+правила, исключения, переменные и обязательные результаты; удаляются только повторы.
+
+Перед каждым разрешённым push и после него выполняется
+[политика управления CI Tracker](docs/ci-pipeline-policy.md).
+Отменяются только подтверждённо устаревшие проверки предыдущих коммитов точной
+ветки назначения push того же GitLab-проекта. Проверки других веток, опубликованного
+SHA и защищённые операции сохраняются; отмена и новый CI подтверждаются чтением.
+Без разрешения на push ревью и комментарии не разрешают отмену CI.

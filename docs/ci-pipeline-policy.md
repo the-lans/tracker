@@ -1,11 +1,16 @@
-## GitLab pipeline lifecycle
+## Управление неактуальными CI-пайплайнами GitLab
 
-- Before each authorized push, inspect active and pending pipelines and jobs for the exact GitLab project and destination push ref, including confirmed MR-source mappings. The push ref is not the MR target branch. Use the actual provider for non-GitLab repositories.
-- Cancel only confirmed superseded verification runs for older commits of that same ref, including obsolete duplicates. Check SHA, source, jobs and parameters; timestamps alone prove nothing. Preserve every other branch, project and service, including parallel tasks.
-- Never interrupt running deployments, migrations, rollbacks or required release runs, including pipelines containing such jobs. Preserve uncertain runs and distinct required test profiles or child pipelines.
-- Read back every cancellation result. Report actual status and missing permissions; completed runs are not canceled runs. Do not wait merely for superseded checks to finish. Required gates remain mandatory.
-- After push, verify remote SHA and CI for that exact SHA/ref. Preserve all checks of the published SHA. Recheck only the same project/ref for late superseded runs of older commits, applying the same safeguards and readback.
-- If push fails, reread the remote ref and disclose canceled runs and missing checks for its current SHA. Report affected pipeline links, ref, SHA, reason and actual outcome briefly.
-- This policy does not authorize push, merge or deployment, replace required checks, or disable CI. Review/comment-only work is read-only. Missing access must be reported honestly.
+Каноническое описание правила приведено ниже. В системных промтах и `promt-mr*`
+используется английская версия с теми же требованиями и исключениями.
 
-Example: pushing service/dev affects only superseded service/dev checks; pushing a task branch affects only that task branch.
+- Перед каждым разрешённым push проверь активные и ожидающие пайплайны и jobs точного GitLab-проекта и ветки назначения push. Это не целевая ветка MR; MR-пайплайн учитывается только при подтверждённой связи его source-ветки с этим ref. Для другого провайдера используй его интеграцию.
+- Отменяй только подтверждённо заменяемые проверки предыдущих коммитов этой ветки, включая их устаревшие дубли. Не отменяй проверки отправляемого SHA даже до push. Сверяй SHA, источник, jobs и параметры; время запуска само по себе ничего не доказывает. Сохраняй проверки других веток, проектов и сервисов, включая параллельные задачи.
+- Не прерывай выполняющиеся деплои, миграции, откаты и необходимые релизные запуски; не отменяй содержащий их пайплайн целиком. Сохраняй сомнительные запуски, разные необходимые профили тестов и дочерние пайплайны.
+- После запроса отмены перечитай состояние с ограниченным временем ожидания. Сообщай фактический итог: завершившийся запуск не считается отменённым. Не жди завершения заведомо устаревших проверок только ради push; обязательные условия этапа остаются в силе.
+- После push подтверди удалённый SHA и CI именно этого SHA/ref. Сохрани все проверки опубликованного SHA. Повторно проверь только ту же пару проект/ветка на поздние запуски предыдущих коммитов, применяя те же ограничения и проверку результата отмены.
+- Если push не состоялся, перечитай удалённую ветку и сообщи, что было отменено и какие проверки её текущего SHA остались невыполненными. Кратко укажи ссылки затронутых запусков, ref, SHA, причину и фактический статус.
+- Используй авторизованные интеграции. При нехватке доступа укажи конкретный проект и недоступную операцию: чтение пайплайна/jobs или отмена. Не объявляй неподтверждённую отмену успешной.
+- Правило не разрешает push, merge или deploy само по себе, не заменяет обязательные проверки и не отключает CI. При поручении только ревью/комментария разрешено лишь чтение CI.
+
+Пример: push в `service/dev` затрагивает только устаревшие проверки `service/dev`;
+push в ветку задачи — только устаревшие проверки этой ветки.
