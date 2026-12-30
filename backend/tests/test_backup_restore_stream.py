@@ -20,6 +20,7 @@ import pytest
 
 from services.backup.bundle import restore_script
 from services.backup.crypto_gpg import encrypt_stream
+from tests.backup_support import decrypt_object
 
 OLD_APP_COMMIT = "a" * 40
 INSTALLER_COMMIT = "f" * 40
@@ -81,6 +82,27 @@ def executable(path: Path, text: str) -> None:
     first, separator, body = text.partition("\n")
     path.write_text(first + separator + dedent(body))
     path.chmod(0o700)
+
+
+class TestBackupExtraction:
+    @pytest.mark.parametrize("compressed", [False, True])
+    async def test_plain_and_gzip(self, tmp_path: Path, compressed: bool) -> None:
+        payload = legacy_archive()
+        if compressed:
+            payload = gzip.compress(payload)
+        encrypted = tmp_path / "fixture.gpg"
+        await encrypt_stream(
+            lambda output: output.write(payload),
+            encrypted,
+            passphrase="fixture",
+            cancelled=threading.Event(),
+        )
+
+        bundle = decrypt_object(encrypted.read_bytes(), tmp_path / "out", passphrase="fixture")
+
+        manifest = json.loads((bundle / "manifest.json").read_text())
+        assert manifest["tracker_commit"] == OLD_APP_COMMIT
+        assert (bundle / ".env").read_bytes() == b"DOMAIN=fixture.invalid\n"
 
 
 class TestLegacyRestore:
