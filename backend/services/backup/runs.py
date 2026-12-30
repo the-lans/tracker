@@ -18,10 +18,12 @@ from app_logging.config import get_logger
 from db.models.backups import BackupRun
 from db.models.enums import BackupRunKind, BackupRunStatus, PeriodicRunStatus
 from db.models.periodic import PeriodicTask
+from services.backup.archive import ArchiveError
 from services.backup.bundle import BundleError
 from services.backup.crypto_gpg import GpgError
 from services.backup.dump import DumpError
 from services.backup.storage import StorageError
+from services.backup.stream_format import FormatError
 from services.distributed_lock import wait_for_lock
 from services.notifications import NotificationEvent, notify_admins
 
@@ -42,7 +44,9 @@ INTERRUPTED_MESSAGE = "Запуск прерван: воркер бэкапа п
 
 
 class BackupError(Exception):
-    """Бэкап или проверка не удались; текст — для администратора, без секретов."""
+    """
+    Бэкап или проверка не удались; текст — для администратора, без секретов.
+    """
 
 
 @asynccontextmanager
@@ -52,7 +56,9 @@ async def backup_lock(
     wait_seconds: float = BACKUP_LOCK_WAIT_SECONDS,
     poll_seconds: float = _LOCK_POLL_SECONDS,
 ) -> AsyncIterator[None]:
-    """Бэкап и проверка не идут одновременно: оба читают и пишут staging и S3."""
+    """
+    Бэкап и проверка не идут одновременно: оба читают и пишут staging и S3.
+    """
     async with wait_for_lock(
         redis_client,
         BACKUP_LOCK_KEY,
@@ -94,7 +100,9 @@ async def close_interrupted_runs(db_session: AsyncSession, *, current: BackupRun
 
 
 async def close_runs_after_worker_restart(db_session: AsyncSession) -> int:
-    """Единственный backup-worker только запущен: предыдущие запуски прерваны."""
+    """
+    Единственный backup-worker только запущен: предыдущие запуски прерваны.
+    """
     result = await db_session.execute(
         sa.update(BackupRun)
         .where(BackupRun.status == BackupRunStatus.RUNNING)
@@ -165,7 +173,9 @@ async def complete_run(
     detail: str,
     **fields: Any,
 ) -> None:
-    """Успешный итог; событие ленты — только тому вызову, который записал итог."""
+    """
+    Успешный итог; событие ленты — только тому вызову, который записал итог.
+    """
     if await finish_run(db_session, run, status=status, **fields):
         await notify_admins(db_session, event=event, detail=detail)
 
@@ -199,7 +209,16 @@ def failure_message(exc: BaseException) -> str:
     причину без секретов; у прочих — только тип: текст произвольного
     исключения может содержать параметры подключения.
     """
-    if isinstance(exc, BackupError | BundleError | DumpError | GpgError | StorageError):
+    if isinstance(
+        exc,
+        BackupError
+        | BundleError
+        | DumpError
+        | GpgError
+        | StorageError
+        | FormatError
+        | ArchiveError,
+    ):
         return str(exc) or type(exc).__name__
     if isinstance(exc, OSError):
         return f"Ошибка файловой системы: {exc.strerror or type(exc).__name__}"
@@ -213,7 +232,10 @@ async def fail_run(
     message: str,
     event: NotificationEvent,
 ) -> None:
-    """Запуск — `failed`; уведомление только тому вызову, который записал итог."""
+    """
+    Запуск — `failed`; уведомление только тому вызову, который записал итог.
+    """
     await db_session.rollback()
+    await db_session.refresh(run)
     if await finish_run(db_session, run, status=BackupRunStatus.FAILED, error_message=message):
         await notify_admins(db_session, event=event, detail=message)

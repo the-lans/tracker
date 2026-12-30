@@ -18,12 +18,13 @@ import (
 )
 
 type config struct {
-	Project      string
-	Socket       string
-	Root         string
-	Kubernetes   string
-	SessionImage string
-	BackupImage  string
+	ImportDirectory string
+	Project         string
+	Socket          string
+	Root            string
+	Kubernetes      string
+	SessionImage    string
+	BackupImage     string
 }
 
 type gateway struct {
@@ -79,13 +80,39 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if apiPath(r.URL.Path) == "/images/load" && r.Method == "POST" {
-		cleanup, err := spoolImport(r)
-		if err != nil {
-			apiError(w, 403, "Docker executor: "+err.Error())
-			return
-		}
-		defer cleanup()
+		g.proxyImport(w, r, importTimeout)
+		return
 	}
+	g.proxy.ServeHTTP(w, r)
+}
+
+// Only image uploads have a bounded body deadline; interactive attach stays streaming.
+func (g *gateway) proxyImport(w http.ResponseWriter, r *http.Request, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	r = r.WithContext(ctx)
+	controller := http.NewResponseController(w)
+	deadline, _ := ctx.Deadline()
+	_ = controller.SetReadDeadline(deadline)
+	body := r.Body
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { defer close(done); _ = controller.SetReadDeadline(time.Now()); _ = body.Close() })
+	defer func() {
+		if !stop() {
+			<-done
+		}
+		_ = controller.SetReadDeadline(time.Time{})
+	}()
+	directory := g.cfg.ImportDirectory
+	if directory == "" {
+		directory = "/imports"
+	}
+	cleanup, err := spoolImportAt(r, directory)
+	if err != nil {
+		apiError(w, 403, "Docker executor: "+err.Error())
+		return
+	}
+	defer cleanup()
 	g.proxy.ServeHTTP(w, r)
 }
 

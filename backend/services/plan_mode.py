@@ -272,6 +272,7 @@ async def _mark_awaiting_decision(
     pending_options: list[dict[str, str]],
     output_offset: int | None,
     checkpoint: JsonValue,
+    commit: bool = True,
 ) -> None:
     node_log = await _get_node_log(db_session, node_log_id)
     node_log.status = NodeLogStatus.AWAITING_DECISION
@@ -283,7 +284,8 @@ async def _mark_awaiting_decision(
     # Прошлое решение той же записи (предыдущий вопрос, «Доработать план») не
     # должно сойти за ответ на новый вопрос.
     node_log.user_input_text = None
-    await db_session.commit()
+    if commit:
+        await db_session.commit()
 
 
 _DECISION_SEPARATOR = "\n"
@@ -454,6 +456,7 @@ async def enter_decision_status(
             to_status=awaiting_status,
         )
     except ConflictError:
+        await db_session.commit()
         # Возврат после решения тогда не сработает по compare-and-swap —
         # статус остаётся тем, что выставил другой процесс.
         logger.info("decision_status_changed_concurrently", task_id=str(task_id))
@@ -759,6 +762,7 @@ class _PermissionCallback:
                         pending_plan_text=plan_text,
                         pending_options=options,
                         output_offset=context.output_offset(),
+                        commit=resume_status is None,
                         checkpoint=_decision_checkpoint(
                             resume_status=resume_status,
                             awaiting_status=awaiting_status,
@@ -767,6 +771,7 @@ class _PermissionCallback:
                         ),
                     )
                     if resume_status is not None:
+                        # Виджет и статус ожидания публикуются одним коммитом.
                         await enter_decision_status(
                             db_session,
                             task_id=task_id,

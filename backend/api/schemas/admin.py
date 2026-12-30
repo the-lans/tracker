@@ -34,6 +34,8 @@ class UserResponse(BaseModel):
 
     id: uuid.UUID
     email: str
+    git_user_name: str | None = None
+    git_user_email: str | None = None
     os_username: str | None
     role: UserRole
     is_active: bool

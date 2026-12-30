@@ -56,6 +56,18 @@ async def retention_rules(
     return rules
 
 
+def _copy_field(value: str | None) -> bytes:
+    if value is None:
+        return b"\\N"
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\t", "\\t")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .encode()
+    )
+
+
 class CopyFilter:
     def __init__(
         self,
@@ -90,7 +102,7 @@ class CopyFilter:
                     replacements = by_value.setdefault(item.match_value.encode(), {})
                     replacements.update(
                         {
-                            self.columns.index(column): b"\\N" if value is None else value.encode()
+                            self.columns.index(column): _copy_field(value)
                             for column, value in item.replacements.items()
                         }
                     )

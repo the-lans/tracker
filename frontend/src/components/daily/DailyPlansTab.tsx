@@ -6,15 +6,29 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { EmptyState } from "@/components/common/feedback/EmptyState";
 import { QueryState } from "@/components/common/feedback/QueryState";
 import { DailyPlanEditor } from "@/components/daily/DailyPlanEditor";
+import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { useCreateDailyPlan, useDailyPlans } from "@/hooks/useDaily";
 import type { DailyCalendar } from "@/lib/daily.types";
 import { formatDay, fullDayLabel, relativeDayName } from "@/lib/dailyDays";
 import { toastError } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 
+const MOBILE_PLANS_PAGE_SIZE = 14;
+const DESKTOP_PLANS_PAGE_SIZE = 21;
+
 /** Раздел 15.8: «Планы на день» — один план на день, собирается по шаблону и правится. */
 export function DailyPlansTab({ calendar }: { calendar: DailyCalendar }) {
-  const { data: plans, isLoading, isError } = useDailyPlans();
+  const isMobile = useMediaQuery("(max-width: 767px)");
+  const pageSize = isMobile ? MOBILE_PLANS_PAGE_SIZE : DESKTOP_PLANS_PAGE_SIZE;
+  const {
+    data: plans,
+    isLoading,
+    isError,
+    hasNextPage,
+    fetchNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+  } = useDailyPlans(pageSize);
   const createPlan = useCreateDailyPlan();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const plannedDays = new Set((plans ?? []).map((plan) => plan.day));
@@ -50,7 +64,7 @@ export function DailyPlansTab({ calendar }: { calendar: DailyCalendar }) {
           <Plus className="size-4" /> Новый план
         </Button>
       </div>
-      <QueryState isLoading={isLoading} isError={isError} errorLabel="Не удалось загрузить планы">
+      <QueryState isLoading={isLoading} isError={isError && !plans} errorLabel="Не удалось загрузить планы">
         {!selected ? (
           <EmptyState
             icon={ClipboardList}
@@ -78,6 +92,23 @@ export function DailyPlansTab({ calendar }: { calendar: DailyCalendar }) {
                   </li>
                 ))}
               </ul>
+              {isFetchNextPageError && (
+                <p role="alert" className="px-2 pt-2 text-small text-danger">
+                  Не удалось загрузить даты. Попробуйте ещё раз.
+                </p>
+              )}
+              {hasNextPage && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="compact"
+                  className="mt-2 w-full"
+                  disabled={isFetchingNextPage}
+                  onClick={() => void fetchNextPage()}
+                >
+                  {isFetchingNextPage ? "Загрузка…" : "Вывести ещё…"}
+                </Button>
+              )}
             </Card>
             <DailyPlanEditor
               key={`${selected.id}:${selected.updated_at}`}

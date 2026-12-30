@@ -718,7 +718,9 @@ validate_restore_dir() {
   local mapping archive
   for mapping in "${RESTORE_ARCHIVES[@]}"; do
     archive="${mapping%%:*}.tar.gz"
-    [ -f "${RESTORE_DIR}/${archive}" ] || die "в ${RESTORE_DIR} нет ${archive}"
+    if [ ! -f "${RESTORE_DIR}/.restore-archive" ]; then
+      [ -f "${RESTORE_DIR}/${archive}" ] || die "в ${RESTORE_DIR} нет ${archive}"
+    fi
   done
   # Имена дампов встроенного бэкапа содержат UTC-таймстамп — последний по
   # имени и есть самый свежий.
@@ -779,6 +781,10 @@ step_restore_legacy_accounts() {
 
 # Тома монтирует сам сервис — имя compose-проекта знать не нужно.
 step_restore_volumes() {
+  if [ -f "${RESTORE_DIR}/.restore-archive" ]; then
+    step_restore_stream_volumes
+    return
+  fi
   local mapping archive target service rest
   for mapping in "${RESTORE_ARCHIVES[@]}" "${RESTORE_OPTIONAL_ARCHIVES[@]}"; do
     archive="${mapping%%:*}.tar.gz"
@@ -797,6 +803,39 @@ step_restore_volumes() {
       -v "${RESTORE_DIR}:/restore:ro" --entrypoint sh "${service}" \
       -c "find '${target}' -mindepth 1 -delete && tar xzf '/restore/${archive}' -C '${target}'")
   done
+}
+
+# Второй проход пишет непосредственно в конечные volumes. Первый проход restore.sh
+# уже проверил полный архив; дамп и метаданные не дублируют все данные томов.
+step_restore_stream_volumes() {
+  local archive project mapping component volume
+  archive="$(cat "${RESTORE_DIR}/.restore-archive")"
+  [ -f "${archive}" ] || die "нет исходной копии ${archive}"
+  project="$(_compose_project)"
+  local mounts=(-v "${RESTORE_DIR}:/restore:ro")
+  local targets="${RESTORE_DIR}/.restore-targets.json"
+  local args=(--decrypt)
+  if [ -n "${BACKUP_PASSPHRASE_FILE:-}" ]; then
+    args=(--batch --pinentry-mode loopback --passphrase-file "${BACKUP_PASSPHRASE_FILE}" --decrypt)
+  fi
+  printf '{' > "${targets}"
+  local separator=""
+  for mapping in "${RESTORE_ARCHIVES[@]}" "${RESTORE_OPTIONAL_ARCHIVES[@]}" "${LEGACY_ACCOUNTS_VOLUME_KEY}:${LEGACY_ACCOUNTS_MOUNT}"; do
+    component="${mapping%%:*}"
+    if ! python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); sys.exit(not any(c["name"]==sys.argv[2] and c["present"] for c in m["components"]))' "${RESTORE_DIR}/manifest.json" "${component}"; then
+      continue
+    fi
+    volume="${project}_${component}"
+    docker volume create "${volume}" >/dev/null
+    mounts+=(-v "${volume}:/restore-target/${component}")
+    printf '%s"%s":"/restore-target/%s"' "${separator}" "${component}" "${component}" >> "${targets}"
+    separator=,
+  done
+  printf '}\n' >> "${targets}"
+  log "Восстановление: поток непосредственно в целевые тома"
+  gpg "${args[@]}" "${archive}" | (cd "${INSTALL_DIR}" && docker compose run --rm --no-deps -T \
+    "${mounts[@]}" --entrypoint python backend /restore/.restore-stream.py /tmp/restore-metadata \
+    --targets /restore/.restore-targets.json --skip-database --clear-targets)
 }
 
 run_install() {
@@ -1050,6 +1089,12 @@ _reset_unknown_task_statuses() {
   if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:${ARCHIVE_MIGRATION}" 2>/dev/null; then
     log "Обновление: у версии ${commit} нет архива задач — архивные задачи возвращаются в done или failed"
     query+="${ARCHIVE_RESET}; DELETE FROM periodic_tasks WHERE name IN (${ARCHIVE_PERIODIC_TASKS}); "
+  fi
+  if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:backend/services/task_cache_cleanup.py" 2>/dev/null; then
+    query+="DELETE FROM periodic_tasks WHERE name = 'cleanup_finished_task_caches'; "
+  fi
+  if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:backend/services/test_log_retention.py" 2>/dev/null; then
+    query+="DELETE FROM periodic_tasks WHERE name = 'purge_old_test_logs'; "
   fi
   if ! git -C "${INSTALL_DIR}" cat-file -e "${commit}:${RETENTION_MIGRATION}" 2>/dev/null; then
     log "Обновление: у версии ${commit} нет сроков хранения данных — их периодические задачи удаляются"

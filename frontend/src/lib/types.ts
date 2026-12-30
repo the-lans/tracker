@@ -234,6 +234,8 @@ export interface LoginResponse {
 export interface User {
   id: string;
   email: string;
+  git_user_name: string | null;
+  git_user_email: string | null;
   os_username: string | null;
   role: UserRole;
   is_active: boolean;
@@ -482,6 +484,7 @@ export interface TaskRepository {
   base_branch: string;
   pushed_at: string | null;
   merge_status: MergeStatus;
+  rebase_requested_at: string | null;
   /** Раздел 3.2: `null` — привязку добавили, клона ещё нет. */
   cloned_at: string | null;
 }
@@ -1064,6 +1067,7 @@ export interface SystemSettings {
   night_window_end: string;
   /** Раздел 17.2: сколько дней хранится журнал приложения; 0 — бессрочно. */
   app_logs_retention_days: number;
+  test_logs_retention_hours: number;
   /** Раздел 15.8: начало дня «Дейли» по МСК, «ЧЧ:ММ:СС». */
   day_start_time: string;
   /** Раздел 19.7: недельный расход, с которого задача уходит на другой аккаунт, %. */
@@ -1308,6 +1312,7 @@ export interface TestRun {
   logs: string;
   error: string | null;
   log_artifact?: string | null;
+  logs_cleaned_at?: string | null;
   summary?: string | null;
   summary_error?: string | null;
   termination_reason?: string | null;

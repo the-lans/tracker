@@ -51,8 +51,13 @@ class PassResult:
 
 async def remove_directory(path: Path) -> None:
     """Удаляет каталог вне event loop; отсутствующий каталог — не ошибка."""
+    deletion = asyncio.create_task(asyncio.to_thread(shutil.rmtree, path, False, None))
     try:
-        await asyncio.to_thread(shutil.rmtree, path)
+        await asyncio.shield(deletion)
+    except asyncio.CancelledError:
+        # Не отпускать блокировку задачи, пока поток ещё удаляет её файлы.
+        await asyncio.gather(deletion, return_exceptions=True)
+        raise
     except FileNotFoundError:
         pass
 

@@ -51,6 +51,7 @@ def restart_attempt(run: TestRun) -> None:
     run.execution_result = None
     run.resource_usage = None
     run.logs = ""
+    run.logs_cleaned_at = None
     run.log_artifact = None
     run.report_files = []
     run.error = run.exit_code = run.summary = run.summary_error = run.termination_reason = None

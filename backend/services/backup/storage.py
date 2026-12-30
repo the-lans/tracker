@@ -14,7 +14,8 @@ boto3 синхронный — вызовы уходят в поток (`asyncio
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -73,7 +74,13 @@ _ACCESS_CODES = frozenset(
 
 
 class StorageError(Exception):
-    """Сбой хранилища; текст понятен администратору и не содержит секретов."""
+    """
+    Сбой хранилища; текст понятен администратору и не содержит секретов.
+    """
+
+
+class StreamInterrupted(StorageError):
+    """Тело ответа оборвалось: повторять весь поток с начала."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +96,9 @@ def _error_code(exc: ClientError) -> str:
 
 
 def describe_error(exc: Exception) -> str:
-    """Причина сбоя для UI и `backup_runs` — без ключей и подписей запроса."""
+    """
+    Причина сбоя для UI и `backup_runs` — без ключей и подписей запроса.
+    """
     if isinstance(exc, ClientError):
         code = _error_code(exc)
         if code in _ACCESS_CODES:
@@ -127,7 +136,9 @@ def make_client(*, endpoint: str, region: str, access_key: str, secret_key: str)
 
 
 class S3Storage:
-    """Копии трекера в папке бакета: `<папка>/tracker-backup-<UTC>.tar.gpg`."""
+    """
+    Копии трекера в папке бакета: `<папка>/tracker-backup-<UTC>.tar.gpg`.
+    """
 
     def __init__(
         self,
@@ -149,7 +160,9 @@ class S3Storage:
         *,
         retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS_SECONDS,
     ) -> S3Storage:
-        """Хранилище по настройкам; пароль шифрования для него не нужен."""
+        """
+        Хранилище по настройкам; пароль шифрования для него не нужен.
+        """
         if not (
             config.endpoint
             and config.region
@@ -169,11 +182,30 @@ class S3Storage:
     def key(self, name: str) -> str:
         return f"{self._folder}/{name}"
 
-    async def _call(self, operation: str, function: Callable[[], T]) -> T:
+    async def _call(
+        self,
+        operation: str,
+        function: Callable[[], T],
+        *,
+        on_cancel: Callable[[], None] | None = None,
+    ) -> T:
         attempts = len(self._retry_delays) + 1
         for attempt in range(1, attempts + 1):
             try:
-                return await asyncio.to_thread(function)
+                operation_task = asyncio.create_task(asyncio.to_thread(function))
+                try:
+                    return await asyncio.shield(operation_task)
+                except asyncio.CancelledError:
+                    if on_cancel is not None:
+                        on_cancel()
+                    # Синхронный boto3 не останавливается от отмены await: не отпускать
+                    # staging/блокировку до завершения ограниченного HTTP-вызова.
+                    await asyncio.gather(operation_task, return_exceptions=True)
+                    if operation == "stream_download" and operation_task.exception() is None:
+                        response = operation_task.result()
+                        if isinstance(response, dict) and "Body" in response:
+                            await asyncio.to_thread(response["Body"].close)
+                    raise
             except (BotoCoreError, ClientError) as exc:
                 if _is_permanent(exc) or attempt == attempts:
                     raise StorageError(describe_error(exc)) from exc
@@ -200,7 +232,9 @@ class S3Storage:
         return await self._call("head", head)
 
     async def ensure_folder(self) -> bool:
-        """Создаёт маркер папки `<папка>/`, если его нет; `True` — создан сейчас."""
+        """
+        Создаёт маркер папки `<папка>/`, если его нет; `True` — создан сейчас.
+        """
         marker = f"{self._folder}/"
         if await self._head_raw(marker) is not None:
             return False
@@ -212,6 +246,12 @@ class S3Storage:
         return True
 
     async def upload(self, path: Path, name: str, *, sha256: str) -> None:
+        cancelled = threading.Event()
+
+        def progress(_size: int) -> None:
+            if cancelled.is_set():
+                raise StorageError("Загрузка копии отменена")
+
         await self._call(
             "upload",
             lambda: self._client.upload_file(
@@ -220,7 +260,9 @@ class S3Storage:
                 self.key(name),
                 ExtraArgs={"Metadata": {SHA256_METADATA: sha256}},
                 Config=_TRANSFER_CONFIG,
+                Callback=progress,
             ),
+            on_cancel=cancelled.set,
         )
 
     async def put_text(self, name: str, text: str, *, content_type: str) -> None:
@@ -247,6 +289,24 @@ class S3Storage:
             last_modified=response.get("LastModified"),
         )
 
+    @property
+    def stream_retry_delays(self) -> tuple[float, ...]:
+        return self._retry_delays
+
+    async def iter_chunks(self, name: str) -> AsyncIterator[bytes]:
+        response = await self._call(
+            "stream_download",
+            lambda: self._client.get_object(Bucket=self._bucket, Key=self.key(name)),
+        )
+        body = response["Body"]
+        try:
+            while chunk := await asyncio.to_thread(body.read, 1024 * 1024):
+                yield chunk
+        except (BotoCoreError, OSError) as exc:
+            raise StreamInterrupted(f"Поток копии прерван: {type(exc).__name__}") from exc
+        finally:
+            await asyncio.to_thread(body.close)
+
     async def download(self, name: str, path: Path) -> None:
         await self._call(
             "download",
@@ -259,7 +319,9 @@ class S3Storage:
         )
 
     async def list_backups(self) -> list[StoredObject]:
-        """Копии трекера в папке, от старой к новой: имя содержит время UTC."""
+        """
+        Копии трекера в папке, от старой к новой: имя содержит время UTC.
+        """
         prefix = self.key(BACKUP_PREFIX)
 
         def list_all() -> list[StoredObject]:
@@ -268,7 +330,7 @@ class S3Storage:
             for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
                 for item in page.get("Contents", []):
                     key = item.get("Key", "")
-                    if key.endswith(BACKUP_SUFFIX):
+                    if key.endswith((BACKUP_SUFFIX, ".tar.gz.gpg")):
                         found.append(
                             StoredObject(
                                 key=key,
@@ -291,7 +353,9 @@ class S3Storage:
         )
 
     async def probe(self) -> None:
-        """Запись, чтение и удаление пробного объекта — права на всё, что делает бэкап."""
+        """
+        Запись, чтение и удаление пробного объекта — права на всё, что делает бэкап.
+        """
         key = self.key(PROBE_OBJECT)
         await self._call(
             "probe_put",

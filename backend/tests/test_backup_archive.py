@@ -178,7 +178,7 @@ class TestBusyFiles:
 
         with tarfile.open(tmp_path / "out.tar.gz", "w:gz") as tar:
             archiver = archive_module._DirectoryArchiver(
-                tar,
+                tar=tar,
                 root=source,
                 component="c",
                 options=_OPTIONS,

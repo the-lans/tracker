@@ -220,3 +220,27 @@ describe("SystemSettingsPanel: диск", () => {
     expect(api.mutations()[0].body).toMatchObject({ chat_session_retention_days: 3, chat_history_retention_days: 180 });
   });
 });
+
+describe("SystemSettingsPanel: срок логов проверок", () => {
+  test.for([48, 24, 0, 8760])("сохраняет срок %s часов", async (hours, { api }) => {
+    const { user } = await renderPanel(api);
+    const field = screen.getByLabelText("Логи проверок после завершения задачи, ч");
+    expect(field).toHaveValue(48);
+    await user.clear(field);
+    await user.type(field, String(hours));
+    await user.click(saveButton());
+    expect(api.mutations()).toEqual([
+      { method: "PUT", path: "/system-settings", body: { ...SETTINGS, test_logs_retention_hours: hours } },
+    ]);
+  });
+  test.for(["", "-1", "1.5", "8761"])("отклоняет срок «%s»", async (input, { api }) => {
+    const { user } = await renderPanel(api);
+    const field = screen.getByLabelText("Логи проверок после завершения задачи, ч");
+    await user.clear(field);
+    if (input) await user.type(field, input);
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(saveButton()).toBeDisabled();
+    await user.click(saveButton());
+    expect(api.mutations()).toEqual([]);
+  });
+});

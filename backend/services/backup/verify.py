@@ -1,10 +1,10 @@
 """
 Еженедельная проверка восстановления (`verify_s3_backup`, раздел 20.4 ТЗ).
 
-Последняя копия скачивается и проверяется так, как её восстанавливал бы
-`restore.sh` на новом сервере: SHA-256 объекта, расшифровка паролем,
-`SHA256SUMS`, полное чтение каждого архива volume (число файлов — как в
-`manifest.json`) и загрузка дампа в пустой PostgreSQL той же версии, что у
+Последняя копия читается потоком из S3, без локальной копии объекта или
+распаковки томов: SHA-256 объекта, расшифровка паролем, контрольные суммы
+каждого файла v1/v2, состав и число файлов из manifest. Сохраняются только
+метаданные и сжатый SQL для загрузки в пустой PostgreSQL той же версии, что у
 сервера, — с теми же ролью-владельцем и подготовкой, что у
 `install.sh --restore`, и с `ON_ERROR_STOP`. Затем версия схемы и число
 строк каждой таблицы сверяются с `manifest.json`.
@@ -16,27 +16,24 @@ PostgreSQL проверки — временный контейнер без с�
 from __future__ import annotations
 
 import asyncio
-import json
+import hashlib
 import os
 import secrets
-import tarfile
-from dataclasses import dataclass
+import signal
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+import sqlalchemy as sa
 
 from app_logging.config import get_logger
 from db.models.enums import BackupRunKind, BackupRunStatus
 from services.backup.bundle import (
     AFTER_RESTORE_SQL_NAME,
-    BUNDLE_PREFIX,
-    CHECKSUMS_NAME,
-    ENV_NAME,
-    MANIFEST_NAME,
-    RESTORE_GUIDE_NAME,
-    RESTORE_SCRIPT_NAME,
 )
-from services.backup.crypto_gpg import decrypt_to_directory
-from services.backup.files import READ_CHUNK_BYTES, sha256_file
+from services.backup.crypto_gpg import decrypt_stream
+from services.backup.files import with_disk_reserve
 from services.backup.runner import SPACE_MARGIN_BYTES, clear_staging, ensure_space
 from services.backup.runs import (
     BACKUP_LOCK_WAIT_SECONDS,
@@ -48,7 +45,8 @@ from services.backup.runs import (
     failure_message,
     start_run,
 )
-from services.backup.storage import S3Storage, StoredObject
+from services.backup.storage import S3Storage, StoredObject, StreamInterrupted
+from services.backup.stream_format import scan_archive
 from services.notifications import NotificationEvent
 
 if TYPE_CHECKING:
@@ -71,10 +69,7 @@ SFTP_DB_ROLE_SQL = (
 DEFAULT_READY_TIMEOUT_SECONDS = 180.0
 DEFAULT_LOAD_TIMEOUT_SECONDS = 2 * 60 * 60.0
 _READY_POLL_SECONDS = 1.0
-# Скачанный объект + распакованная копия + данные временного PostgreSQL.
-_VERIFY_SPACE_FACTOR = 3
 _EXTRACT_DIR = "extracted"
-_REQUIRED_FILES = (ENV_NAME, MANIFEST_NAME, RESTORE_SCRIPT_NAME, RESTORE_GUIDE_NAME)
 _ERROR_TAIL_CHARS = 2000
 
 
@@ -85,6 +80,10 @@ class VerifyEnvironment:
     ready_timeout_seconds: float = DEFAULT_READY_TIMEOUT_SECONDS
     load_timeout_seconds: float = DEFAULT_LOAD_TIMEOUT_SECONDS
     lock_wait_seconds: float = BACKUP_LOCK_WAIT_SECONDS
+    database_size_hint_bytes: int = 0
+    memory_mb: int = 256
+    cpus: str = "0.5"
+    max_duration_seconds: float = DEFAULT_LOAD_TIMEOUT_SECONDS
 
 
 async def _run(*argv: str, timeout: float | None = None) -> tuple[int, str, str]:
@@ -95,125 +94,70 @@ async def _run(*argv: str, timeout: float | None = None) -> tuple[int, str, str]
     )
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-    except TimeoutError:
-        process.kill()
+    except BaseException:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
         await process.wait()
         raise
     return process.returncode or 0, stdout.decode(), stderr.decode(errors="replace")
 
 
-async def _download(storage: S3Storage, staging: Path) -> tuple[StoredObject, Path]:
-    backups = await storage.list_backups()
-    if not backups:
-        raise BackupError("В хранилище нет ни одной копии")
-    name = storage.name_of(backups[-1])
-    stored = await storage.head(name)
-    if stored is None:
-        raise BackupError(f"Копия {name} пропала из хранилища")
-    if not stored.sha256:
-        raise BackupError(f"У копии {name} нет SHA-256 в метаданных")
-    ensure_space(staging, stored.size * _VERIFY_SPACE_FACTOR + SPACE_MARGIN_BYTES)
-    path = staging / name
-    await storage.download(name, path)
-    if path.stat().st_size != stored.size:
-        raise BackupError(f"Размер скачанной копии {name} не совпадает с хранилищем")
-    if await asyncio.to_thread(sha256_file, path) != stored.sha256:
-        raise BackupError(f"SHA-256 копии {name} не совпадает с записанной при загрузке")
-    return stored, path
-
-
-def _bundle_directory(extracted: Path) -> Path:
-    found = [
-        child
-        for child in extracted.iterdir()
-        if child.is_dir() and child.name.startswith(BUNDLE_PREFIX)
-    ]
-    if len(found) != 1:
-        raise BackupError("В копии нет каталога tracker-backup-*")
-    return found[0]
-
-
-def check_checksums(directory: Path) -> int:
-    """Сверяет `SHA256SUMS`; отдаёт число проверенных файлов."""
-    sums = directory / CHECKSUMS_NAME
-    if not sums.is_file():
-        raise BackupError("В копии нет SHA256SUMS")
-    mismatched: list[str] = []
-    lines = [line for line in sums.read_text().splitlines() if line.strip()]
-    for line in lines:
-        expected, name = line.split("  ", 1)
-        path = directory / name
-        if not path.is_file() or sha256_file(path) != expected:
-            mismatched.append(name)
-    if mismatched:
-        raise BackupError(f"Не сошлись контрольные суммы: {', '.join(mismatched)}")
-    missing = [name for name in _REQUIRED_FILES if not (directory / name).is_file()]
-    if missing:
-        raise BackupError(f"В копии нет файлов: {', '.join(missing)}")
-    return len(lines)
-
-
-def count_archive_files(path: Path) -> int:
-    """Читает архив целиком (проверяя gzip) и считает обычные файлы."""
-    files = 0
-    with tarfile.open(path, "r:gz") as tar:
-        for member in tar:
-            if member.isreg():
-                stream = tar.extractfile(member)
-                if stream is not None:
-                    while stream.read(READ_CHUNK_BYTES):
-                        pass
-                files += 1
-    return files
-
-
-def check_archives(directory: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    checked: list[dict[str, Any]] = []
-    for component in manifest["components"]:
-        if not component["present"]:
-            continue
-        path = directory / component["file"]
-        try:
-            files = count_archive_files(path)
-        except (OSError, tarfile.TarError, EOFError) as exc:
-            raise BackupError(f"Архив {component['file']} не читается: {exc}") from exc
-        if files != component["files"]:
-            raise BackupError(
-                f"В архиве {component['file']} {files} файлов, в manifest — {component['files']}",
-            )
-        checked.append({"name": component["name"], "files": files})
-    return checked
-
-
 class TemporaryPostgres:
-    """PostgreSQL проверки в контейнере без сети; только роль-владелец, как на новом сервере."""
+    """
+    PostgreSQL проверки в контейнере без сети; только роль-владелец, как на новом сервере.
+    """
 
     def __init__(self, environment: VerifyEnvironment, *, user: str, database: str) -> None:
         self._environment = environment
         self._user = user
         self._database = database
         self._container: str | None = None
+        self._owner = hashlib.sha256(
+            (os.environ.get("DOMAIN", "tracker") + ":" + str(environment.staging)).encode()
+        ).hexdigest()[:16]
 
     async def __aenter__(self) -> TemporaryPostgres:
-        await remove_leftover_containers()
-        code, stdout, stderr = await _run(
-            "docker",
-            "run",
-            "-d",
-            "--rm",
-            "--network",
-            "none",
-            "--label",
-            f"{VERIFY_CONTAINER_LABEL}=1",
-            "-e",
-            f"POSTGRES_USER={self._user}",
-            "-e",
-            f"POSTGRES_DB={self._database}",
-            "-e",
-            f"POSTGRES_PASSWORD={secrets.token_hex(16)}",
-            self._environment.postgres_image,
-        )
+        await remove_leftover_containers(self._owner)
+        name = f"tracker-backup-verify-{self._owner}-{secrets.token_hex(4)}"
+        self._container = name
+        try:
+            code, stdout, stderr = await _run(
+                "docker",
+                "run",
+                "--name",
+                name,
+                "-d",
+                "--rm",
+                "--network",
+                "none",
+                "--memory",
+                str(self._environment.memory_mb) + "m",
+                "--memory-swap",
+                str(self._environment.memory_mb * 2) + "m",
+                "--cpus",
+                self._environment.cpus,
+                "--pids-limit",
+                "128",
+                "--label",
+                f"{VERIFY_CONTAINER_LABEL}=1",
+                "--label",
+                f"{VERIFY_CONTAINER_LABEL}.owner={self._owner}",
+                "-e",
+                f"POSTGRES_USER={self._user}",
+                "-e",
+                f"POSTGRES_DB={self._database}",
+                "-e",
+                f"POSTGRES_PASSWORD={secrets.token_hex(16)}",
+                self._environment.postgres_image,
+            )
+        except BaseException:
+            await self.__aexit__()
+            raise
         if code != 0:
+            await self.__aexit__()
             raise BackupError(f"Не удалось запустить PostgreSQL проверки: {stderr.strip()}")
         self._container = stdout.strip()
         try:
@@ -294,12 +238,14 @@ class TemporaryPostgres:
                 str(dump),
                 str(after_restore),
                 stdout=write_fd,
+                start_new_session=True,
             )
             consumer = await asyncio.create_subprocess_exec(
                 *self._psql(),
                 stdin=read_fd,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
         finally:
             os.close(read_fd)
@@ -309,10 +255,17 @@ class TemporaryPostgres:
                 consumer.communicate(),
                 timeout=self._environment.load_timeout_seconds,
             )
-        except TimeoutError as exc:
-            consumer.kill()
-            producer.kill()
-            raise BackupError("Дамп не загрузился за отведённое время") from exc
+        except BaseException as exc:
+            for process in (consumer, producer):
+                if process.returncode is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            await asyncio.gather(consumer.wait(), producer.wait())
+            if isinstance(exc, TimeoutError):
+                raise BackupError("Дамп не загрузился за отведённое время") from exc
+            raise
         await producer.wait()
         # Сначала psql: остановившись на ошибке, он закрывает канал, и
         # распаковка тоже падает — но причина в SQL, а не в архиве.
@@ -329,13 +282,13 @@ class TemporaryPostgres:
         return [line for line in stdout.splitlines() if line]
 
 
-async def remove_leftover_containers() -> None:
+async def remove_leftover_containers(owner: str) -> None:
     _, stdout, _ = await _run(
         "docker",
         "ps",
         "-aq",
         "--filter",
-        f"label={VERIFY_CONTAINER_LABEL}",
+        f"label={VERIFY_CONTAINER_LABEL}.owner={owner}",
     )
     for container in stdout.split():
         await _run("docker", "rm", "-f", container)
@@ -350,7 +303,9 @@ def _quote_literal(value: str) -> str:
 
 
 async def compare_database(postgres: TemporaryPostgres, database: dict[str, Any]) -> int:
-    """Версия схемы и число строк каждой таблицы — как в manifest; отдаёт число строк."""
+    """
+    Версия схемы и число строк каждой таблицы — как в manifest; отдаёт число строк.
+    """
     expected: dict[str, int] = database["table_counts"]
     tables = set(
         await postgres.query(
@@ -381,12 +336,14 @@ async def compare_database(postgres: TemporaryPostgres, database: dict[str, Any]
 
 
 def _after_restore_sql(directory: Path) -> Path:
-    """В копиях первых версий файла нет — как в install.sh, без него."""
+    """
+    В копиях первых версий файла нет — как в install.sh, без него.
+    """
     path = directory / AFTER_RESTORE_SQL_NAME
     return path if path.is_file() else Path(os.devnull)
 
 
-async def _verify(
+async def _verify_streamed(
     *,
     config: BackupConfig,
     storage: S3Storage,
@@ -394,28 +351,65 @@ async def _verify(
 ) -> tuple[StoredObject, dict[str, Any]]:
     staging = environment.staging
     clear_staging(staging)
-    stored, path = await _download(storage, staging)
+    backups = await storage.list_backups()
+    if not backups:
+        raise BackupError("В хранилище нет ни одной копии")
+    name = storage.name_of(backups[-1])
+    stored = await storage.head(name)
+    if stored is None or not stored.sha256:
+        raise BackupError("Копия пропала из хранилища или у неё нет SHA-256 в метаданных")
+    ensure_space(staging, SPACE_MARGIN_BYTES)
     if not config.passphrase:
         raise BackupError("Не задан пароль шифрования")
-    extracted = staging / _EXTRACT_DIR
-    await decrypt_to_directory(path, extracted, passphrase=config.passphrase)
-    path.unlink()
-    directory = _bundle_directory(extracted)
-    checked_files = await asyncio.to_thread(check_checksums, directory)
-    manifest = json.loads((directory / MANIFEST_NAME).read_text())
-    components = await asyncio.to_thread(check_archives, directory, manifest)
+
+    async def encrypted_chunks() -> AsyncIterator[bytes]:
+        digest = hashlib.sha256()
+        size = 0
+        async for chunk in storage.iter_chunks(name):
+            size += len(chunk)
+            digest.update(chunk)
+            yield chunk
+        if size != stored.size:
+            raise BackupError("Размер скачанной копии не совпадает с хранилищем")
+        if digest.hexdigest() != stored.sha256:
+            raise BackupError("SHA-256 копии не совпадает с записанной при загрузке")
+
+    delays = storage.stream_retry_delays
+    for attempt in range(len(delays) + 1):
+        try:
+            result = await decrypt_stream(
+                encrypted_chunks(),
+                lambda source: scan_archive(
+                    source, staging / _EXTRACT_DIR, reserve_bytes=SPACE_MARGIN_BYTES
+                ),
+                passphrase=config.passphrase,
+            )
+            break
+        except StreamInterrupted:
+            clear_staging(staging)
+            if attempt == len(delays):
+                raise
+            await asyncio.sleep(delays[attempt])
+    directory = Path(result["directory"])
+    checked_files = result["checksums"]
+    components = result["components"]
+    manifest = result["manifest"]
     database = manifest["database"]
+    database_bytes = int(database.get("source_size_bytes") or environment.database_size_hint_bytes)
+    ensure_space(staging, int(database_bytes * 1.5) + SPACE_MARGIN_BYTES)
     async with TemporaryPostgres(
         environment,
         user=database["user"],
         database=database["name"],
     ) as postgres:
-        await postgres.load(
-            directory / database["file"],
-            staging,
-            after_restore=_after_restore_sql(directory),
-        )
-        rows = await compare_database(postgres, database)
+
+        async def load_and_compare() -> int:
+            await postgres.load(
+                directory / database["file"], staging, after_restore=_after_restore_sql(directory)
+            )
+            return await compare_database(postgres, database)
+
+        rows = await with_disk_reserve(load_and_compare(), staging, SPACE_MARGIN_BYTES)
     return stored, {
         "tracker_commit": manifest["tracker_commit"],
         "created_at": manifest["created_at"],
@@ -427,6 +421,19 @@ async def _verify(
     }
 
 
+async def _verify(
+    *,
+    config: BackupConfig,
+    storage: S3Storage,
+    environment: VerifyEnvironment,
+) -> tuple[StoredObject, dict[str, Any]]:
+    try:
+        async with asyncio.timeout(environment.max_duration_seconds):
+            return await _verify_streamed(config=config, storage=storage, environment=environment)
+    except TimeoutError as exc:
+        raise BackupError("Проверка восстановления превысила допустимую длительность") from exc
+
+
 async def run_verify(
     db_session: AsyncSession,
     redis_client: Redis,
@@ -435,16 +442,24 @@ async def run_verify(
     storage: S3Storage,
     environment: VerifyEnvironment,
 ) -> BackupRun:
-    """Проверяет последнюю копию; сбой — `BackupError` и уведомление администраторам."""
+    """
+    Проверяет последнюю копию; сбой — `BackupError` и уведомление администраторам.
+    """
     run = await start_run(db_session, kind=BackupRunKind.VERIFY)
     try:
         async with backup_lock(redis_client, wait_seconds=environment.lock_wait_seconds):
             await close_interrupted_runs(db_session, current=run)
             try:
+                database_bytes = await db_session.scalar(
+                    sa.text("SELECT pg_database_size(current_database())")
+                )
+                await db_session.commit()  # Не держать read-транзакцию на весь сетевой проход.
                 stored, details = await _verify(
                     config=config,
                     storage=storage,
-                    environment=environment,
+                    environment=replace(
+                        environment, database_size_hint_bytes=int(database_bytes or 0)
+                    ),
                 )
             finally:
                 clear_staging(environment.staging)

@@ -1069,6 +1069,17 @@ class TestDecisionStatus:
             decision_wait_timeout_seconds=5.0,
         )
 
+        published_statuses: list[TaskStatus] = []
+
+        def observe_commit(_session: object) -> None:
+            if (
+                node_log.status is NodeLogStatus.AWAITING_DECISION
+                and node_log.user_input_text is None
+            ):
+                published_statuses.append(task.status)
+
+        sa.event.listen(db_session.sync_session, "after_commit", observe_commit)
+
         statuses_while_waiting: list[TaskStatus] = []
 
         async def user_answers(*_args: object, **_kwargs: object) -> bool:
@@ -1080,7 +1091,12 @@ class TestDecisionStatus:
 
         patch_plan_mode_signals(monkeypatch, user_answers)
 
-        result = await callback(tool_name, tool_input, _TEST_TOOL_CONTEXT)
+        try:
+            result = await callback(tool_name, tool_input, _TEST_TOOL_CONTEXT)
+        finally:
+            sa.event.remove(db_session.sync_session, "after_commit", observe_commit)
+
+        assert published_statuses == [awaiting_status]
 
         if tool_name == "ExitPlanMode":
             assert _plan_accepted(result)

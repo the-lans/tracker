@@ -8,7 +8,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
@@ -32,6 +32,7 @@ from services.users import (
     set_chat_auto_hide_days,
     set_chat_start_llm_account,
     set_ci_agent_model,
+    set_git_identity,
     set_llm_compact_on_switch,
     set_llm_switch_threshold,
     set_ssh_public_key,
@@ -183,3 +184,49 @@ async def update_chat_auto_hide(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> User:
     return await set_chat_auto_hide_days(db_session, user=current_user, days=body.days)
+
+
+class GitIdentityUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    git_user_name: str | None = Field(max_length=200)
+    git_user_email: str | None = Field(max_length=254)
+
+    @field_validator("git_user_name", "git_user_email")
+    @classmethod
+    def validate_identity_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 or char in "<>" for char in value):
+            raise ValueError("Имя и email Git не должны содержать управляющие символы или < >")
+        return value or None
+
+    @model_validator(mode="after")
+    def validate_pair(self) -> GitIdentityUpdateRequest:
+        if bool(self.git_user_name) != bool(self.git_user_email):
+            raise ValueError("Укажите имя и email Git вместе или очистите оба поля")
+        if self.git_user_email:
+            email = self.git_user_email
+            if email.count("@") != 1 or any(char.isspace() for char in email):
+                raise ValueError("Некорректный email Git")
+            local, domain = email.split("@")
+            if (
+                not local
+                or not domain
+                or "." not in domain
+                or domain.startswith(".")
+                or domain.endswith(".")
+            ):
+                raise ValueError("Некорректный email Git")
+        return self
+
+
+@router.put("/git-identity", response_model=UserResponse)
+async def update_git_identity(
+    body: GitIdentityUpdateRequest,
+    db_session: Annotated[AsyncSession, Depends(get_session)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> User:
+    return await set_git_identity(
+        db_session, user=current_user, name=body.git_user_name, email=body.git_user_email
+    )

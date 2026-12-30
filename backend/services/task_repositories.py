@@ -5,15 +5,16 @@
 Репозиторий добавляют, когда из текста задачи не было ясно, с чем работать:
 в «Уточняется», на ноде сбора контекста, на паузе. Клонирует его воркер —
 перед прогоном или проходом чата и в точке между нодами
-(`services/task_workspace.py::clone_missing_repositories`). Удалить можно
-только привязку, которую ещё не склонировали, и только пока воркер задачей не
-владеет: иначе удаление гонялось бы с клонированием.
+(`services/task_workspace.py::clone_missing_repositories`). Удаление снимает
+только привязку и сохраняет файлы. Оно разрешено до запуска или в «Ошибке»,
+когда сессией никто не владеет. Смену базы применяет воркер между ходами.
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from db.models.enums import RepositoryRole, TaskStatus
@@ -124,10 +125,6 @@ async def remove_task_repository(
     task_repository = await db_session.get(TaskRepository, task_repository_id)
     if task_repository is None or task_repository.task_id != task.id:
         raise NotFoundError(f"Репозиторий задачи {task_repository_id} не найден")
-    if task_repository.cloned_at is not None:
-        raise ConflictError(
-            "Репозиторий уже склонирован — привязка остаётся в истории задачи",
-        )
     if task.status not in REMOVABLE_STATUSES or task.chat_active:
         raise ConflictError(
             "Убрать репозиторий можно до запуска или в «Ошибке», когда агент не работает",
@@ -140,15 +137,20 @@ async def update_task_repository_branch(
     db_session: AsyncSession, *, task: Task, task_repository_id: uuid.UUID, base_branch: str
 ) -> TaskRepository:
     """
-    Менять базу можно до клонирования, без гонки с захватом задачи воркером.
+    Сохраняет базу; существующую ветку перебазирует воркер между ходами.
     """
     await lock_task_row(db_session, task.id)
     attached = await db_session.get(TaskRepository, task_repository_id, populate_existing=True)
     if attached is None or attached.task_id != task.id:
         raise NotFoundError("Репозиторий задачи не найден")
-    if task.status not in PRE_LAUNCH_STATUSES or task.chat_active or attached.cloned_at is not None:
-        raise ConflictError("Базовую ветку можно изменить только до начала работы с репозиторием")
+    if task.status in READ_ONLY_STATUSES:
+        raise ConflictError("Задача завершена — базовую ветку изменить нельзя")
     validate_branch_name(base_branch)
+    if attached.base_branch == base_branch:
+        await db_session.commit()
+        return attached
     attached.base_branch = base_branch
+    if attached.cloned_at is not None or task.chat_active or task.status not in PRE_LAUNCH_STATUSES:
+        attached.rebase_requested_at = datetime.now(UTC)
     await db_session.commit()
     return attached

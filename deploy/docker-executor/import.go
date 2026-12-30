@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,13 +10,79 @@ import (
 	"os"
 	"path"
 	"strings"
-	"sync"
 	"syscall"
+	"time"
 )
 
 const maxImportBytes = int64(16 << 30)
 
-var importLock sync.Mutex
+const (
+	maxArchiveEntries   = 4096
+	maxArchiveNameBytes = 1 << 20
+	importTimeout       = 10 * time.Minute
+)
+
+var importSlots = make(chan struct{}, 1)
+
+type archiveBudget struct {
+	names        map[string]bool
+	nameBytes    int
+	logicalBytes int64
+}
+
+func (b *archiveBudget) check(h *tar.Header) error {
+	for key, value := range h.PAXRecords {
+		if strings.HasPrefix(key, "GNU.sparse.") || key == "SCHILY.realsize" || (key == "SCHILY.filetype" && value == "sparse") {
+			return denied("sparse image entries are forbidden")
+		}
+	}
+	if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Typeflag != tar.TypeDir {
+		return denied("unsupported image archive entry")
+	}
+	if h.Size < 0 || h.Size > maxImportBytes-b.logicalBytes {
+		return denied("image logical size exceeds limit")
+	}
+	name := strings.TrimSuffix(h.Name, "/")
+	if path.Clean(name) != name || strings.HasPrefix(name, "/") || name == ".." || strings.HasPrefix(name, "../") || b.names[name] {
+		return denied("ambiguous image archive path")
+	}
+	if len(b.names) >= maxArchiveEntries || len(name) > maxArchiveNameBytes-b.nameBytes {
+		return denied("image archive metadata exceeds limit")
+	}
+	if b.names == nil {
+		b.names = make(map[string]bool)
+	}
+	b.names[name] = true
+	b.nameBytes += len(name)
+	b.logicalBytes += h.Size
+	return nil
+}
+
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
+}
+
+type limitedWriter struct {
+	writer    io.Writer
+	remaining int64
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.remaining {
+		return 0, denied("normalized image archive exceeds limit")
+	}
+	n, err := w.writer.Write(p)
+	w.remaining -= int64(n)
+	return n, err
+}
 
 func allowedImageTag(tag string) bool {
 	for _, prefix := range []string{"docker.io/", "index.docker.io/", "library/"} {
@@ -27,7 +94,7 @@ func validateArchive(reader io.Reader) error {
 	tarReader := tar.NewReader(reader)
 	manifestSeen := false
 	ociNamed := false
-	names := map[string]bool{}
+	budget := archiveBudget{}
 	for {
 		header, err := tarReader.Next()
 		if err == io.EOF {
@@ -36,17 +103,10 @@ func validateArchive(reader io.Reader) error {
 		if err != nil {
 			return denied("invalid Docker image archive")
 		}
+		if err := budget.check(header); err != nil {
+			return err
+		}
 		name := strings.TrimSuffix(header.Name, "/")
-		if path.Clean(name) != name || strings.HasPrefix(name, "/") || name == ".." || strings.HasPrefix(name, "../") || names[name] {
-			return denied("ambiguous image archive path")
-		}
-		names[name] = true
-		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA && header.Typeflag != tar.TypeDir {
-			return denied("unsupported image archive entry")
-		}
-		if header.Size < 0 {
-			return denied("invalid image archive size")
-		}
 		if header.Size <= 2<<20 && header.Typeflag != tar.TypeDir {
 			b, err := io.ReadAll(tarReader)
 			if err != nil {
@@ -159,14 +219,21 @@ func normalizeAnnotations(v any) {
 	}
 }
 func normalizedArchive(input io.Reader, output io.Writer) error {
+	return normalizeArchive(input, output, maxImportBytes)
+}
+func normalizeArchive(input io.Reader, output io.Writer, limit int64) error {
 	reader := tar.NewReader(input)
-	writer := tar.NewWriter(output)
+	writer := tar.NewWriter(&limitedWriter{writer: output, remaining: limit})
+	budget := archiveBudget{}
 	for {
 		h, err := reader.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
+			return err
+		}
+		if err := budget.check(h); err != nil {
 			return err
 		}
 		if h.Name == "index.json" {
@@ -201,22 +268,39 @@ func normalizedArchive(input io.Reader, output io.Writer) error {
 	}
 	return writer.Close()
 }
-func spoolImport(r *http.Request) (func(), error) {
-	importLock.Lock()
+func spoolImportAt(r *http.Request, directory string) (func(), error) {
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case importSlots <- struct{}{}:
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+	release := func() { <-importSlots }
+	if err := r.Context().Err(); err != nil {
+		release()
+		return nil, err
+	}
 	var stats syscall.Statfs_t
-	if err := syscall.Statfs("/imports", &stats); err != nil {
-		importLock.Unlock()
+	if err := syscall.Statfs(directory, &stats); err != nil {
+		release()
 		return nil, denied("image import storage is unavailable")
 	}
 	available := int64(uint64(stats.Bavail)*uint64(stats.Bsize)) - (2 << 30)
-	if available <= 0 || (r.ContentLength > 0 && r.ContentLength > available) {
-		importLock.Unlock()
+	if available <= 0 {
+		release()
 		return nil, denied("image import would exhaust free disk space")
 	}
 	limit := min(maxImportBytes, available/2)
-	f, err := os.CreateTemp("/imports", "image-*.tar")
+	if r.ContentLength > limit {
+		release()
+		return nil, denied("image import exceeds staging budget")
+	}
+
+	f, err := os.CreateTemp(directory, "image-*.tar")
 	if err != nil {
-		importLock.Unlock()
+		release()
 		return nil, denied("image import staging unavailable")
 	}
 	var normalized *os.File
@@ -227,9 +311,9 @@ func spoolImport(r *http.Request) (func(), error) {
 			normalized.Close()
 			os.Remove(normalized.Name())
 		}
-		importLock.Unlock()
+		release()
 	}
-	n, err := io.Copy(f, io.LimitReader(r.Body, limit+1))
+	n, err := io.Copy(f, io.LimitReader(contextReader{ctx: r.Context(), reader: r.Body}, limit+1))
 	r.Body.Close()
 	if err != nil || n > limit {
 		cleanup()
@@ -239,7 +323,7 @@ func spoolImport(r *http.Request) (func(), error) {
 		cleanup()
 		return nil, fmt.Errorf("image import staging failed")
 	}
-	if err = validateArchive(f); err != nil {
+	if err = validateArchive(contextReader{ctx: r.Context(), reader: f}); err != nil {
 		cleanup()
 		return nil, err
 	}
@@ -247,12 +331,12 @@ func spoolImport(r *http.Request) (func(), error) {
 		cleanup()
 		return nil, denied("image import staging failed")
 	}
-	normalized, err = os.CreateTemp("/imports", "normalized-*.tar")
+	normalized, err = os.CreateTemp(directory, "normalized-*.tar")
 	if err != nil {
 		cleanup()
 		return nil, denied("image import staging unavailable")
 	}
-	if err = normalizedArchive(f, normalized); err != nil {
+	if err = normalizeArchive(contextReader{ctx: r.Context(), reader: f}, normalized, limit); err != nil {
 		cleanup()
 		return nil, denied("image archive normalization failed")
 	}

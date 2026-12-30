@@ -67,7 +67,9 @@ class DumpResult:
 
 
 def pg_dump_command(url: URL) -> DumpCommandFactory:
-    """pg_dump образа backend; параметры подключения — через окружение `PG*`, не argv."""
+    """
+    pg_dump образа backend; параметры подключения — через окружение `PG*`, не argv.
+    """
     env = {
         "PGHOST": url.host or "localhost",
         "PGPORT": str(url.port or _DEFAULT_PG_PORT),
@@ -86,7 +88,9 @@ def pg_dump_command(url: URL) -> DumpCommandFactory:
 
 
 def pg_dump_args(snapshot: str) -> list[str]:
-    """Аргументы pg_dump для своей команды (тесты: `docker exec … pg_dump`)."""
+    """
+    Аргументы pg_dump для своей команды (тесты: `docker exec … pg_dump`).
+    """
     return [*_PG_DUMP_ARGS, f"--snapshot={snapshot}"]
 
 
@@ -210,15 +214,17 @@ async def _dump_once(
 
 
 async def dump_database(
+    *,
     engine: AsyncEngine,
     target: Path,
-    *,
     command_factory: DumpCommandFactory,
     attempts: int = DUMP_ATTEMPTS,
     retry_delay_seconds: float = DUMP_RETRY_DELAY_SECONDS,
     as_of: datetime | None = None,
 ) -> DumpResult:
-    """Снимает дамп с повторами: обрыв соединения с БД не срывает бэкап."""
+    """
+    Снимает дамп с повторами: обрыв соединения с БД не срывает бэкап.
+    """
     as_of = as_of or datetime.now(UTC)
     for attempt in range(1, attempts + 1):
         try:

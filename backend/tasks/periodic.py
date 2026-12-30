@@ -12,6 +12,8 @@ Celery-задачи — синхронные функции (`@celery_app.task`)
 
 from __future__ import annotations
 
+import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -62,10 +64,13 @@ from services.runtime_health import observe_runtime_health
 from services.system_settings import get_system_settings
 from services.task_archive import ArchivePass, RepositoryCleanupPass
 from services.task_artifacts import resolve_user_files_root
+from services.task_cache_cleanup import cleanup_finished_task_cache as cleanup_workspace_cache
+from services.task_cache_cleanup import pending_cache_cleanup
 from services.task_dispatcher import dispatch_queued_tasks, pending_queue_session_ids
 from services.task_retention import ArtifactsPass, SessionHistoryPass
 from services.task_workspace import resolve_repos_root
 from services.test_build_cache import cleanup_build_cache
+from services.test_log_retention import purge_old_test_logs as purge_test_logs
 from services.test_runs import docker_command, recover_runs, recover_stale_runs
 from services.test_service_pool import ensure_persistent_services
 from services.volume_usage import store_volume_usage
@@ -91,6 +96,8 @@ if TYPE_CHECKING:
 IMAGE_CLEANUP_RUN_LOCK = 0x494D4147455255
 
 logger = get_logger("tasks.periodic")
+
+CACHE_CLEANUP_PASS_SECONDS = 3 * 60
 ACTIVITY_CLEANUP_TASK = "cleanup_agent_activity"
 ACTIVITY_CLEANUP_MAX_BATCHES = 100
 
@@ -289,6 +296,67 @@ def archive_finished_tasks() -> None:
     )
 
 
+@celery_app.task(name="cleanup_finished_task_cache")
+def cleanup_finished_task_cache(task_id: str, finished_at: str) -> None:
+    async def body() -> None:
+        async with async_session_factory() as db:
+            result = await cleanup_workspace_cache(
+                db,
+                task_id=uuid.UUID(task_id),
+                finished_at=datetime.fromisoformat(finished_at),
+                repos_root=resolve_repos_root(),
+            )
+            logger.info(
+                "task_cache_cleaned",
+                task_id=task_id,
+                removed_count=len(result.get("removed", [])),
+                skipped=result.get("skipped", False),
+                complete=result.get("complete", False),
+            )
+
+    run_with_fresh_pool(body())
+
+
+@celery_app.task(name="cleanup_finished_task_caches")
+def cleanup_finished_task_caches() -> None:
+    async def body(db: AsyncSession) -> None:
+        candidates = (await db.execute(pending_cache_cleanup())).all()
+        started = time.monotonic()
+        processed = removed = skipped = errors = incomplete = 0
+        for identifier, finished in candidates:
+            if time.monotonic() - started > CACHE_CLEANUP_PASS_SECONDS:
+                break  # Очередной проход через 5 минут; не держать maintenance бесконечно.
+            assert finished is not None
+            try:
+                result = await cleanup_workspace_cache(
+                    db, task_id=identifier, finished_at=finished, repos_root=resolve_repos_root()
+                )
+                processed += 1
+                removed += len(result.get("removed", []))
+                skipped += bool(result.get("skipped"))
+                incomplete += not result.get("complete", True)
+            except Exception as exc:
+                await db.rollback()
+                errors += 1
+                logger.warning(
+                    "task_cache_cleanup_failed", task_id=str(identifier), error=type(exc).__name__
+                )
+        periodic_task = await db.scalar(
+            sa.select(PeriodicTask).where(PeriodicTask.name == "cleanup_finished_task_caches")
+        )
+        if periodic_task is not None:
+            periodic_task.last_result = (
+                f"Обработано задач: {processed}; удалено каталогов: {removed}; "
+                f"пропущено: {skipped}; неполных: {incomplete}; ошибок: {errors}. "
+                "Освобождённый объём отдельно не измерялся."
+            )
+            await db.commit()
+        if errors:
+            raise RuntimeError(f"Не удалось очистить кеши {errors} задач; остальные обработаны")
+
+    _run_periodic("cleanup_finished_task_caches", body)
+
+
 @celery_app.task(name="cleanup_finished_task_repositories")
 def cleanup_finished_task_repositories() -> None:
     """
@@ -331,6 +399,20 @@ def cleanup_archived_task_artifacts() -> None:
             root=resolve_user_files_root(),
         ),
     )
+
+
+@celery_app.task(name="purge_old_test_logs")
+def purge_old_test_logs() -> None:
+    """Логи проверок завершённых задач: почасовая очистка по настройке в часах."""
+
+    async def body(db_session: AsyncSession) -> None:
+        settings = await get_system_settings(db_session)
+        cleaned = await purge_test_logs(
+            db_session, now=datetime.now(UTC), hours=settings.test_logs_retention_hours
+        )
+        logger.info("test_logs_purged", cleaned=cleaned)
+
+    _run_periodic("purge_old_test_logs", body)
 
 
 @celery_app.task(name="purge_old_app_logs")
@@ -681,7 +763,6 @@ def purge_unused_docker_images() -> None:
 
 @celery_app.task(name=ACTIVITY_CLEANUP_TASK)
 def cleanup_agent_activity() -> None:
-
     async def body(db_session: AsyncSession) -> None:
         # Каждая партия — отдельная короткая транзакция, без долгого удержания бюджета.
         for _ in range(ACTIVITY_CLEANUP_MAX_BATCHES):

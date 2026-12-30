@@ -348,14 +348,25 @@ class TestSessionImage:
         assert written.exists()
         assert written.stat().st_uid == os.getuid()
 
-    async def test_agent_can_commit(self, tmp_path: Path) -> None:
-        """Агент коммитит без своего git-конфига — идентичностью трекера."""
-        exit_code, output = await _run_in_session_image(
-            tmp_path, program="sh", argv=["-c", _COMMIT_PROBE]
-        )
+    @pytest.mark.parametrize("custom", [False, True])
+    async def test_agent_can_commit(self, tmp_path: Path, custom: bool) -> None:
+        """Локальная идентичность аккаунта сильнее резервной идентичности контейнера."""
+        script = _COMMIT_PROBE
+        if custom:
+            script = script.replace(
+                "&& git commit",
+                '&& git config --local user.name "Ilya Vishinsky" '
+                '&& git config --local user.email "thelans@apexplay.games" && git commit',
+            )
+        exit_code, output = await _run_in_session_image(tmp_path, program="sh", argv=["-c", script])
 
         assert exit_code == 0, output
-        assert f"author={GIT_IDENTITY_NAME} <{GIT_IDENTITY_EMAIL}>" in output
+        expected = (
+            "Ilya Vishinsky <thelans@apexplay.games>"
+            if custom
+            else f"{GIT_IDENTITY_NAME} <{GIT_IDENTITY_EMAIL}>"
+        )
+        assert f"author={expected}" in output
 
 
 async def _run_session_container(prefix: str, task_id: uuid.UUID) -> str:

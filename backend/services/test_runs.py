@@ -31,7 +31,13 @@ from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
-from services import test_admission, test_builder, test_memory_history, test_service_pool
+from services import (
+    test_admission,
+    test_build_preparation,
+    test_builder,
+    test_memory_history,
+    test_service_pool,
+)
 from services.ci_log_files import LogWriter, log_relative
 from services.ci_log_files import redact as redact
 from services.ci_turn_gate import gate_key, request_key, reservation_key
@@ -1086,20 +1092,19 @@ async def prepare(executor: ComposeExecutor) -> None:
         raise ValidationError("Путь /opt/tracker-pytest зарезервирован для диагностики")
     app.setdefault("volumes", []).append(volume)
     executor.pytest_reporter = True
-    if test_builder.enabled():
-        await test_builder.ensure(docker_command, executor.run.id, executor.directory)
-    await prepare_local_base_images(
-        config,
-        executor.directory,
-        docker_command,
-        executor.command,
-        builder=project_name(executor.run.id) if test_builder.enabled() else "default",
-    )
+    needs_build = any(service.get("build") for service in config["services"].values())
+    if needs_build and not test_builder.enabled():
+        await prepare_local_base_images(
+            config,
+            executor.directory,
+            docker_command,
+            executor.command,
+        )
     manifest = executor.directory / "compose.json"
     manifest.touch(mode=0o600)
     # config уже интерполирован. Защищаем литералы $ при втором чтении Compose.
     manifest.write_text(json.dumps(config))
-    if any(service.get("build") for service in config["services"].values()):
+    if needs_build:
         await build_test_images(executor)
         if executor.resource_monitor is not None:
             executor.resource_monitor.set_phase("preparation")
@@ -1183,6 +1188,16 @@ async def build_test_images(executor: ComposeExecutor) -> None:
     try:
         if test_builder.enabled():
             await test_builder.ensure(docker_command, executor.run.id, executor.directory)
+            manifest = executor.directory / "compose.json"
+            build_config = json.loads(manifest.read_text())
+            await prepare_local_base_images(
+                build_config,
+                executor.directory,
+                docker_command,
+                executor.command,
+                builder=name,
+            )
+            manifest.write_text(json.dumps(build_config))
         else:
             await executor.command(
                 [
@@ -1718,6 +1733,7 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
             build=not bool(run.profile.get("runner_image")),
             diagnostics=admission_details,
             queued_run=run,
+            repository_id=run.repository_id,
         )
         if ticket is None:
             if admission_details.get("disk_pressure"):
@@ -1733,6 +1749,7 @@ async def _execute_attempt(run_id: uuid.UUID) -> bool | None:
                         build=not bool(run.profile.get("runner_image")),
                         diagnostics=refreshed,
                         queued_run=run,
+                        repository_id=run.repository_id,
                     )
                     refreshed["cache_cleanup"] = admission_details["cache_cleanup"]
                     admission_details = refreshed
@@ -2270,6 +2287,8 @@ async def _execute_owned_attempt(
         )
         exit_code = exc.exit_code
         transient = transient_infrastructure_error(exc, exit_code=exc.exit_code, phase=exc.phase)
+        if transient and exc.phase == "build":
+            test_build_preparation.postpone(run.repository_id)
         if exc.exit_code < 0 or exc.exit_code >= 128:
             termination_reason = (
                 "signal"

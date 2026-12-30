@@ -34,6 +34,15 @@ MAX_QUEUE_PRIORITY = 1_000_000
 class Task(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     __tablename__ = "tasks"
     __table_args__ = (
+        sa.Index(
+            "ix_tasks_pending_workspace_cache_cleanup",
+            sa.text("workspace_cache_cleanup_attempted_at NULLS FIRST"),
+            "finished_at",
+            "id",
+            postgresql_where=sa.text(
+                "workspace_cache_cleaned_at IS NULL AND finished_at IS NOT NULL"
+            ),
+        ),
         sa.CheckConstraint(
             f"queue_priority BETWEEN {MIN_QUEUE_PRIORITY} AND {MAX_QUEUE_PRIORITY}",
             name="ck_tasks_queue_priority",
@@ -106,6 +115,11 @@ class Task(UUIDPrimaryKeyMixin, CreatedUpdatedAtMixin, Base):
     # Раздел 5 `{{node.llm_output_last_n}}`: реплики до этого момента —
     # прежней сессии (очистка контекста, смена LLM-аккаунта).
     context_cleared_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    workspace_cache_cleaned_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
+    workspace_cache_cleanup_attempted_at: Mapped[datetime | None] = mapped_column(
+        sa.DateTime(timezone=True)
+    )
+    workspace_cache_cleanup_cursor: Mapped[str | None] = mapped_column(sa.Text)
     repo_cleaned_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     # Раздел 14.2: переход в `done`/`failed` — от него считаются сроки архивации
     # и очистки репозиториев; уход в архив его сохраняет, новый прогон сбрасывает.
@@ -181,11 +195,12 @@ class TaskRepository(UUIDPrimaryKeyMixin, Base):
         pg_enum(MergeStatus, name="merge_status"),
         default=MergeStatus.NOT_PUSHED,
     )
-    # Раздел 16.2: ветку родителя слили — ребейз на новую базу выполнит воркер
-    # задачи в ближайшей точке между нодами и очистит отметку.
+    # Раздел 3.2, 16.2: ручная смена базы или слияние родителя — ребейз
+    # выполнит воркер между ходами. Более новый запрос сохраняется.
     rebase_requested_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     # Разделы 3.1, 3.2: когда воркер склонировал репозиторий в каталог задачи;
-    # `None` — привязку добавили, а клона ещё нет: её можно удалить.
+    # `None` — привязку добавили, а клона ещё нет. Удаление привязки
+    # не удаляет файлы; разрешено и после клонирования, если агент не работает.
     cloned_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
 
 

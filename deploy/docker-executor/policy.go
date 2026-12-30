@@ -37,19 +37,22 @@ func (g *gateway) authorize(r *http.Request) error {
 				return nil
 			}
 		case "/system/df":
-			if g.role == "maintenance" {
+			if g.role == "maintenance" || g.role == "tests" {
 				return nil
 			}
 		}
+	}
+	if g.role == "tests" && r.Method == "POST" && p == "/build/prune" {
+		return testCachePrune(r)
 	}
 	if g.role == "maintenance" && r.Method == "POST" && p == "/build/prune" {
 		// Build cache has no host privileges; pruning never deletes running containers.
 		return nil
 	}
 	if g.role == "maintenance" && r.Method == "POST" && p == "/containers/prune" {
-		var filters map[string][]string
-		if json.Unmarshal([]byte(r.URL.Query().Get("filters")), &filters) != nil {
-			return denied("scoped prune filters are required")
+		filters, err := pruneFilters(r)
+		if err != nil {
+			return err
 		}
 		if !contains(filters["label!"], "com.docker.compose.project") {
 			return denied("prune must exclude every Compose service")
@@ -57,10 +60,7 @@ func (g *gateway) authorize(r *http.Request) error {
 		if !contains(filters["label"], "tracker.task") && !contains(filters["label"], "tracker.task_code") {
 			return denied("prune must require a Tracker task label")
 		}
-		if len(filters["until"]) != 1 || filters["until"][0] == "" {
-			return denied("prune must have an age limit")
-		}
-		return nil
+		return pruneAge(filters, 0)
 	}
 
 	if p == "/containers/create" && r.Method == "POST" {

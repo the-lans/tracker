@@ -25,6 +25,7 @@ from app_logging.config import get_logger
 from db.models.settings import SYSTEM_SETTINGS_ROW_ID, SystemSettings
 from db.models.test_runs import TestRun
 from db.session import async_session_factory
+from services import test_build_preparation
 from services import test_service_pool as pool
 from services.test_container_memory import MemorySnapshotError, read_test_memory
 from services.test_container_memory import container_memory as read_container_memory
@@ -160,7 +161,10 @@ async def safe_usage(docker: Docker) -> tuple[int, dict[str, int]]:
     try:
         return await usage(docker)
     except (RuntimeError, OSError, TimeoutError) as exc:
-        raise ResourceWait("Повторный замер памяти тестовых контейнеров") from exc
+        reason = "Повторный замер памяти тестовых контейнеров"
+        if isinstance(exc, MemorySnapshotError):
+            reason += f": {exc}"
+        raise ResourceWait(reason) from exc
 
 
 async def container_memory(docker: Docker, ids: list[str]) -> dict[str, int]:
@@ -266,7 +270,13 @@ async def waiting_candidates(run: TestRun) -> list[Any]:
         return list(
             (
                 await db.execute(
-                    sa.select(TestRun.id, TestRun.profile, TestRun.source, TestRun.check)
+                    sa.select(
+                        TestRun.id,
+                        TestRun.repository_id,
+                        TestRun.profile,
+                        TestRun.source,
+                        TestRun.check,
+                    )
                     .where(
                         TestRun.status == "queued",
                         TestRun.provider == "tracker",
@@ -301,6 +311,7 @@ def queue_decision(
     reservations = sum(t.get("stage") == "build" for t in tickets.values())
     free, _ = free_memory(limits.memory, shared, tickets, measured, reserved_pool(tickets))
     skipped: list[str] = []
+    cache_states: dict[uuid.UUID, str] = {}
     for candidate in candidates:
         if str(candidate.id) in tickets:
             continue
@@ -318,6 +329,12 @@ def queue_decision(
             continue
         if not profile.get("runner_image") and run.profile.get("runner_image"):
             reason, _ = build_admission_disk_reason(limits, reservations=reservations)
+            reason = reason or test_build_preparation.wait_reason(
+                repository_id=getattr(candidate, "repository_id", None),
+                run_id=candidate.id,
+                tickets=tickets,
+                cache_states=cache_states,
+            )
             allowed = bypasses.get(str(candidate.id), set())
             if reason and (str(run.id) in allowed or len(allowed) < MAX_DISK_WAITER_BYPASSES):
                 skipped.append(str(candidate.id))
@@ -382,6 +399,7 @@ async def acquire(
     limits: Policy | None = None,
     diagnostics: dict[str, Any] | None = None,
     queued_run: TestRun | None = None,
+    repository_id: uuid.UUID | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     reason: str | None
     limits = limits or await policy()
@@ -431,6 +449,14 @@ async def acquire(
         ):
             return previous, None
         others = {key: value for key, value in tickets.items() if key != str(run_id)}
+        if build:
+            reason = test_build_preparation.wait_reason(
+                repository_id=repository_id,
+                run_id=run_id,
+                tickets=tickets,
+            )
+            if reason:
+                return None, reason
         if previous is None and len(others) >= limits.parallel:
             return None, "Ожидание свободного слота тестового исполнителя"
         try:
@@ -512,6 +538,7 @@ async def acquire(
         ticket = {
             "disk_waiters": skipped,
             "slot": slot,
+            "repository_id": str(repository_id) if repository_id is not None else None,
             "budget": limits.memory,
             "memory": required,
             "admitted_at": time.time(),

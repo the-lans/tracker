@@ -475,3 +475,61 @@ class TestAddedRepositoriesNotice:
 
     def test_nothing_added(self) -> None:
         assert added_repositories_notice(Path("/repos/RR-1"), []) is None
+
+
+class TestGitIdentity:
+    async def test_owner_identity_on_new_and_existing_clone(
+        self, db_session: AsyncSession, tmp_path: Path
+    ) -> None:
+        from db.models.repositories import Repository
+        from services.git_ops import GIT_IDENTITY_EMAIL, GIT_IDENTITY_NAME
+        from tests.git_support import init_bare_origin, run
+
+        origin = init_bare_origin(tmp_path)
+        owner = await make_user(db_session)
+        owner.git_user_name, owner.git_user_email = "Ilya Vishinsky", "thelans@apexplay.games"
+        task = await make_task(db_session, created_by=owner.id)
+        repository = Repository(name="identity", git_url=str(origin))
+        db_session.add(repository)
+        await db_session.flush()
+        attached = TaskRepository(
+            task_id=task.id,
+            repository_id=repository.id,
+            role=RepositoryRole.READ_WRITE,
+            branch_name=build_branch_name(task.code),
+            base_branch="main",
+        )
+        db_session.add(attached)
+        await db_session.commit()
+        root = await prepare_task_workspace(db_session, task=task, repos_root=tmp_path / "repos")
+        repo = root / repository.name
+        assert run("git", "config", "--local", "user.name", cwd=repo).strip() == "Ilya Vishinsky"
+        assert (
+            run("git", "config", "--local", "user.email", cwd=repo).strip()
+            == "thelans@apexplay.games"
+        )
+        run(
+            "git",
+            "-c",
+            "user.useConfigOnly=true",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "account identity",
+            cwd=repo,
+        )
+        assert (
+            run("git", "log", "-1", "--format=%an <%ae>|%cn <%ce>", cwd=repo).strip()
+            == "Ilya Vishinsky <thelans@apexplay.games>|Ilya Vishinsky <thelans@apexplay.games>"
+        )
+        before = run("git", "rev-parse", "HEAD", cwd=repo)
+        owner.git_user_name, owner.git_user_email = "New Name", "new@example.com"
+        await db_session.commit()
+        await clone_missing_repositories(db_session, task=task, repos_root=tmp_path / "repos")
+        assert run("git", "config", "--local", "user.name", cwd=repo).strip() == "New Name"
+        assert run("git", "rev-parse", "HEAD", cwd=repo) == before
+        owner.git_user_name = owner.git_user_email = None
+        await db_session.commit()
+        await clone_missing_repositories(db_session, task=task, repos_root=tmp_path / "repos")
+        assert run("git", "config", "--local", "user.name", cwd=repo).strip() == GIT_IDENTITY_NAME
+        assert run("git", "config", "--local", "user.email", cwd=repo).strip() == GIT_IDENTITY_EMAIL

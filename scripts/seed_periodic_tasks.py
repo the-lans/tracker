@@ -55,6 +55,21 @@ _VERIFY_SCHEDULE = moscow_cron(time(2, 0), weekday=_SUNDAY)
 # в секундах, строка — crontab по UTC, _NIGHT_SCHEDULE — от ночного окна.
 _SEED_TASKS: list[tuple[str, str, str, str, int | str | None]] = [
     (
+        "cleanup_finished_task_caches",
+        "Очистка кешей завершённых задач",
+        "Удаляет только подтверждённо воспроизводимые каталоги; активные задачи защищены",
+        "tasks.periodic.cleanup_finished_task_caches",
+        5 * _MINUTE,
+    ),
+    (
+        "purge_old_test_logs",
+        "Очистка логов проверок завершённых задач",
+        "Удаляет логи проверок по сроку в системных настройках: по умолчанию "
+        "48 часов после завершения задачи; результаты проверок сохраняются",
+        "tasks.periodic.purge_old_test_logs",
+        _HOUR,
+    ),
+    (
         "monitor_disk_space",
         "Контроль свободного места",
         "Свободное место и inode каждые 5 минут; уведомления и адресная очистка",
@@ -311,11 +326,7 @@ async def _crontab(db_session: AsyncSession, schedule: int | str | None) -> str 
 
 async def _night_crontab(db_session: AsyncSession) -> str:
     settings = await db_session.get(SystemSettings, SYSTEM_SETTINGS_ROW_ID)
-    start = (
-        settings.night_window_start
-        if settings is not None
-        else DEFAULT_NIGHT_WINDOW_START
-    )
+    start = settings.night_window_start if settings is not None else DEFAULT_NIGHT_WINDOW_START
     return night_window_cron(start)
 
 

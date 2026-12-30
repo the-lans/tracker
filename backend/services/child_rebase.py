@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import sqlalchemy as sa
+
 from app_logging.config import get_logger
 from db.models.enums import MergeStatus, TaskStatus
 from db.models.repositories import Repository
@@ -96,11 +98,26 @@ async def apply_requested_rebases(db_session: AsyncSession, *, task: Task, works
             repository=repository,
             repo_dir=workspace / repository.name,
         )
-        task_repository.rebase_requested_at = None
+        # Пока git работал, пользователь мог запросить другую базу. Не снимаем
+        # новый запрос завершением предыдущего ребейза.
+        values: dict[str, object] = {"rebase_requested_at": None}
         if not rebased:
-            task_repository.merge_status = MergeStatus.CONFLICT
-            has_conflict = True
+            values["merge_status"] = MergeStatus.CONFLICT
+        result = await db_session.execute(
+            sa.update(TaskRepository)
+            .where(
+                TaskRepository.id == task_repository.id,
+                TaskRepository.base_branch == task_repository.base_branch,
+                TaskRepository.rebase_requested_at == task_repository.rebase_requested_at,
+            )
+            .values(**values)
+            .returning(TaskRepository.id)
+            .execution_options(synchronize_session=False)
+        )
+        applied = result.scalar_one_or_none() is not None
         await db_session.commit()
+        if applied and not rebased:
+            has_conflict = True
         logger.info(
             "child_rebase_applied",
             task_id=str(task.id),

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import os
+import shutil
 import stat
+from collections.abc import Awaitable
 from pathlib import Path
 
 from services.backup.selection import BackupSelection
@@ -20,8 +24,12 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def tree_size(root: Path, *, selection: BackupSelection | None = None) -> int:
-    """Сумма размеров обычных файлов каталога; недоступное не считается."""
+def tree_size(
+    root: Path, *, selection: BackupSelection | None = None, maximum: bool = False
+) -> int:
+    """
+    Сумма размеров обычных файлов каталога; недоступное не считается.
+    """
     total = 0
     for directory, directories, files in os.walk(root):
         if selection is not None:
@@ -41,5 +49,33 @@ def tree_size(root: Path, *, selection: BackupSelection | None = None) -> int:
             except OSError:
                 continue
             if stat.S_ISREG(info.st_mode):
-                total += info.st_size
+                total = max(total, info.st_size) if maximum else total + info.st_size
     return total
+
+
+async def with_disk_reserve[Result](
+    operation: Awaitable[Result],
+    directory: Path,
+    reserve_bytes: int,
+) -> Result:
+    """Не отпускать файловые ресурсы до завершения/отмены операции."""
+
+    async def monitor() -> None:
+        while True:
+            free = (await asyncio.to_thread(shutil.disk_usage, directory)).free
+            if free < reserve_bytes:
+                raise OSError(errno.ENOSPC, "Недостаточно места: достигнут резерв диска")
+            await asyncio.sleep(1)
+
+    worker = asyncio.ensure_future(operation)
+    watcher = asyncio.create_task(monitor())
+    try:
+        done, _ = await asyncio.wait((worker, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if watcher in done:
+            await watcher
+        return await worker
+    finally:
+        watcher.cancel()
+        if not worker.done():
+            worker.cancel()
+        await asyncio.gather(worker, watcher, return_exceptions=True)

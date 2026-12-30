@@ -241,3 +241,13 @@ async def set_chat_auto_hide_days(db_session: AsyncSession, *, user: User, days:
     await db_session.commit()
     await db_session.refresh(user)
     return user
+
+
+async def set_git_identity(
+    db_session: AsyncSession, *, user: User, name: str | None, email: str | None
+) -> User:
+    user.git_user_name = name
+    user.git_user_email = email
+    await db_session.commit()
+    await db_session.refresh(user)
+    return user

@@ -29,7 +29,6 @@ _SETTINGS = {
     "chat_session_retention_days": 180,
     "chat_history_retention_days": 180,
     "session_temp_retention_hours": 24,
-
     "test_memory_budget_mb": 3072,
     "test_max_parallel_runs": 3,
     "test_build_cache_ttl_hours": 24,
@@ -41,6 +40,7 @@ _SETTINGS = {
     "night_window_start": "02:30:00",
     "night_window_end": "06:45:00",
     "app_logs_retention_days": 60,
+    "test_logs_retention_hours": 48,
     "day_start_time": "09:30:00",
     "llm_switch_threshold_week_pct": 90,
     "llm_compact_min_context_chars": 5000,
@@ -76,6 +76,10 @@ class TestSystemSettings:
             ("default_timeout_seconds", 0),
             ("default_max_retries", 11),
             ("default_retry_base_delay_seconds", -1),
+            ("test_logs_retention_hours", -1),
+            ("test_logs_retention_hours", 8761),
+            ("test_logs_retention_hours", 1.5),
+            ("test_logs_retention_hours", None),
             ("app_logs_retention_days", -1),
             ("app_logs_retention_days", 3651),
             ("app_logs_retention_days", None),
@@ -218,3 +222,14 @@ class TestIntegrations:
         else:
             response = await authed_client.put("/system-settings/integrations", json={})
         assert response.status_code == 403
+
+
+@pytest.mark.parametrize("hours", [0, 24, 48, 8760])
+async def test_test_log_retention_setting(admin_client: AsyncClient, hours: int) -> None:
+    initial = await admin_client.get("/system-settings")
+    assert initial.json()["test_logs_retention_hours"] == 48
+    response = await admin_client.put(
+        "/system-settings", json={**_SETTINGS, "test_logs_retention_hours": hours}
+    )
+    assert response.status_code == 200
+    assert (await admin_client.get("/system-settings")).json()["test_logs_retention_hours"] == hours

@@ -184,3 +184,36 @@ class TestClient:
 
         with pytest.raises(StorageError, match="не полностью"):
             S3Storage.from_config(config)
+
+
+async def test_upload_cancel_waits_for_transfer_and_signals_callback(
+    storage: S3Storage, client: FakeS3Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import threading
+
+    from services.backup.storage import StorageError
+
+    started, stopped = threading.Event(), threading.Event()
+
+    def upload(*args: Any, **kwargs: Any) -> None:
+        import time
+
+        started.set()
+        try:
+            while True:
+                kwargs["Callback"](1)
+                time.sleep(0.005)
+        except StorageError:
+            stopped.set()
+            raise
+
+    monkeypatch.setattr(client, "upload_file", upload)
+    path = tmp_path / "source"
+    path.write_bytes(b"data")
+    task = asyncio.create_task(storage.upload(path, "backup", sha256="ab" * 32))
+    assert await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped.is_set() and path.read_bytes() == b"data"

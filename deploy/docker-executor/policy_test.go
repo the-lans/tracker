@@ -38,12 +38,14 @@ func fixture(t *testing.T, role string) (*gateway, *int) {
 			fmt.Fprint(w, `{"Name":"unsafe-volume","Driver":"local","Options":{"type":"none","device":"/","o":"bind"}}`)
 		case "/containers/owned/json":
 			fmt.Fprintf(w, `{"Id":"immutable-task-id","Name":"/tracker-session-%s-abc","Config":{"Labels":{"tracker.task":%q}},"Mounts":[]}`, taskID, taskID)
-		case "/containers/protected/json":
+		case "/containers/protected/json", "/containers/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/json":
 			fmt.Fprint(w, `{"Id":"server-id","Name":"/tracker-postgres-1","Config":{"Env":["SECRET=never-return"],"Labels":{"com.docker.compose.project":"tracker","com.docker.compose.service":"postgres"}}}`)
 		case "/containers/self/json", "/containers/self-id/json":
 			fmt.Fprint(w, `{"Id":"self-id","Name":"/tracker-session-worker-1","Config":{"Env":["SECRET=never-return"],"Labels":{"com.docker.compose.project":"tracker","com.docker.compose.service":"session-worker"}},"Mounts":[{"Destination":"/data/repos","Name":"tracker_task_repos"},{"Destination":"/var/run/docker.sock"}]}`)
 		case "/containers/json":
 			fmt.Fprintf(w, `[{"Id":"owned","Names":["/tracker-session-%s-abc"],"Labels":{"tracker.task":%q}},{"Id":"protected","Names":["/tracker-postgres-1"],"Labels":{"com.docker.compose.project":"tracker"}}]`, taskID, taskID)
+		case "/containers/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/json":
+			w.WriteHeader(500)
 		case "/exec/owned-exec/json":
 			fmt.Fprint(w, `{"ContainerID":"owned"}`)
 		case "/exec/protected-exec/json":

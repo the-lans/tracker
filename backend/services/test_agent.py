@@ -672,6 +672,7 @@ async def _execute_owned_ci_agent(run_id: uuid.UUID) -> bool:
             build=not bool(run.profile.get("runner_image")),
             diagnostics=admission_details,
             queued_run=run,
+            repository_id=run.repository_id,
         )
         if ticket is None:
             if getattr(run, "created_at", None):

@@ -11,6 +11,6 @@ export function DiskSettingsFields({ drafts, onChange }: { drafts: DiskDrafts; o
       </div>)}
     </div>
     {!parseDiskSettings(drafts) && <p role="alert" className="text-small text-danger-text">Проверьте значения. Пороги: аварийный &lt; приостановка &lt; предупреждение ≤ возобновление.</p>}
-    <p className="text-small text-text-3">Лимит кэша — цель очистки доступных слоёв, а не предел всего Docker. Сборки дополнительно резервируют место для параллельных запусков.</p>
+    <p className="text-small text-text-3">Лимит применяется отдельно к кешу Docker BuildKit и общему кешу тестовых сборок. Неиспользуемые записи удаляются по давности; активные сборки защищены и могут временно превышать лимит. Сборки дополнительно резервируют место для параллельных запусков.</p>
   </>;
 }

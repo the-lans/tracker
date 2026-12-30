@@ -15,10 +15,15 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import os
+import shutil
 import stat
 import tarfile
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -41,6 +46,10 @@ REASON_CHANGING = "файл менялся во время чтения"
 REASON_LOCKED = "файл занят операцией git"
 REASON_UNREADABLE = "файл не читается"
 REASON_DIRECTORY_UNREADABLE = "каталог не читается"
+
+
+class ArchiveError(Exception):
+    """Ожидаемая ошибка ресурсов/отмены, без содержимого файлов."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +81,8 @@ class ArchiveOptions:
     archive_cutoff: float | None = None
     file_cutoffs: dict[str, float] = field(default_factory=dict)
     protected_paths: tuple[str, ...] = ()
+    cancelled: threading.Event | None = None
+    min_free_bytes: int = 0
 
 
 def _in_git_dir(relative: str) -> bool:
@@ -89,16 +100,20 @@ def _arcname(relative: str) -> str:
 class _DirectoryArchiver:
     def __init__(
         self,
-        tar: tarfile.TarFile,
         *,
+        tar: tarfile.TarFile,
         root: Path,
         component: str,
         options: ArchiveOptions,
+        prefix: str = ".",
+        record: Callable[[str, str], None] | None = None,
     ) -> None:
         self._tar = tar
         self._root = root
         self._component = component
         self._options = options
+        self._prefix = prefix
+        self._record = record
         self._selection = BackupSelection(
             root=root,
             component=component,
@@ -109,6 +124,13 @@ class _DirectoryArchiver:
             protected_paths=options.protected_paths,
         )
         self.stats = ArchiveStats()
+
+    def _arcname(self, relative: str = "") -> str:
+        return f"{self._prefix}/{relative}" if relative else self._prefix
+
+    def _check_cancelled(self) -> None:
+        if self._options.cancelled is not None and self._options.cancelled.is_set():
+            raise ArchiveError("Создание копии отменено")
 
     def _skip(self, relative: str, reason: str) -> None:
         self.stats.skipped.append(SkippedFile(self._component, relative, reason))
@@ -127,15 +149,30 @@ class _DirectoryArchiver:
         return _in_git_dir(relative) and path.with_name(path.name + _LOCK_SUFFIX).exists()
 
     def _read_stable(self, path: Path) -> SpooledTemporaryFile[bytes] | None:
-        """Содержимое, если файл не менялся во время чтения; иначе `None`."""
+        """
+        Содержимое, если файл не менялся во время чтения; иначе `None`.
+        """
         before = os.lstat(path)
         spool: SpooledTemporaryFile[bytes] = SpooledTemporaryFile(
             max_size=_SPOOL_MAX_BYTES,
             dir=str(self._options.spool_dir) if self._options.spool_dir else None,
         )
-        with path.open("rb") as source:
-            while chunk := source.read(READ_CHUNK_BYTES):
-                spool.write(chunk)
+        try:
+            with path.open("rb") as source:
+                while chunk := source.read(READ_CHUNK_BYTES):
+                    self._check_cancelled()
+                    if (
+                        self._options.min_free_bytes
+                        and self._options.spool_dir
+                        and spool.tell() + len(chunk) > _SPOOL_MAX_BYTES
+                        and shutil.disk_usage(self._options.spool_dir).free
+                        < self._options.min_free_bytes + len(chunk)
+                    ):
+                        raise ArchiveError("Недостаточно места для стабильного снимка файла")
+                    spool.write(chunk)
+        except BaseException:
+            spool.close()
+            raise
         after = os.lstat(path)
         unchanged = (before.st_size, before.st_mtime_ns) == (
             after.st_size,
@@ -160,7 +197,9 @@ class _DirectoryArchiver:
             except FileNotFoundError:
                 # Удалён между обходом и чтением — его просто больше нет.
                 return
-            except OSError:
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise ArchiveError("Недостаточно места для стабильного снимка файла") from exc
                 reason = REASON_UNREADABLE
                 continue
             if content is None:
@@ -177,7 +216,7 @@ class _DirectoryArchiver:
         relative: str,
         content: SpooledTemporaryFile[bytes],
     ) -> None:
-        info = self._tar.gettarinfo(str(path), arcname=_arcname(relative))
+        info = self._tar.gettarinfo(str(path), arcname=self._arcname(relative))
         if info.islnk():
             # Жёсткая ссылка на уже добавленный файл: содержимое не дублируется.
             self._tar.addfile(info)
@@ -185,12 +224,22 @@ class _DirectoryArchiver:
         content.seek(0, os.SEEK_END)
         info.size = content.tell()
         content.seek(0)
+        digest = hashlib.sha256()
+        if self._record is not None:
+            while chunk := content.read(READ_CHUNK_BYTES):
+                self._check_cancelled()
+                digest.update(chunk)
+            content.seek(0)
         self._tar.addfile(info, content)
+        if self._record is not None:
+            self._record(info.name, digest.hexdigest())
         self.stats.files += 1
         self.stats.bytes += info.size
 
     def add_entry(self, path: Path, relative: str) -> bool:
-        """Добавляет запись каталога; `True` — в каталог нужно спускаться."""
+        """
+        Добавляет запись каталога; `True` — в каталог нужно спускаться.
+        """
         if self._selection.excludes_path(relative):
             self.stats.excluded_paths.append(relative)
             return False
@@ -199,10 +248,10 @@ class _DirectoryArchiver:
         except FileNotFoundError:
             return False
         if stat.S_ISLNK(mode):
-            self._tar.add(str(path), arcname=_arcname(relative), recursive=False)
+            self._tar.add(str(path), arcname=self._arcname(relative), recursive=False)
             return False
         if stat.S_ISDIR(mode):
-            self._tar.add(str(path), arcname=_arcname(relative), recursive=False)
+            self._tar.add(str(path), arcname=self._arcname(relative), recursive=False)
             return True
         if stat.S_ISREG(mode) and not _is_git_lock(relative):
             self.add_file(path, relative)
@@ -210,9 +259,10 @@ class _DirectoryArchiver:
         return False
 
     def walk(self) -> None:
-        self._tar.add(str(self._root), arcname=_ROOT_ARCNAME, recursive=False)
+        self._tar.add(str(self._root), arcname=self._arcname(), recursive=False)
         pending = [""]
         while pending:
+            self._check_cancelled()
             relative_dir = pending.pop()
             directory = self._root / relative_dir if relative_dir else self._root
             try:
@@ -225,6 +275,7 @@ class _DirectoryArchiver:
                 relative = f"{relative_dir}/{name}" if relative_dir else name
                 if self.add_entry(directory / name, relative):
                     descend.append(relative)
+                self._tar.members.clear()  # type: ignore[attr-defined]  # Python 3.12: ограничить RAM.
             pending.extend(reversed(descend))
 
 
@@ -235,9 +286,11 @@ def archive_directory(
     component: str,
     options: ArchiveOptions,
 ) -> ArchiveStats:
-    """Пишет `target` (`tar.gz`) из содержимого `root`; отдаёт число файлов и пропуски."""
+    """
+    Пишет `target` (`tar.gz`) из содержимого `root`; отдаёт число файлов и пропуски.
+    """
     with tarfile.open(target, "w:gz", compresslevel=GZIP_COMPRESS_LEVEL) as tar:
-        archiver = _DirectoryArchiver(tar, root=root, component=component, options=options)
+        archiver = _DirectoryArchiver(tar=tar, root=root, component=component, options=options)
         archiver.walk()
     logger.info(
         "backup_component_archived",
@@ -245,4 +298,20 @@ def archive_directory(
         files=archiver.stats.files,
         skipped=len(archiver.stats.skipped),
     )
+    return archiver.stats
+
+
+def archive_into(
+    *,
+    tar: tarfile.TarFile,
+    root: Path,
+    component: str,
+    options: ArchiveOptions,
+    prefix: str,
+    record: Callable[[str, str], None],
+) -> ArchiveStats:
+    archiver = _DirectoryArchiver(
+        tar=tar, root=root, component=component, options=options, prefix=prefix, record=record
+    )
+    archiver.walk()
     return archiver.stats

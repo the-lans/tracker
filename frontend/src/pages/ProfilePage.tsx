@@ -1,3 +1,4 @@
+import { GitIdentityCard } from "@/components/profile/GitIdentityCard";
 import { ChatAutoHideCard } from "@/components/profile/ChatAutoHideCard";
 import { PageTabs, type PageTab } from "@/components/common/navigation/PageTabs";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -36,6 +37,7 @@ export function ProfilePage() {
               <div className="text-small text-text-3">{USER_ROLE_LABEL[user.role]}</div>
             </div>
           </Card>
+          <GitIdentityCard />
           <ActiveSessionsCard />
           <LogoutActions />
         </div>

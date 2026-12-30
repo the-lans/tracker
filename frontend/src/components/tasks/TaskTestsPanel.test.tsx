@@ -312,3 +312,20 @@ test("подготовка переключения показывает вос�
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Остановить" })).toBeEnabled();
 });
+
+test("после очистки журналов показывает причину и сохраняет итог", async ({ api }) => {
+  const run = {
+    id: "expired", task_id: "task", repository_id: "repo", check: "unit", source: "agent",
+    status: "passed", cleanup_status: "done", exit_code: 0, logs: "", error: null,
+    summary: "Проверки прошли", log_artifact: null, logs_cleaned_at: "2026-12-30T12:00:00Z",
+    report_files: [], created_at: "2026-12-20T12:00:00Z", started_at: null,
+    finished_at: "2026-12-20T13:00:00Z",
+  };
+  api.respond("GET /tasks/task/test-runs", [run]);
+  api.respond("GET /tasks/task/test-runs/expired", run);
+  const { user } = renderWithProviders(<TaskTestsPanel taskId="task" />);
+  await user.click(await screen.findByText("Логи", { exact: true }));
+  expect(await screen.findByText("Логи удалены по сроку хранения. Итог проверки сохранён.")).toBeInTheDocument();
+  expect(screen.getByText("Проверки прошли")).toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "Скачать полный журнал" })).not.toBeInTheDocument();
+});

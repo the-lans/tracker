@@ -47,6 +47,14 @@ def transient_infrastructure_error(
                 "failed to do request",
             )
         )
+        package_download = all(
+            part in message
+            for part in (
+                "error: failed to download",
+                "cause: failed to fetch:",
+                "cause: client error (connect)",
+            )
+        )
         network = any(
             part in message
             for part in (
@@ -55,6 +63,8 @@ def transient_infrastructure_error(
                 "connection reset by peer",
                 "temporary failure in name resolution",
                 "network is unreachable",
+                "operation timed out",
+                "connection timed out",
             )
         )
         denied = _HTTP_AUTH_STATUS.search(message) is not None or any(
@@ -64,9 +74,17 @@ def transient_infrastructure_error(
                 "forbidden",
                 "not found",
                 "dockerfile parse error",
+                "out of memory",
+                "oomkilled",
+                "exit code: 137",
             )
         )
-        if "failed to solve" in message and registry and network and not denied:
+        if (
+            "failed to solve" in message
+            and (registry or package_download)
+            and network
+            and not denied
+        ):
             return True
     # Текст упавшего теста не является доказательством сбоя Docker.
     return exit_code == 125 and any(

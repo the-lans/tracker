@@ -135,6 +135,7 @@ def compact_result(run: TestRun) -> dict[str, Any]:
         "summary_source": "model" if run.summary else "technical",
         "summary_error": clip(redact(run.summary_error or "", environment), SHORT_TEXT_BYTES),
         "logs": log_excerpt(logs),
+        "logs_cleaned_at": run.logs_cleaned_at.isoformat() if run.logs_cleaned_at else None,
         "log_bytes": len(logs.encode("utf-8")),
         "log_bytes_scope": "database_tail",
         "logs_truncated": len(logs.encode("utf-8")) > LOG_PAGE_BYTES,

@@ -100,6 +100,8 @@ class SystemSettingsBody(BaseModel):
     # Раздел 14.4: ночное окно по московскому времени.
     night_window_start: time
     night_window_end: time
+    # Логи проверок: часы от завершения задачи, 0 — бессрочно.
+    test_logs_retention_hours: int = Field(default=48, ge=0, le=8760, strict=True)
     # Раздел 17.2: сколько дней хранится журнал `app_logs`; 0 — бессрочно.
     app_logs_retention_days: int = Field(ge=MIN_RETENTION_DAYS, le=MAX_RETENTION_DAYS)
     # Раздел 15.8: начало дня «Дейли» по московскому времени.

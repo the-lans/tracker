@@ -81,6 +81,7 @@ class SystemSettingsValues:
     test_memory_budget_mb: int = 3072
     test_max_parallel_runs: int = 3
     test_build_cache_ttl_hours: int = 24
+    test_logs_retention_hours: int = 48
     agent_activity_limit_mb: int = DEFAULT_AGENT_ACTIVITY_LIMIT_MB
     chat_direct_history_days: int = DEFAULT_CHAT_DIRECT_HISTORY_DAYS
     chat_hidden_direct_retention_days: int = DEFAULT_CHAT_HIDDEN_DIRECT_RETENTION_DAYS
@@ -147,6 +148,7 @@ async def update_system_settings(
     settings.test_build_cache_ttl_hours = values.test_build_cache_ttl_hours
     settings.agent_activity_limit_mb = values.agent_activity_limit_mb
     settings.app_logs_retention_days = values.app_logs_retention_days
+    settings.test_logs_retention_hours = values.test_logs_retention_hours
     settings.chat_direct_history_days = values.chat_direct_history_days
     settings.chat_hidden_direct_retention_days = values.chat_hidden_direct_retention_days
     settings.chat_hidden_thread_retention_days = values.chat_hidden_thread_retention_days

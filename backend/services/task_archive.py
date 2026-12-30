@@ -144,6 +144,7 @@ class RepositoryCleanupPass(TaskPass):
                 self.db_session,
                 task=record,
                 repos_root=self.repos_root,
+                preserve_unpublished=True,
             )
         except ConflictError as exc:
             return await self.skip(task.id, exc)

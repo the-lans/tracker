@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import shutil
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
@@ -101,9 +101,12 @@ class FakeS3Client:
         Bucket: str,  # noqa: N803
         Key: str,  # noqa: N803
         ExtraArgs: dict[str, Any] | None = None,  # noqa: N803
-        Config: object = None,  # noqa: N803
+        Config: object = None,
+        Callback: Callable[[int], None] | None = None,  # noqa: N803
     ) -> None:
         self.record("upload", Key)
+        if Callback is not None:
+            Callback(Path(Filename).stat().st_size)
         metadata = (ExtraArgs or {}).get("Metadata", {})
         self.objects[Key] = StoredBlob(body=Path(Filename).read_bytes(), metadata=dict(metadata))
 
@@ -139,7 +142,7 @@ class FakeS3Client:
         return _Paginator(self)
 
     def backup_keys(self) -> list[str]:
-        return sorted(key for key in self.objects if key.endswith(".tar.gpg"))
+        return sorted(key for key in self.objects if key.endswith((".tar.gpg", ".tar.gz.gpg")))
 
 
 def fake_storage(client: FakeS3Client, *, folder: str = FOLDER) -> S3Storage:

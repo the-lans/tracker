@@ -48,7 +48,15 @@ func (g *gateway) measurement(w http.ResponseWriter, r *http.Request) bool {
 				return true
 			}
 			d, err := g.inspect("containers", id)
-			if err != nil || d == nil || (!g.ownsContainer(d) && !g.isWorker(d)) {
+			if err != nil {
+				apiError(w, 503, "container inspection unavailable")
+				return true
+			}
+			if d == nil {
+				apiError(w, 409, "container changed during measurement")
+				return true
+			}
+			if !g.ownsContainer(d) && !g.isWorker(d) {
 				apiError(w, 403, "container measurement is outside executor role")
 				return true
 			}
@@ -98,7 +106,7 @@ func cgroupMemory(root, id string) (map[string]any, bool) {
 			swap, _ := readCounter(dir, "memory.swap.current")
 			cpu := counters(dir, "cpu.stat")
 			events := counters(dir, "memory.events")
-			return map[string]any{"ram_bytes": ram, "swap_bytes": swap, "oom_kills": events["oom_kill"], "cpu_periods": cpu["nr_periods"], "cpu_throttled_periods": cpu["nr_throttled"], "cpu_throttled_usec": cpu["throttled_usec"]}, true
+			return map[string]any{"ram_bytes": ram, "swap_bytes": swap, "oom_kills": optionalCounter(events, "oom_kill"), "cpu_periods": optionalCounter(cpu, "nr_periods"), "cpu_throttled_periods": optionalCounter(cpu, "nr_throttled"), "cpu_throttled_usec": optionalCounter(cpu, "throttled_usec")}, true
 		}
 		if ram, ok = readCounter(dir, "memory.usage_in_bytes"); ok {
 			total, ok := readCounter(dir, "memory.memsw.usage_in_bytes")
@@ -110,4 +118,11 @@ func cgroupMemory(root, id string) (map[string]any, bool) {
 		}
 	}
 	return nil, false
+}
+
+func optionalCounter(values map[string]uint64, key string) any {
+	if n, ok := values[key]; ok {
+		return n
+	}
+	return nil
 }

@@ -16,7 +16,7 @@ export const TASK_STATUS_META: Record<TaskStatus, StatusMeta> = {
   [TaskStatus.QUEUED]: { label: "В очереди", tone: "info", borderVar: "var(--info)" },
   [TaskStatus.IN_PROGRESS]: { label: "В работе", tone: "accent", borderVar: "var(--accent)" },
   [TaskStatus.PAUSED]: { label: "На паузе", tone: "warning", borderVar: "var(--warning)" },
-  [TaskStatus.PLAN_REVIEW]: { label: "Ревью плана", tone: "warning", borderVar: "var(--warning)" },
+  [TaskStatus.PLAN_REVIEW]: { label: "Ждёт принятия плана", tone: "warning", borderVar: "var(--warning)" },
   [TaskStatus.AWAITING_INPUT]: {
     label: "Ждёт ответа",
     tone: "warning",

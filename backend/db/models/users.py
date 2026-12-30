@@ -66,6 +66,9 @@ class User(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     )
 
     email: Mapped[str] = mapped_column(sa.String, unique=True)
+    # Личная идентичность автора Git-коммитов в репозиториях задач.
+    git_user_name: Mapped[str | None] = mapped_column(sa.String(200))
+    git_user_email: Mapped[str | None] = mapped_column(sa.String(254))
     # Логин SFTP-шлюза (раздел 3.1, решение №18 плана) — не Linux-логин:
     # назначается админом после регистрации через Google OAuth, поэтому nullable.
     os_username: Mapped[str | None] = mapped_column(sa.String, unique=True)

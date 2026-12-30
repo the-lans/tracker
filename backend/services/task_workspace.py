@@ -28,6 +28,7 @@ from app_logging.config import get_logger
 from db.models.enums import AppLogLevel, MergeStatus, RepositoryRole
 from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
+from db.models.users import User
 from prompts.agent import (
     ADDED_REPOSITORIES_HEADER,
     ADDED_REPOSITORY_LINE,
@@ -36,7 +37,13 @@ from prompts.agent import (
 )
 from services.distributed_lock import acquire_task_operation_lock
 from services.errors import ExternalServiceError
-from services.git_ops import clone_task_repository, push_task_repository
+from services.git_ops import (
+    GIT_IDENTITY_EMAIL,
+    GIT_IDENTITY_NAME,
+    clone_task_repository,
+    configure_git_identity,
+    push_task_repository,
+)
 from services.task_codes import validate_task_code
 from services.workspace_templates import load_repository_templates, write_template_files
 
@@ -125,8 +132,20 @@ async def clone_missing_repositories(
     root.mkdir(parents=True, exist_ok=True)
     cloned: list[tuple[TaskRepository, Repository]] = []
     first_cloned: list[tuple[TaskRepository, Repository]] = []
+    owner = await db_session.get(User, task.created_by, populate_existing=True)
+    name = owner.git_user_name if owner and owner.git_user_name else GIT_IDENTITY_NAME
+    email = owner.git_user_email if owner and owner.git_user_email else GIT_IDENTITY_EMAIL
     for task_repository, repository in await load_task_repositories(db_session, task.id):
         if (root / repository.name / ".git").exists():
+            await configure_git_identity(repo_dir=root / repository.name, name=name, email=email)
+            if task_repository.cloned_at is None:
+                # Привязку удаляли без удаления файлов и затем добавили снова.
+                # Сохраняем рабочее дерево, а новую базу применим между ходами.
+                task_repository.cloned_at = datetime.now(UTC)
+                task_repository.rebase_requested_at = datetime.now(UTC)
+                await db_session.commit()
+                first_cloned.append((task_repository, repository))
+                cloned.append((task_repository, repository))
             continue
         try:
             await clone_task_repository(
@@ -140,6 +159,7 @@ async def clone_missing_repositories(
                 raise
             await _log_clone_failure(task=task, repository=repository, error=exc)
             continue
+        await configure_git_identity(repo_dir=root / repository.name, name=name, email=email)
         cloned.append((task_repository, repository))
         if task_repository.cloned_at is None:
             task_repository.cloned_at = datetime.now(UTC)

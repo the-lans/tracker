@@ -128,3 +128,13 @@ export function useUpdateChatAutoHide() {
     onSuccess: (profile) => queryClient.setQueryData(PROFILE_KEY, profile),
   });
 }
+
+
+export function useUpdateGitIdentity() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: Pick<User, "git_user_name" | "git_user_email">) =>
+      api.put<User>("/profile/git-identity", body),
+    onSuccess: (profile) => queryClient.setQueryData(PROFILE_KEY, profile),
+  });
+}

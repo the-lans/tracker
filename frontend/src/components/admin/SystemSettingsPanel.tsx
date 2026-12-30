@@ -72,6 +72,8 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
   const testMemoryValue = parseIntegerInRange(testMemory, 1024, 1048576);
   const testParallelValue = parseIntegerInRange(testParallel, 1, 3);
   const testCacheValue = parseIntegerInRange(testCache, 1, 8760);
+  const [testLogs, setTestLogs] = useState(String(initial.test_logs_retention_hours ?? 48));
+  const testLogsValue = parseIntegerInRange(testLogs, 0, 8760);
   const [activityDraft, setActivityDraft] = useState(String(initial.agent_activity_limit_mb ?? 512));
   const activityLimit = parseIntegerInRange(activityDraft, 1, 1048576);
   const nightWindowEmpty =
@@ -103,7 +105,7 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
     event.preventDefault();
     const diskValues = parseDiskSettings(disk);
     if (!diskValues) return;
-    if (!testMemoryValue.valid || !testParallelValue.valid || !testCacheValue.valid) return;
+    if (!testMemoryValue.valid || !testParallelValue.valid || !testCacheValue.valid || !testLogsValue.valid) return;
     if (!activityLimit.valid || !appLogsDays.valid || !weekThreshold.valid || !compactMin.valid || !historyDays.valid || !directDays.valid || !threadDays.valid) return;
     update.mutate({
       ...values,
@@ -111,6 +113,7 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
       test_memory_budget_mb: testMemoryValue.value,
       test_max_parallel_runs: testParallelValue.value,
       test_build_cache_ttl_hours: testCacheValue.value,
+      test_logs_retention_hours: testLogsValue.value,
       agent_activity_limit_mb: activityLimit.value,
       app_logs_retention_days: appLogsDays.value,
       chat_direct_history_days: historyDays.value,
@@ -133,6 +136,9 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
         <DiskSettingsFields drafts={disk} onChange={setDisk} />
       </SettingsFieldset>
       <SettingsFieldset legend="Тестовые прогоны">
+        <IntegerSettingField id="test_logs_retention_hours" label="Логи проверок после завершения задачи, ч"
+          draft={testLogs} parsed={testLogsValue} min={0} max={8760} onChange={setTestLogs}
+          hint="По умолчанию 48 часов. Очистка раз в час после завершения задачи и проверки. Итоги сохраняются; 0 — хранить бессрочно." />
         <IntegerSettingField id="test-memory" label="Бюджет допуска тестов: RAM + swap, МиБ" draft={testMemory}
           parsed={testMemoryValue} min={1024} max={1048576} onChange={setTestMemory}
           hint="3072 МиБ = 3 ГиБ RAM + swap. Учитываются приложения, БД, Redis, сборки и исполнитель. Бюджет управляет допуском новых прогонов, а не ограничивает память работающего приложения." />
@@ -221,6 +227,7 @@ function SettingsForm({ initial }: { initial: SystemSettings }) {
             nightWindowEmpty ||
             !activityLimit.valid ||
             !appLogsDays.valid ||
+            !testLogsValue.valid ||
             !weekThreshold.valid ||
             !compactMin.valid ||
             !historyDays.valid ||

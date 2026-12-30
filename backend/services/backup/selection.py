@@ -36,6 +36,17 @@ REPOSITORY_RUNTIME_DIRECTORIES = frozenset(
 )
 
 
+def declared_cache(directory: Path) -> bool:
+    marker = directory / "CACHEDIR.TAG"
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return False
+        with marker.open("rb") as stream:
+            return stream.read(128).startswith(b"Signature: 8a477f597d28d172789f06886806bc55")
+    except OSError:
+        return False
+
+
 class BackupSelection:
     def __init__(
         self,

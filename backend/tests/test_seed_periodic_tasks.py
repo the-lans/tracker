@@ -101,6 +101,7 @@ class TestBackupSchedules:
         [
             (
                 [
+                    "purge_old_test_logs",
                     "archive_finished_tasks",
                     "cleanup_finished_task_repositories",
                     "cleanup_archived_task_sessions",

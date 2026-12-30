@@ -181,6 +181,7 @@ class TestAdmission:
 
         run = SimpleNamespace(
             id=uuid.uuid4(),
+            repository_id=uuid.uuid4(),
             status=status,
             check="unit",
             cancel_requested=False,
@@ -193,6 +194,7 @@ class TestAdmission:
         context = AsyncMock()
         context.__aenter__.return_value = db
         monkeypatch.setattr(test_runs, "async_session_factory", lambda: context)
+        monkeypatch.setattr(test_runs, "prepare_admission_profile", AsyncMock())
         monkeypatch.setattr(admission, "acquire", AsyncMock(return_value=(None, "Ожидание памяти")))
         defer = AsyncMock(return_value=changed)
         monkeypatch.setattr(test_runs, "_defer_for_resources", defer)
@@ -271,7 +273,12 @@ class TestAdmission:
     ) -> None:
 
         run = SimpleNamespace(
-            id=uuid.uuid4(), task_id=uuid.uuid4(), profile={}, resource_usage=None, check="unit"
+            id=uuid.uuid4(),
+            repository_id=uuid.uuid4(),
+            task_id=uuid.uuid4(),
+            profile={},
+            resource_usage=None,
+            check="unit",
         )
         db = AsyncMock()
         db.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: run)
@@ -282,6 +289,7 @@ class TestAdmission:
         monkeypatch.setattr(test_agent, "cancelled", AsyncMock(return_value=False))
         monkeypatch.setattr(test_agent, "session_config_dir", lambda _: tmp_path)
         monkeypatch.setattr(test_agent, "update_run", AsyncMock())
+        monkeypatch.setattr(test_agent, "prepare_admission_profile", AsyncMock())
         monkeypatch.setattr(admission, "acquire", AsyncMock(return_value=(None, "Ожидание памяти")))
         route = AsyncMock()
         monkeypatch.setattr(test_agent, "ci_agent_route", route)
@@ -904,7 +912,12 @@ class TestAgentDeadlock:
         self, isolated: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         run = SimpleNamespace(
-            id=uuid.uuid4(), task_id=uuid.uuid4(), profile={}, resource_usage=None, check="unit"
+            id=uuid.uuid4(),
+            repository_id=uuid.uuid4(),
+            task_id=uuid.uuid4(),
+            profile={},
+            resource_usage=None,
+            check="unit",
         )
         db = AsyncMock()
         db.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: run)

@@ -179,6 +179,44 @@ class TestEventsApi:
 
 
 class TestPlansApi:
+    async def test_pagination(
+        self,
+        authed_client: AsyncClient,
+        db_session: AsyncSession,
+        current_user: User,
+    ) -> None:
+        days = [_window().today - timedelta(days=index) for index in range(50)]
+        db_session.add_all(
+            DailyPlan(user_id=current_user.id, day=day, content=str(day)) for day in days
+        )
+        other = await make_user(db_session)
+        db_session.add(DailyPlan(user_id=other.id, day=days[0], content="чужой"))
+        await db_session.flush()
+
+        default = await authed_client.get("/daily/plans")
+        first = await authed_client.get("/daily/plans", params={"limit": 21})
+        second = await authed_client.get(
+            "/daily/plans", params={"limit": 21, "before": days[20].isoformat()}
+        )
+        last = await authed_client.get(
+            "/daily/plans", params={"limit": 21, "before": days[41].isoformat()}
+        )
+        empty = await authed_client.get("/daily/plans", params={"before": days[-1].isoformat()})
+
+        assert len(default.json()) == 30
+        result = first.json() + second.json() + last.json()
+        assert [plan["day"] for plan in result] == [day.isoformat() for day in days]
+        assert len({plan["id"] for plan in result}) == len(days)
+        assert empty.json() == []
+
+    @pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 101}, {"before": "bad-date"}])
+    async def test_invalid_page(
+        self, authed_client: AsyncClient, params: dict[str, str | int]
+    ) -> None:
+        response = await authed_client.get("/daily/plans", params=params)
+
+        assert response.status_code == 422
+
     async def test_create_edit_regenerate_delete(self, authed_client: AsyncClient) -> None:
         today = _window().today.isoformat()
 
