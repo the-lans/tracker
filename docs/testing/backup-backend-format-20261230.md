@@ -1,6 +1,6 @@
 # Стиль backend-кода бэкапа и очистки — 30.12.2026
 
-Навык: `/Users/thelans/.codex/skills/promt-format/SKILL.md`.
+Навык: `promt-format`.
 Ветка: `security/docker-executor`. Проверены backend-часть текущей доработки,
 прямые вызовы и новые тесты; HTTP API и миграции этим проходом не менялись.
 

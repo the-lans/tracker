@@ -12,12 +12,12 @@ test("сохраняет имя/email аккаунта и позволяет с�
   const { user } = renderWithProviders(<GitIdentityCard />);
   const name = await screen.findByRole("textbox", { name: "Имя автора Git" });
   const email = screen.getByRole("textbox", { name: "Email автора Git" });
-  await user.type(name, "Ilya Vishinsky");
+  await user.type(name, "Test Developer");
   expect(screen.getByRole("button", { name: "Сохранить" })).toBeDisabled();
-  await user.type(email, "thelans@apexplay.games");
+  await user.type(email, "developer@example.com");
   await user.click(screen.getByRole("button", { name: "Сохранить" }));
   await expect.poll(() => toasts.success.mock.calls.length).toBe(1);
-  expect(api.mutations().at(-1)?.body).toEqual({ git_user_name: "Ilya Vishinsky", git_user_email: "thelans@apexplay.games" });
+  expect(api.mutations().at(-1)?.body).toEqual({ git_user_name: "Test Developer", git_user_email: "developer@example.com" });
   await user.clear(name);
   await user.clear(email);
   await user.click(screen.getByRole("button", { name: "Сохранить" }));

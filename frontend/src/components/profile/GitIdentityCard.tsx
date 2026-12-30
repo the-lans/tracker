@@ -30,13 +30,13 @@ function GitIdentityForm({ profile }: { profile: User }) {
   return <form onSubmit={submit} className="flex min-w-0 flex-col gap-3">
     <div>
       <Label htmlFor="git-user-name">Имя автора Git</Label>
-      <Input id="git-user-name" value={name} maxLength={200} placeholder="Ilya Vishinsky"
+      <Input id="git-user-name" value={name} maxLength={200} placeholder="Имя автора Git"
         disabled={update.isPending} onChange={(event) => setName(event.target.value)} />
     </div>
     <div>
       <Label htmlFor="git-user-email">Email автора Git</Label>
       <Input id="git-user-email" value={email} type="email" maxLength={254}
-        placeholder="thelans@apexplay.games" disabled={update.isPending}
+        placeholder="developer@example.com" disabled={update.isPending}
         onChange={(event) => setEmail(event.target.value)} />
     </div>
     {incomplete && <p role="alert" className="text-small text-danger">Укажите имя и email вместе или очистите оба поля.</p>}

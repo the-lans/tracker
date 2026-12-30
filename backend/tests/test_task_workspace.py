@@ -487,7 +487,7 @@ class TestGitIdentity:
 
         origin = init_bare_origin(tmp_path)
         owner = await make_user(db_session)
-        owner.git_user_name, owner.git_user_email = "Ilya Vishinsky", "thelans@apexplay.games"
+        owner.git_user_name, owner.git_user_email = "Test Developer", "developer@example.com"
         task = await make_task(db_session, created_by=owner.id)
         repository = Repository(name="identity", git_url=str(origin))
         db_session.add(repository)
@@ -503,10 +503,10 @@ class TestGitIdentity:
         await db_session.commit()
         root = await prepare_task_workspace(db_session, task=task, repos_root=tmp_path / "repos")
         repo = root / repository.name
-        assert run("git", "config", "--local", "user.name", cwd=repo).strip() == "Ilya Vishinsky"
+        assert run("git", "config", "--local", "user.name", cwd=repo).strip() == "Test Developer"
         assert (
             run("git", "config", "--local", "user.email", cwd=repo).strip()
-            == "thelans@apexplay.games"
+            == "developer@example.com"
         )
         run(
             "git",
@@ -520,7 +520,7 @@ class TestGitIdentity:
         )
         assert (
             run("git", "log", "-1", "--format=%an <%ae>|%cn <%ce>", cwd=repo).strip()
-            == "Ilya Vishinsky <thelans@apexplay.games>|Ilya Vishinsky <thelans@apexplay.games>"
+            == "Test Developer <developer@example.com>|Test Developer <developer@example.com>"
         )
         before = run("git", "rev-parse", "HEAD", cwd=repo)
         owner.git_user_name, owner.git_user_email = "New Name", "new@example.com"

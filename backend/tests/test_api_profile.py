@@ -230,7 +230,7 @@ class TestGitIdentity:
     ) -> None:
         original_email = current_user.email
         for name, email in [
-            (" Ilya Vishinsky ", " thelans@apexplay.games "),
+            (" Test Developer ", " developer@example.com "),
             ("Другой автор", "author@example.com"),
             (None, None),
         ]:
@@ -284,7 +284,7 @@ class TestGitIdentity:
         await db_session.flush()
         response = await authed_client.put(
             "/profile/git-identity",
-            json={"git_user_name": "Ilya Vishinsky", "git_user_email": "thelans@apexplay.games"},
+            json={"git_user_name": "Test Developer", "git_user_email": "developer@example.com"},
         )
         assert response.status_code == 200
         await db_session.refresh(other)

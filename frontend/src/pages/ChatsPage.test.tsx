@@ -342,13 +342,13 @@ test("показывает аккаунт выбранного чата спра
   api.respond("GET /chats/c1", selected);
   api.respond("GET /chats/c1/messages/page", messagePage([]));
   api.respond("GET /chats/c1/outputs", []);
-  api.respond("GET /llm-accounts", [{ id: "a1", label: "Codex — netsneuro@gmail.com", provider: "openai", default_model: "gpt-6.1-sol", reports_usage: true, usage_5h_pct: "0", usage_week_pct: "6" }]);
+  api.respond("GET /llm-accounts", [{ id: "a1", label: "Codex — account@example.com", provider: "openai", default_model: "gpt-6.1-sol", reports_usage: true, usage_5h_pct: "0", usage_week_pct: "6" }]);
   api.respond("GET /llm-accounts/providers", [{ id: "openai", label: "Codex (OpenAI)" }]);
   const { user } = renderWithProviders(<ChatsPage />);
   await user.click(await screen.findByRole("button", { name: "Обсуждение" }));
   await openFields(user);
   const badge = await screen.findByLabelText("Текущий LLM-аккаунт");
-  expect(badge).toHaveTextContent("Codex — netsneuro@gmail.com · Codex (OpenAI) · gpt-6.1-sol");
+  expect(badge).toHaveTextContent("Codex — account@example.com · Codex (OpenAI) · gpt-6.1-sol");
   expect(badge).toHaveTextContent("5 ч 0% · нед. 6%");
   expect(badge.closest("[role=region]")).toBeNull();
 });

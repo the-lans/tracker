@@ -355,14 +355,14 @@ class TestSessionImage:
         if custom:
             script = script.replace(
                 "&& git commit",
-                '&& git config --local user.name "Ilya Vishinsky" '
-                '&& git config --local user.email "thelans@apexplay.games" && git commit',
+                '&& git config --local user.name "Test Developer" '
+                '&& git config --local user.email "developer@example.com" && git commit',
             )
         exit_code, output = await _run_in_session_image(tmp_path, program="sh", argv=["-c", script])
 
         assert exit_code == 0, output
         expected = (
-            "Ilya Vishinsky <thelans@apexplay.games>"
+            "Test Developer <developer@example.com>"
             if custom
             else f"{GIT_IDENTITY_NAME} <{GIT_IDENTITY_EMAIL}>"
         )

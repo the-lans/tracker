@@ -171,8 +171,8 @@ async def test_rebase_rewrites_commits_without_global_git_identity(
     run("git", *GIT_AUTHOR_ARGS, "commit", "-m", "правка в задаче", cwd=target_dir)
 
     if custom:
-        run("git", "config", "--local", "user.name", "Ilya Vishinsky", cwd=target_dir)
-        run("git", "config", "--local", "user.email", "thelans@apexplay.games", cwd=target_dir)
+        run("git", "config", "--local", "user.name", "Test Developer", cwd=target_dir)
+        run("git", "config", "--local", "user.email", "developer@example.com", cwd=target_dir)
     updater_dir = tmp_path / "updater"
     run("git", "clone", str(origin), str(updater_dir), cwd=tmp_path)
     (updater_dir / "unrelated_file.txt").write_text("не конфликтует\n")
@@ -188,7 +188,7 @@ async def test_rebase_rewrites_commits_without_global_git_identity(
 
     assert (target_dir / "unrelated_file.txt").exists()
     identities = run("git", "log", "-1", "--format=%ae %ce", cwd=target_dir).split()
-    expected_committer = "thelans@apexplay.games" if custom else "tracker@localhost"
+    expected_committer = "developer@example.com" if custom else "tracker@localhost"
     assert identities == ["test@example.com", expected_committer]
 
 
@@ -361,8 +361,8 @@ class TestUntrustedWorkingCopy:
         run("git", "config", "remote.origin.url", str(tmp_path / "elsewhere.git"), cwd=target_dir)
         run("git", "config", "filter.evil.smudge", "touch /tmp/never", cwd=target_dir)
         run("git", "config", "gpg.program", "touch", cwd=target_dir)
-        run("git", "config", "user.name", "Ilya Vishinsky", cwd=target_dir)
-        run("git", "config", "user.email", "thelans@apexplay.games", cwd=target_dir)
+        run("git", "config", "user.name", "Test Developer", cwd=target_dir)
+        run("git", "config", "user.email", "developer@example.com", cwd=target_dir)
 
         await rebase_onto_base_branch(
             repository=repository,
@@ -372,8 +372,8 @@ class TestUntrustedWorkingCopy:
 
         config = run("git", "config", "--local", "--list", cwd=target_dir)
         assert f"remote.origin.url={repository.git_url}" in config
-        assert "user.name=Ilya Vishinsky" in config
-        assert "user.email=thelans@apexplay.games" in config
+        assert "user.name=Test Developer" in config
+        assert "user.email=developer@example.com" in config
         assert "core.repositoryformatversion=0" in config
         assert "filter.evil" not in config
         assert "gpg.program" not in config

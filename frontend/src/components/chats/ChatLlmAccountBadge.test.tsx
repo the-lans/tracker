@@ -6,7 +6,7 @@ import { renderWithProviders } from "@/test/renderWithProviders";
 import { makeLlmAccount } from "@/test/factories";
 import type { LlmAccount } from "@/lib/types";
 
-const account = makeLlmAccount({ id: "a1", provider: "openai", label: "Codex - smartinfotrader@gmail.com", default_model: "gpt-6.1-sol", reports_usage: true, usage_5h_pct: "26", usage_week_pct: "64" });
+const account = makeLlmAccount({ id: "a1", provider: "openai", label: "Codex - account@example.com", default_model: "gpt-6.1-sol", reports_usage: true, usage_5h_pct: "26", usage_week_pct: "64" });
 
 test("показывает стартовый аккаунт и лимиты до выбора чата и первой генерации", async ({ api }) => {
   api.respond("GET /profile", { chat_start_llm_account_id: "a1" });
@@ -14,7 +14,7 @@ test("показывает стартовый аккаунт и лимиты д�
   api.respond("GET /llm-accounts/providers", [{ id: "openai", label: "Codex (OpenAI)" }]);
   renderWithProviders(<ChatLlmAccountBadge />);
   const badge = await screen.findByLabelText("Стартовый LLM-аккаунт");
-  expect(badge).toHaveTextContent("smartinfotrader@gmail.com · Codex (OpenAI) · gpt-6.1-sol");
+  expect(badge).toHaveTextContent("account@example.com · Codex (OpenAI) · gpt-6.1-sol");
   expect(badge).toHaveTextContent("5 ч 26% · нед. 64%");
 });
 
