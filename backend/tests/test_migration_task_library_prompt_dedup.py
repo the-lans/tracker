@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from db.models.enums import LibraryPromptRunStatus, NodeType
 from db.models.pipelines import Node
 from db.models.prompts import TaskLibraryPrompt
-from db.models.tasks import Task
 from tests.migration_support import run_alembic
 
 
@@ -32,11 +31,18 @@ class TestTaskLibraryPromptMigration:
                     ),
                     {"id": user_id, "email": "prompts@example.com", "created_at": added_at},
                 )
-                task = Task(
-                    code="RR-1", title="Task", description="Description", created_by=user_id
+                task_id = uuid.uuid4()
+                # Историческая схема не должна зависеть от новых колонок ORM-модели Task.
+                await session.execute(
+                    sa.text(
+                        "INSERT INTO tasks (id, code, title, description, created_by, status, "
+                        "use_parent_summary, auto_accept_plan, remote_control_status, "
+                        "remote_control_reconnect_attempts, auto_start_enabled) "
+                        "VALUES (:id, 'RR-1', 'Task', 'Description', :created_by, 'new', "
+                        "false, false, 'unavailable', 0, false)"
+                    ),
+                    {"id": task_id, "created_by": user_id},
                 )
-                session.add(task)
-                await session.flush()
                 node_id = uuid.uuid4()
                 # Схема этой ревизии предшествует новым nullable-полям Node.
                 await session.execute(
@@ -49,7 +55,7 @@ class TestTaskLibraryPromptMigration:
                         created_by=user_id,
                     )
                 )
-                scope = {"task_id": task.id, "node_id": node_id, "added_by": user_id}
+                scope = {"task_id": task_id, "node_id": node_id, "added_by": user_id}
                 first = TaskLibraryPrompt(**scope, added_at=added_at)
                 duplicate = TaskLibraryPrompt(
                     **scope,

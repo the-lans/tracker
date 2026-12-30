@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
+from services import docker_executor_metrics, test_builder
 from services.test_service_pool import IMAGES, LABEL, Docker, pool_name
 
 
@@ -96,6 +97,12 @@ async def container_memory(docker: Docker, ids: list[str]) -> dict[str, MemoryUs
         return {}
     if any(len(value) != 64 or any(c not in "0123456789abcdef" for c in value) for value in ids):
         raise MemorySnapshotError("Docker вернул некорректный ID контейнера")
+    if test_builder.enabled():
+        try:
+            values = await docker_executor_metrics.measure("memory", ids=ids)
+        except docker_executor_metrics.MeasurementError as exc:
+            raise MemorySnapshotError(str(exc)) from exc
+        return {key: MemoryUsage(**value) for key, value in values.items()}
     script = r"""set -eu
 root=/host-cgroup
 [ -f "$root/cgroup.controllers" ] || root="$root/memory"

@@ -116,12 +116,6 @@ _DEFAULT_GIT_IDENTITY = {
     "GIT_COMMITTER_NAME": GIT_IDENTITY_NAME,
     "GIT_COMMITTER_EMAIL": GIT_IDENTITY_EMAIL,
 }
-# Коммиты агента в контейнере сессии (раздел 19.3): там тоже нет git-конфига.
-AGENT_GIT_IDENTITY = {
-    "GIT_AUTHOR_NAME": GIT_IDENTITY_NAME,
-    "GIT_AUTHOR_EMAIL": GIT_IDENTITY_EMAIL,
-    **_DEFAULT_GIT_IDENTITY,
-}
 # Системный и глобальный конфиг не читаются, git ничего не спрашивает.
 _ISOLATED_GIT_ENV = {
     "GIT_CONFIG_NOSYSTEM": "1",
@@ -144,6 +138,8 @@ _HARDENING_ARGS = (
 # `core.sshCommand`, `url.*.insteadOf` и т. п.) удаляется.
 _LOCAL_CONFIG_ALLOWED_KEYS = frozenset(
     {
+        "user.name",
+        "user.email",
         "core.repositoryformatversion",
         "core.filemode",
         "core.bare",
@@ -354,7 +350,9 @@ async def _write_config_file(
         await _run_git("config", "--file", str(path), "--add", key, value, cwd=repo_dir, env=env)
 
 
-async def sanitize_local_config(*, repo_dir: Path, git_url: str, env: dict[str, str]) -> None:
+async def sanitize_local_config(
+    *, repo_dir: Path, git_url: str, env: dict[str, str]
+) -> dict[str, str]:
     """
     Пересобирает `.git/config` из белого списка ключей; `origin` — адрес из
     `repositories.git_url` и стандартный refspec (раздел 19.3). Новый файл
@@ -373,6 +371,7 @@ async def sanitize_local_config(*, repo_dir: Path, git_url: str, env: dict[str, 
     dropped = sorted({key for key, _ in entries} - kept_keys)
     if dropped:
         logger.warning("git_local_config_sanitized", repo_dir=str(repo_dir), dropped_keys=dropped)
+    return dict(allowed)
 
 
 @asynccontextmanager
@@ -382,7 +381,10 @@ async def _existing_repository_env(
 ) -> AsyncIterator[dict[str, str]]:
     """Окружение git с deploy-ключом для уже клонированного репозитория — после очистки конфига."""
     async with _deploy_key_env(repository) as env:
-        await sanitize_local_config(repo_dir=repo_dir, git_url=repository.git_url, env=env)
+        config = await sanitize_local_config(repo_dir=repo_dir, git_url=repository.git_url, env=env)
+        # Локальная настройка пользователя сильнее резервной идентичности воркера.
+        env["GIT_COMMITTER_NAME"] = config.get("user.name") or GIT_IDENTITY_NAME
+        env["GIT_COMMITTER_EMAIL"] = config.get("user.email") or GIT_IDENTITY_EMAIL
         yield env
 
 
@@ -670,3 +672,16 @@ async def fetch_default_branch(repository: Repository) -> str:
     if branch is None:
         raise ValidationError("Git-сервер не сообщил ветку по умолчанию: репозиторий пуст?")
     return validate_branch_name(branch)
+
+
+async def configure_git_identity(*, repo_dir: Path, name: str, email: str) -> None:
+    """Меняет только локальные имя/email; без сетевого доступа и глобального конфига."""
+    env = _credential_environment()
+    settings = dict(
+        await _read_config_file(repo_dir / ".git" / "config", repo_dir=repo_dir, env=env)
+    )
+    for key, value in (("user.name", name), ("user.email", email)):
+        if settings.get(key) != value:
+            await _run_git(
+                "config", "--local", "--replace-all", "--", key, value, cwd=repo_dir, env=env
+            )

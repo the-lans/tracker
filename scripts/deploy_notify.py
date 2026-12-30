@@ -20,7 +20,7 @@ import tempfile
 import time
 import urllib.request
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -192,7 +192,10 @@ class Sender:
         key = "final" if event in ("success", "failure") else event
         if key not in ("start", "waiting", "final"):
             return
-        with sqlite3.connect(self.path, timeout=STATE_LOCK_TIMEOUT_SECONDS) as state:
+        with (
+            closing(sqlite3.connect(self.path, timeout=STATE_LOCK_TIMEOUT_SECONDS)) as state,
+            state,
+        ):
             os.chmod(self.path, PRIVATE_FILE_MODE)
             state.execute("CREATE TABLE IF NOT EXISTS events (name TEXT PRIMARY KEY)")
             claimed = state.execute("INSERT OR IGNORE INTO events VALUES (?)", (key,))
@@ -249,19 +252,20 @@ def update(args: list[str], sender: Sender | None = None) -> int:
         pass_fds=() if DEPLOYMENT_LOCK_FD is None else (DEPLOYMENT_LOCK_FD,),
     )
     assert process.stdout
-    for line in process.stdout:
-        print(line, end="", flush=True)
-        if sender and line.strip() == WAITING_MARKER:
-            sender.context.update(STAGE="Ожидание активных сессий", STATUS="Выполнение")
-            sender.send("waiting")
-        if sender and line.startswith(STAGE_MARKER):
-            sender.context["STAGE"] = line[len(STAGE_MARKER) :].strip()
-        if sender and line.startswith(ERROR_MARKER):
-            # Берём только известные причины; динамические части логов могут содержать секреты.
-            for marker, summary in _ERROR_MARKERS:
-                if marker in line:
-                    sender.context["ERROR_SUMMARY"] = summary
-                    break
+    with process.stdout:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if sender and line.strip() == WAITING_MARKER:
+                sender.context.update(STAGE="Ожидание активных сессий", STATUS="Выполнение")
+                sender.send("waiting")
+            if sender and line.startswith(STAGE_MARKER):
+                sender.context["STAGE"] = line[len(STAGE_MARKER) :].strip()
+            if sender and line.startswith(ERROR_MARKER):
+                # Берём только известные причины; динамические части логов могут содержать секреты.
+                for marker, summary in _ERROR_MARKERS:
+                    if marker in line:
+                        sender.context["ERROR_SUMMARY"] = summary
+                        break
     return process.wait()
 
 

@@ -114,6 +114,7 @@ class TaskRepositoryResponse(BaseModel):
     base_branch: str
     pushed_at: datetime | None
     merge_status: MergeStatus
+    rebase_requested_at: datetime | None
     # Раздел 3.2: `None` — привязку добавили, клона ещё нет.
     cloned_at: datetime | None
 

@@ -131,7 +131,7 @@ Dev HMR WebSocket блокировался политикой локальной
 
 ### Подготовленная правка CI и оставшийся rollout
 
-Второй worktree: `/Users/thelans/ProgramProjects/AyaGames/ci-templates-gitlab-full-test-runs`,
+Второй worktree: отдельная рабочая копия CI-шаблонов,
 ветка `feature/gitlab-full-test-runs`. Изменены core-templates.yml, test-only.yml;
 добавлен генерируемый tracker-test-contract.yml. Канонический pytest-плагин остаётся
 в Tracker, экспортируется `scripts/export_gitlab_test_contract.py <destination>`.

@@ -7,7 +7,6 @@ from __future__ import annotations
 import gzip
 import json
 import os
-import tarfile
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -95,8 +94,9 @@ class TestBackupRetention:
         db_session.add_all([chat, active, draft])
         await db_session.commit()
         plan = await load_retention(await db_session.connection(), NOW)
-        for component in ("claude_sessions", "task_repos", "user_files"):
+        for component in ("claude_sessions", "user_files"):
             assert task.code in plan.paths[component]
+        assert task.code not in plan.paths.get("task_repos", [])
         assert f"chats/{chat.id}" in plan.paths["claude_sessions"]
         assert chat.id in plan.row_ids["chats"]
         assert f"chats/{draft.id}" in plan.paths["claude_sessions"]
@@ -302,15 +302,19 @@ class TestBackupRetention:
             (path / "unique-old.txt").write_text("EXPIRED_FILE_SECRET")
         try:
             run = await run_backup(
-                db_session,
-                redis_client,
+                db_session=db_session,
+                redis_client=redis_client,
                 config=CONFIG,
                 storage=storage,
                 environment=environment,
                 started_at=NOW,
             )
             assert run.status is BackupRunStatus.SUCCESS, run.error_message
-            blob = next(value for key, value in client.objects.items() if key.endswith(".tar.gpg"))
+            blob = next(
+                value
+                for key, value in client.objects.items()
+                if key.endswith((".tar.gpg", ".tar.gz.gpg"))
+            )
             bundle = decrypt_object(blob.body, tmp_path / "decrypted")
             dump = gzip.decompress(next(bundle.glob("*.sql.gz")).read_bytes())
             assert b"EXPIRED_CHAT_SECRET" not in dump
@@ -321,10 +325,10 @@ class TestBackupRetention:
             assert b"EXPIRED_RAW_EVENT_SECRET" not in dump
             assert "history_cleared_at=greatest" in (bundle / "after-restore.sql").read_text()
             assert b"CURRENT_MESSAGE" in dump
-            with tarfile.open(bundle / "claude_sessions.tar.gz") as archive:
-                assert not any(
-                    task.code in name or str(old.id) in name for name in archive.getnames()
-                )
+            assert not any(
+                task.code in str(path) or str(old.id) in str(path)
+                for path in (bundle / "volumes/claude_sessions").rglob("*")
+            )
             verified = await run_verify(
                 db_session,
                 redis_client,
@@ -524,4 +528,82 @@ class TestBackupRetention:
         run.cleanup_status = "done"
         await db_session.commit()
         plan = await load_retention(await db_session.connection(), NOW)
-        assert task.code in plan.paths["task_repos"]
+        assert task.code not in plan.paths.get("task_repos", [])
+
+
+async def test_expired_test_logs_are_filtered_without_changing_source(
+    committed_backup_session: tuple[AsyncSession, User, AsyncEngine],
+    redis_client: Redis,
+    tmp_path: Path,
+) -> None:
+    from db.models.repositories import Repository
+
+    session, author, engine = committed_backup_session
+    task = await make_task(session, created_by=author.id, status=TaskStatus.DONE, finished_at=OLD)
+    repo = Repository(name="retention-logs", git_url="https://git.example.com/repo.git")
+    session.add(repo)
+    await session.flush()
+    run = TestRun(
+        task_id=task.id,
+        repository_id=repo.id,
+        idempotency_key=uuid.uuid4(),
+        check="unit",
+        source="manual",
+        profile={},
+        repository_name=repo.name,
+        status="passed",
+        cleanup_status="done",
+        finished_at=OLD,
+        logs="EXPIRED_TEST_LOG_SECRET",
+        log_artifact="test-logs/old.log",
+        attempts=[
+            {"status": "failed", "error": "C:\\path\nline\tindent", "log_artifact": "old.log"}
+        ],
+    )
+    session.add(run)
+    await session.commit()
+    environment = backup_environment(tmp_path, engine)
+    files = environment.sources.root / "user_files"
+    logs = files / task.code / "test-logs"
+    logs.mkdir(parents=True)
+    for number in ("", "-attempt-2"):
+        (logs / f"{run.id}{number}.log").write_text("EXPIRED_TEST_LOG_FILE")
+    (files / task.code / "keep.txt").write_text("USER_FILE_CONTENT")
+    local = environment.sources.root / "task_repos" / task.code / "repo/local.py"
+    local.parent.mkdir(parents=True)
+    local.write_text("UNPUBLISHED_DATA")
+    client = FakeS3Client()
+    storage = fake_storage(client)
+    backup = await run_backup(
+        db_session=session,
+        redis_client=redis_client,
+        config=CONFIG,
+        storage=storage,
+        environment=environment,
+        started_at=NOW,
+    )
+    assert backup.status is BackupRunStatus.SUCCESS
+    assert backup.object_key is not None
+    blob = client.objects[backup.object_key]
+    bundle = decrypt_object(blob.body, tmp_path / "decrypted")
+    sql = gzip.decompress(next(bundle.glob("*.sql.gz")).read_bytes())
+    assert b"EXPIRED_TEST_LOG_SECRET" not in sql
+    assert not list((bundle / "volumes/user_files" / task.code / "test-logs").glob("*.log"))
+    assert (
+        bundle / "volumes/user_files" / task.code / "keep.txt"
+    ).read_text() == "USER_FILE_CONTENT"
+    assert (
+        bundle / "volumes/task_repos" / task.code / "repo/local.py"
+    ).read_text() == "UNPUBLISHED_DATA"
+    assert local.read_text() == "UNPUBLISHED_DATA" and len(list(logs.glob("*.log"))) == 2
+    await session.refresh(run)
+    assert run.logs == "EXPIRED_TEST_LOG_SECRET" and run.logs_cleaned_at is None
+    assert run.attempts[0]["log_artifact"] == "old.log"
+    verified = await run_verify(
+        session,
+        redis_client,
+        config=CONFIG,
+        storage=storage,
+        environment=verify_environment(tmp_path),
+    )
+    assert verified.status is BackupRunStatus.SUCCESS

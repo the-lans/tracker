@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -52,11 +53,15 @@ from services.node_history import accepted_plan_text
 from services.node_runs import SESSION_ERROR_MESSAGE
 from services.notifications import NotificationEvent, notify_task_event
 from services.task_control import TaskControlUnavailableError
+from tasks.celery_app import celery_app
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = get_logger("task_status")
+
+CACHE_CLEANUP_DELAY_SECONDS = 30
+CACHE_CLEANUP_EXPIRES_SECONDS = 60 * 60
 
 # Раздел 18.2: 4 из 7 обязательных к уведомлению событий — прямые переходы
 # статуса задачи, а `transition_task_status` — единственная точка изменения
@@ -175,6 +180,9 @@ _FINISHED_RUN_FIELDS = (
     "archived_from_status",
     "session_cleaned_at",
     "artifacts_cleaned_at",
+    "workspace_cache_cleaned_at",
+    "workspace_cache_cleanup_attempted_at",
+    "workspace_cache_cleanup_cursor",
 )
 
 
@@ -417,6 +425,17 @@ async def transition_task_status(
     )
     if event is not None:
         await notify_task_event(db_session, event=event, task=task)
+    if to_status in FINAL_STATUSES and task.finished_at is not None:
+        try:
+            await asyncio.to_thread(
+                celery_app.send_task,
+                "cleanup_finished_task_cache",
+                kwargs={"task_id": str(task.id), "finished_at": task.finished_at.isoformat()},
+                countdown=CACHE_CLEANUP_DELAY_SECONDS,
+                expires=CACHE_CLEANUP_EXPIRES_SECONDS,
+            )
+        except Exception:
+            logger.warning("task_cache_cleanup_enqueue_failed", task_id=str(task.id))
     return task
 
 

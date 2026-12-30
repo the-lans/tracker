@@ -43,11 +43,13 @@ services:
 
   test-worker:
     restart: always
+    # Те же значения, что cpus/mem_limit базового Compose: иначе merge невалиден.
     deploy:
       resources:
         limits:
-          cpus: "2.0"
-          memory: 2G
+          cpus: "${TEST_WORKER_CPUS:-0.25}"
+          memory: ${TEST_WORKER_MEMORY_LIMIT:-640m}
+          pids: 256
         reservations:
           cpus: "0.25"
           memory: 512M

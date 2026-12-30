@@ -1,5 +1,5 @@
 import { TaskStatus } from "@/lib/types";
-import type { Task, TaskRepository } from "@/lib/types";
+import type { Task } from "@/lib/types";
 
 /** Раздел 14.1: статусы до запуска — между ними задачу переводит пользователь. */
 export const PRE_LAUNCH_STATUSES: readonly TaskStatus[] = [
@@ -64,21 +64,14 @@ export function isDuplicable(task: Task): boolean {
   return task.status === TaskStatus.DONE || task.archived_from_status === TaskStatus.DONE;
 }
 
-/**
- * Зеркало `remove_task_repository` backend (раздел 3.2): убрать можно ещё не
- * склонированный репозиторий, пока сессией задачи никто не владеет.
- */
 /** Зеркало проверки изменения базовой ветки в API. */
-export function isTaskRepositoryBranchEditable(task: Task, taskRepository: TaskRepository): boolean {
-  return taskRepository.cloned_at === null && isPreLaunch(task.status) && !task.chat_active;
+export function isTaskRepositoryBranchEditable(task: Task): boolean {
+  return !isReadOnly(task.status);
 }
 
-export function isTaskRepositoryRemovable(task: Task, taskRepository: TaskRepository): boolean {
-  return (
-    taskRepository.cloned_at === null &&
-    (isPreLaunch(task.status) || task.status === TaskStatus.FAILED) &&
-    !task.chat_active
-  );
+/** Привязка снимается, когда сессией задачи никто не владеет. Файлы сохраняются. */
+export function isTaskRepositoryRemovable(task: Task): boolean {
+  return (isPreLaunch(task.status) || task.status === TaskStatus.FAILED) && !task.chat_active;
 }
 
 export function isResettable(status: TaskStatus): boolean {

@@ -26,6 +26,12 @@ NORMAL = (
     '($TEST_ONLY == null || $TEST_ONLY == "" || $TEST_ONLY == "0") '
     '&& ($TEST_PROFILE == null || $TEST_PROFILE == "")'
 )
+TEMPLATE_PROJECT = "example/infrastructure/ci-templates"
+
+
+@pytest.fixture(autouse=True)
+def configured_template_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRACKER_GITLAB_TEMPLATE_PROJECT", TEMPLATE_PROJECT)
 
 
 def write_contract(root: Path) -> None:
@@ -54,7 +60,7 @@ def write_contract(root: Path) -> None:
             {
                 "include": [
                     {
-                        "project": "riorise/infrastructure/ci-templates",
+                        "project": TEMPLATE_PROJECT,
                         "ref": "v1.7.0",
                         "file": "/test-only.yml",
                     }
@@ -101,6 +107,27 @@ class TestScriptProfile:
 
 
 class TestKnownContract:
+    @pytest.mark.parametrize("project", [None, "", "   ", "other/ci-templates"])
+    def test_unconfigured_or_unknown_project(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project: str | None
+    ) -> None:
+        write_contract(tmp_path)
+        if project is None:
+            monkeypatch.delenv("TRACKER_GITLAB_TEMPLATE_PROJECT")
+        else:
+            monkeypatch.setenv("TRACKER_GITLAB_TEMPLATE_PROJECT", project)
+        assert detect_test_only_contract(tmp_path) is None
+
+    def test_configured_project(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        write_contract(tmp_path)
+        project = "custom/group/ci-templates"
+        path = tmp_path / ".gitlab/ci/test-only.yml"
+        document = yaml.safe_load(path.read_text())
+        document["include"][0]["project"] = project
+        path.write_text(yaml.safe_dump(document))
+        monkeypatch.setenv("TRACKER_GITLAB_TEMPLATE_PROJECT", f" {project} ")
+        assert detect_test_only_contract(tmp_path) is not None
+
     def test_router_with_spec_header_and_inputs(self, tmp_path: Path) -> None:
         write_contract(tmp_path)
         path = tmp_path / ".gitlab-ci.yml"

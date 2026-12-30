@@ -6,13 +6,14 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import pytest
+
 from services.sftp_connection import HOST_KEY_FILENAME
 from tests.factories import SAMPLE_ECDSA_KEY, SAMPLE_ED25519_FINGERPRINT, SAMPLE_ED25519_KEY
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
     from httpx import AsyncClient
     from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -221,3 +222,71 @@ class TestCiAgentModel:
         assert final["ci_agent_provider"] == "xai"
         assert final["ci_agent_model"] == "grok-ci"
         assert final["ci_agent_effort"] == "high"
+
+
+class TestGitIdentity:
+    async def test_save_replace_and_reset(
+        self, authed_client: AsyncClient, current_user: User, db_session: AsyncSession
+    ) -> None:
+        original_email = current_user.email
+        for name, email in [
+            (" Test Developer ", " developer@example.com "),
+            ("Другой автор", "author@example.com"),
+            (None, None),
+        ]:
+            response = await authed_client.put(
+                "/profile/git-identity", json={"git_user_name": name, "git_user_email": email}
+            )
+            assert response.status_code == 200, response.text
+            expected_name = name.strip() if name else None
+            expected_email = email.strip() if email else None
+            assert response.json()["git_user_name"] == expected_name
+            assert response.json()["git_user_email"] == expected_email
+            await db_session.refresh(current_user)
+            assert (current_user.git_user_name, current_user.git_user_email) == (
+                expected_name,
+                expected_email,
+            )
+            assert current_user.email == original_email
+            loaded = await authed_client.get("/profile")
+            assert loaded.json()["git_user_name"] == expected_name
+
+    @pytest.mark.parametrize(
+        ("name", "email"),
+        [
+            ("Name", None),
+            (None, "a@example.com"),
+            ("Name", "bad"),
+            ("Name", "@example.com"),
+            ("Name", "a@"),
+            ("Name", "a b@example.com"),
+            ("bad\nname", "a@example.com"),
+            ("Name", "a@example.com\nextra"),
+            ("Name <x>", "a@example.com"),
+            ("n" * 201, "a@example.com"),
+        ],
+    )
+    async def test_invalid_identity_rejected(
+        self, authed_client: AsyncClient, name: str | None, email: str | None
+    ) -> None:
+        response = await authed_client.put(
+            "/profile/git-identity", json={"git_user_name": name, "git_user_email": email}
+        )
+        assert response.status_code == 422
+
+    async def test_only_current_account_changes(
+        self, authed_client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        from tests.factories import make_user
+
+        other = await make_user(db_session)
+        other.git_user_name, other.git_user_email = "Other", "other@example.com"
+        await db_session.flush()
+        response = await authed_client.put(
+            "/profile/git-identity",
+            json={"git_user_name": "Test Developer", "git_user_email": "developer@example.com"},
+        )
+        assert response.status_code == 200
+        await db_session.refresh(other)
+        assert other.git_user_name == "Other"
+        assert other.git_user_email == "other@example.com"

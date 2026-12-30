@@ -14,7 +14,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import BinaryIO
 
-from services.task_artifacts import task_artifacts_dir
+from services.task_artifacts import resolve_user_files_root, task_artifacts_dir
+from services.task_codes import validate_task_code
 
 LOG_DIRECTORY = "test-logs"
 LOG_FILE_MODE = 0o600
@@ -33,7 +34,12 @@ def log_relative(run_id: uuid.UUID, attempt: int = 1) -> str:
 @contextmanager
 def log_directory(task_code: str, *, create: bool = False) -> Iterator[int]:
     # Не разыменовываем ссылки, которые мог создать агент в артефактах.
-    root = os.open(task_artifacts_dir(task_code), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = (
+        task_artifacts_dir(task_code)
+        if create
+        else resolve_user_files_root() / validate_task_code(task_code)
+    )
+    root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if create:
             try:
@@ -79,10 +85,10 @@ def replace_log(task_code: str, temporary_id: uuid.UUID, log_id: uuid.UUID) -> N
         os.replace(f"{temporary_id}.log", f"{log_id}.log", src_dir_fd=folder, dst_dir_fd=folder)
 
 
-def remove_log(task_code: str, log_id: uuid.UUID) -> None:
+def remove_log(task_code: str, log_id: uuid.UUID, *, attempt: int = 1) -> None:
     with log_directory(task_code) as folder:
         try:
-            os.unlink(f"{log_id}.log", dir_fd=folder)
+            os.unlink(log_relative(log_id, attempt).split("/")[-1], dir_fd=folder)
         except FileNotFoundError:
             pass
 

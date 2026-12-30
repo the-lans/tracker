@@ -10,7 +10,7 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_current_user
@@ -44,6 +44,8 @@ from services.daily_history import history_day_view
 from services.daily_plans import (
     DAILY_FIELDS,
     DAILY_NAMESPACE,
+    MAX_PLANS_PAGE_SIZE,
+    PLANS_PAGE_SIZE,
     DailyTemplate,
     create_daily_plan,
     delete_daily_plan,
@@ -178,8 +180,13 @@ async def delete_event(
 
 
 @router.get("/plans", response_model=list[DailyPlanResponse])
-async def read_plans(db_session: DbSession, current_user: CurrentUser) -> list[DailyPlan]:
-    return await list_daily_plans(db_session, user=current_user)
+async def read_plans(
+    db_session: DbSession,
+    current_user: CurrentUser,
+    limit: Annotated[int, Query(ge=1, le=MAX_PLANS_PAGE_SIZE)] = PLANS_PAGE_SIZE,
+    before: Annotated[date | None, Query()] = None,
+) -> list[DailyPlan]:
+    return await list_daily_plans(db_session, user=current_user, limit=limit, before=before)
 
 
 @router.post("/plans", response_model=DailyPlanResponse, status_code=201)

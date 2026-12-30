@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Trash2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/common/dialogs/ConfirmDialog";
 import { cn } from "@/lib/utils";
@@ -13,6 +13,7 @@ export function ConfirmDeleteButton({
   onConfirm,
   pending = false,
   iconClassName = "size-4",
+  description,
 }: {
   /** Что удаляется, в винительном падеже: «пайплайн», «переменную». */
   kind: string;
@@ -20,6 +21,7 @@ export function ConfirmDeleteButton({
   onConfirm: () => void;
   pending?: boolean;
   iconClassName?: string;
+  description?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
 
@@ -38,12 +40,12 @@ export function ConfirmDeleteButton({
         open={open}
         onOpenChange={setOpen}
         title={`Удалить ${kind}?`}
-        description={
+        description={description ?? (
           <>
             <span className="font-bold text-text [overflow-wrap:anywhere]">«{name}»</span> — удаление
             нельзя отменить.
           </>
-        }
+        )}
         confirmLabel="Удалить"
         danger
         pending={pending}

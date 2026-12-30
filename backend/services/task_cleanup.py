@@ -25,6 +25,7 @@ from db.models.tasks import Task
 from db.models.test_runs import TestRun
 from db.queries.parent_summaries import summary_in_progress
 from services.errors import ConflictError
+from services.repository_cleanup_safety import remove_published_clones
 from services.task_passes import remove_directory
 from services.task_status import FINISHED_STATUSES, lock_task
 from services.task_workspace import task_root
@@ -47,6 +48,7 @@ async def cleanup_task_repositories(
     *,
     task: Task,
     repos_root: Path,
+    preserve_unpublished: bool = False,
 ) -> None:
     """
     Удаляет рабочую директорию задачи и отмечает `tasks.repo_cleaned_at`.
@@ -59,6 +61,8 @@ async def cleanup_task_repositories(
     locked = await lock_task(db_session, task.id)
     if locked is None or locked.status not in CLEANABLE_STATUSES:
         raise ConflictError("Очистить репозитории можно только у завершённой или упавшей задачи")
+    if locked.chat_active or locked.occupies_slot:
+        raise ConflictError("Дождитесь завершения активного чата или сессии задачи")
     pending_checks = await db_session.scalar(
         sa.select(TestRun.id)
         .where(
@@ -75,7 +79,10 @@ async def cleanup_task_repositories(
             "очистите репозитории после того, как пересказ будет готов",
         )
     root = task_root(repos_root, task)
-    await remove_directory(root)
+    if preserve_unpublished:
+        await remove_published_clones(db_session, locked, root)
+    else:
+        await remove_directory(root)
     task.repo_cleaned_at = datetime.now(UTC)
     await db_session.commit()
     logger.info("task_repositories_cleaned", task_id=str(task.id), path=str(root))

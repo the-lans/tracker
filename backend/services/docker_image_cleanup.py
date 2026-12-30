@@ -326,11 +326,17 @@ async def cleanup_docker_images(db: AsyncSession, *, now: datetime | None = None
                 after = int((await docker.get("/system/df"))["LayersSize"])
                 result.image_layers_delta_bytes = before - after
                 result.reclaimed_bytes = None if result.deleted or result.errors else 0
-    except Exception:
+    except Exception as exc:
         if task:
             task.last_result = (
                 result.summary()
-                + "\nОчистка прервана: не удалось проверить зависимости или Docker."
+                + "\nОчистка прервана: "
+                + (
+                    str(exc)
+                    if str(exc).startswith("Не удалось определить защищённые образы")
+                    else type(exc).__name__
+                )
+                + ". Образы сохранены."
             )
         await db.commit()
         raise

@@ -35,7 +35,7 @@ function TaskRepositoryRow({
   const removeRepository = useRemoveTaskRepository(task.id);
   const updateRepository = useUpdateTaskRepository(task.id);
   const [branch, setBranch] = useState<string | null>(null);
-  const editable = isTaskRepositoryBranchEditable(task, taskRepository);
+  const editable = isTaskRepositoryBranchEditable(task);
   const value = editable ? branch ?? taskRepository.base_branch : taskRepository.base_branch;
   const fieldId = `repository-base-${taskRepository.id}`;
 
@@ -45,11 +45,13 @@ function TaskRepositoryRow({
         {name}
       </div>
       {taskRepository.cloned_at === null && <Badge>ещё не склонирован</Badge>}
+      {taskRepository.rebase_requested_at && <Badge>ребейз запрошен</Badge>}
       <Badge>{REPOSITORY_ROLE_LABEL[taskRepository.role]}</Badge>
-      {isTaskRepositoryRemovable(task, taskRepository) && (
+      {isTaskRepositoryRemovable(task) && (
         <ConfirmDeleteButton
           kind="репозиторий из задачи"
           name={name}
+          description={`Репозиторий «${name}» будет убран из задачи. Его файлы на диске сохранятся.`}
           pending={removeRepository.isPending}
           onConfirm={() =>
             removeRepository.mutate(taskRepository.id, {
@@ -71,7 +73,7 @@ function TaskRepositoryRow({
           <Input id={fieldId} aria-label={`Базовая ветка ${name}`} value={value}
             onChange={(event) => setBranch(event.target.value)}
             disabled={!editable || updateRepository.isPending}
-            title={editable ? "Ветка, от которой начнётся работа задачи" : "Недоступно после начала работы с репозиторием"}
+            title={editable ? "Существующая ветка будет перебазирована между ходами агента" : "Задача завершена"}
           />
         </div>
         {editable && <Button type="submit" size="icon" variant="secondary"

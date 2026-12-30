@@ -25,7 +25,7 @@ from services.gitlab_test_contract import GitlabTestConfig
 from services.test_profile_types import TestProfile
 from tests.factories import make_task
 from tests.test_plan_mode import _non_closing_session_factory
-from tests.test_test_profile_detection import write_contract
+from tests.test_test_profile_detection import TEMPLATE_PROJECT, write_contract
 
 SHA = "a" * 40
 
@@ -60,6 +60,7 @@ async def gitlab_environment(
     repos_root: Path,
     tmp_path: Path,
 ) -> SimpleNamespace:
+    monkeypatch.setenv("TRACKER_GITLAB_TEMPLATE_PROJECT", TEMPLATE_PROJECT)
     config = GitlabTestConfig(project_id=33, configuration_version="test-only-v1.7.0")
     repository = Repository(
         name="shop-service",

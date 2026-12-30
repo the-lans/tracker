@@ -213,6 +213,7 @@ async def select_plans(
     *,
     user_id: uuid.UUID,
     limit: int,
+    before: date | None = None,
 ) -> list[DailyPlan]:
     stmt = (
         sa.select(DailyPlan)
@@ -220,6 +221,8 @@ async def select_plans(
         .order_by(DailyPlan.day.desc())
         .limit(limit)
     )
+    if before is not None:
+        stmt = stmt.where(DailyPlan.day < before)
     return list((await db_session.execute(stmt)).scalars())
 
 

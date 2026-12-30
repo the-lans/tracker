@@ -58,6 +58,7 @@ DAILY_FIELDS = frozenset(
 )
 MAX_DAILY_TEXT_LENGTH = 20_000
 PLANS_PAGE_SIZE = 30
+MAX_PLANS_PAGE_SIZE = 100
 DATE_FORMAT = "%d.%m.%Y"
 EMPTY_LIST = "—"
 BULLET = "• "
@@ -246,8 +247,14 @@ async def get_plan_for_user(
     )
 
 
-async def list_daily_plans(db_session: AsyncSession, *, user: User) -> list[DailyPlan]:
-    return await select_plans(db_session, user_id=user.id, limit=PLANS_PAGE_SIZE)
+async def list_daily_plans(
+    db_session: AsyncSession,
+    *,
+    user: User,
+    limit: int = PLANS_PAGE_SIZE,
+    before: date | None = None,
+) -> list[DailyPlan]:
+    return await select_plans(db_session, user_id=user.id, limit=limit, before=before)
 
 
 async def create_daily_plan(

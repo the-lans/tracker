@@ -106,7 +106,7 @@ export function TaskTestsPanel({ taskId, header }: { taskId: string; header?: Re
         </details>}
         {run.summary && <p className="whitespace-pre-wrap break-words">{run.summary}</p>}
         {run.summary_error && <p className="text-small text-text-3">
-          Сводка модели недоступна. Результат проверки и исходный журнал сохранены.
+          Сводка модели недоступна. Результат проверки сохранён.
         </p>}
         {!run.remote?.fallback_pending && run.error && <CompactDiagnostic role="alert" text={run.error} />}
         {run.cleanup_error && <CompactDiagnostic role="alert" text={run.cleanup_error} />}
@@ -143,7 +143,7 @@ function TestRunLogs({ taskId, runId }: { taskId: string; runId: string }) {
   return <details onToggle={(event) => setOpen(event.currentTarget.open)}>
     <summary className="cursor-pointer">Логи</summary>
     <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-all p-2 text-small">
-      {error ? "Не удалось загрузить логи" : isLoading ? "Загрузка…" : data?.logs || "Вывод пока отсутствует"}
+      {error ? "Не удалось загрузить логи" : isLoading ? "Загрузка…" : data?.logs_cleaned_at ? "Логи удалены по сроку хранения. Итог проверки сохранён." : data?.logs || "Вывод пока отсутствует"}
     </pre>
   </details>;
 }

@@ -63,6 +63,7 @@ class TestRunResponse(BaseModel):
     resource_usage: RunResources | None = None
     execution_result: ExecutionResult | None = None
     logs: str = ""
+    logs_cleaned_at: datetime | None = None
     error: str | None
     log_artifact: str | None = None
     summary: str | None = None

@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny
 
 from clients.agent_session import AgentSession as ClaudeCodeSession
-from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, PermissionMode
+from db.models.enums import NodeLogStatus, NodeLogTriggerType, NodeType, PermissionMode, TaskStatus
 from db.models.logs import NodeLog
 from db.models.pipelines import Node, TaskNode
 from services.agent_prompts import load_prompt_texts
@@ -33,7 +33,13 @@ from services.plan_execution import (
     PlanImplementationResult,
     implementation_prompt,
 )
-from services.plan_mode import ActiveNodeContext, PlanDecisionOption, build_can_use_tool_callback
+from services.plan_mode import (
+    CUSTOM_ANSWER_OPTION,
+    ActiveNodeContext,
+    PlanDecisionOption,
+    build_can_use_tool_callback,
+    encode_decision,
+)
 from services.task_control import TaskControlCommand, clear_task_control, request_task_control
 from services.task_status import first_unfinished_order_index
 from tests.fakes import FakeClaudeAgentClient, make_result_message, patch_plan_mode_signals
@@ -638,3 +644,133 @@ class TestRecoveryPrompt:
             assert "old materialized instruction" not in fake.queries[0]
             if index:
                 assert f"instruction-{index - 1}:" not in fake.queries[0]
+
+
+class TestInteractivePlanning:
+    @pytest.mark.parametrize("rounds", [1, 2])
+    async def test_questions_then_plan(
+        self,
+        *,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        rounds: int,
+    ) -> None:
+        task, context, callback = await setup_plan(db_session, redis_client)
+        request_input = context.request_planning_input
+        assert request_input is not None
+
+        async def without_transaction(text: str) -> str | None:
+            assert not db_session.in_transaction()
+            return await request_input(text)
+
+        context.request_planning_input = without_transaction
+        seen: list[str] = []
+
+        async def answer(**_kwargs: object) -> bool:
+            log = await db_session.get(NodeLog, context.node_log_id)
+            assert log is not None and log.attempt_number == 1
+            await db_session.refresh(task)
+            if log.pending_plan_text:
+                assert task.status is TaskStatus.PLAN_REVIEW
+                log.user_input_text = PlanDecisionOption.ACCEPT_AUTO
+            else:
+                assert task.status is TaskStatus.AWAITING_INPUT
+                assert log.status is NodeLogStatus.AWAITING_DECISION
+                assert log.plan_execution == {"phase": "planning"}
+                assert log.pending_question is not None
+                seen.append(log.pending_question)
+                log.user_input_text = encode_decision(
+                    CUSTOM_ANSWER_OPTION, feedback_text=f"Ответ {len(seen)}\nВторая строка ответа"
+                )
+            await db_session.commit()
+            return True
+
+        patch_plan_mode_signals(monkeypatch, answer)
+
+        async def turn() -> None:
+            if len(fake.queries) == rounds + 1:
+                result = await callback(
+                    "ExitPlanMode", {"plan": "Согласованный план"}, _TEST_TOOL_CONTEXT
+                )
+                assert isinstance(result, PermissionResultDeny) and result.interrupt
+
+        messages: list[list[Message]] = [
+            [replace(make_result_message(), result=f"Уточнение {number + 1}?")]
+            for number in range(rounds)
+        ]
+        messages.extend(
+            [
+                [make_result_message(is_error=True, terminal_reason="aborted_tools")],
+                [make_result_message()],
+                [make_result_message()],
+            ]
+        )
+        fake = FakeClaudeAgentClient(messages_per_query=messages, on_query=turn)
+        session = ClaudeCodeSession(client=fake)
+        context.user_wait_clock = session.user_wait_clock
+        outcome = await run_pipeline(
+            db_session,
+            task=task,
+            claude_session=session,
+            repos_path=tmp_path,
+            active_node_context=context,
+        )
+        assert outcome.completed
+        assert seen == [f"Уточнение {number + 1}?" for number in range(rounds)]
+        assert len(fake.queries) == rounds + 3
+        assert all(f"Ответ {number + 1}" in fake.queries[number + 1] for number in range(rounds))
+        assert all("\nВторая строка ответа" in fake.queries[number + 1] for number in range(rounds))
+        assert fake.queries[-2] == implementation_prompt("Согласованный план")
+        logs = await _node_logs_for(db_session, task.id)
+        assert len(logs) == 2 and all(log.attempt_number == 1 for log in logs)
+        assert all(log.status is NodeLogStatus.SUCCESS for log in logs)
+        assert not session.user_wait_clock.is_waiting()
+
+    async def test_cancel_pending_question(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task, context, _callback = await setup_plan(db_session, redis_client)
+        started = asyncio.Event()
+
+        async def wait(**_kwargs: object) -> bool:
+            started.set()
+            await asyncio.Event().wait()
+            return False
+
+        patch_plan_mode_signals(monkeypatch, wait)
+        fake = FakeClaudeAgentClient(
+            messages_per_query=[
+                [replace(make_result_message(), result="Какие условия нужны?")],
+            ]
+        )
+        session = ClaudeCodeSession(client=fake)
+        context.user_wait_clock = session.user_wait_clock
+        operation = asyncio.create_task(
+            run_pipeline(
+                db_session,
+                task=task,
+                claude_session=session,
+                repos_path=tmp_path,
+                active_node_context=context,
+            )
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert not operation.done() and session.user_wait_clock.is_waiting()
+            await context.cancel_decision_wait()
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+            await db_session.refresh(task)
+            assert task.status is TaskStatus.IN_PROGRESS
+            assert not session.user_wait_clock.is_waiting()
+            assert len(fake.queries) == 1
+        finally:
+            if not operation.done():
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)

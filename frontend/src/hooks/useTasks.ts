@@ -451,7 +451,7 @@ export function useAddTaskRepositories(taskId: string) {
   );
 }
 
-/** Базовая ветка редактируется до начала работы с репозиторием. */
+/** Смена базы сохраняет запрос ребейза для ближайшей безопасной точки воркера. */
 export function useUpdateTaskRepository(taskId: string) {
   return useInvalidatingMutation(
     ({ id, base_branch }: { id: string; base_branch: string }) =>
@@ -460,7 +460,7 @@ export function useUpdateTaskRepository(taskId: string) {
   );
 }
 
-/** Раздел 3.2: убирается только ещё не склонированный репозиторий. */
+/** Раздел 3.2: удаляется привязка без удаления файлов, пока агент не работает. */
 export function useRemoveTaskRepository(taskId: string) {
   return useInvalidatingMutation(
     (taskRepositoryId: string) => api.delete(`/tasks/${taskId}/repositories/${taskRepositoryId}`),

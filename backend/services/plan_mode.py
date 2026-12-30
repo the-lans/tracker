@@ -79,7 +79,7 @@ from services.task_signal import (
 from services.task_status import plan_accepted_in_run, transition_task_status
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
     from contextlib import AbstractAsyncContextManager
 
     from claude_agent_sdk.types import CanUseTool, ToolPermissionContext
@@ -184,6 +184,9 @@ class ActiveNodeContext:
     output_length: Callable[[], int] | None = None
     # Часы ожидания пользователя сессии: на это время таймаут ноды стоит (7.3).
     user_wait_clock: UserWaitClock | None = None
+    request_planning_input: Callable[[str], Awaitable[str | None]] | None = field(
+        default=None, repr=False
+    )
     _decision_wait: asyncio.Task[Any] | None = field(default=None, init=False, repr=False)
 
     def activate(
@@ -272,6 +275,7 @@ async def _mark_awaiting_decision(
     pending_options: list[dict[str, str]],
     output_offset: int | None,
     checkpoint: JsonValue,
+    commit: bool = True,
 ) -> None:
     node_log = await _get_node_log(db_session, node_log_id)
     node_log.status = NodeLogStatus.AWAITING_DECISION
@@ -283,7 +287,8 @@ async def _mark_awaiting_decision(
     # Прошлое решение той же записи (предыдущий вопрос, «Доработать план») не
     # должно сойти за ответ на новый вопрос.
     node_log.user_input_text = None
-    await db_session.commit()
+    if commit:
+        await db_session.commit()
 
 
 _DECISION_SEPARATOR = "\n"
@@ -454,6 +459,7 @@ async def enter_decision_status(
             to_status=awaiting_status,
         )
     except ConflictError:
+        await db_session.commit()
         # Возврат после решения тогда не сработает по compare-and-swap —
         # статус остаётся тем, что выставил другой процесс.
         logger.info("decision_status_changed_concurrently", task_id=str(task_id))
@@ -656,6 +662,7 @@ def build_can_use_tool_callback(
         redis_client=redis_client,
         decision_wait_timeout_seconds=decision_wait_timeout_seconds,
     )
+    context.request_planning_input = callback.request_planning_input
     return callback.can_use_tool
 
 
@@ -759,6 +766,7 @@ class _PermissionCallback:
                         pending_plan_text=plan_text,
                         pending_options=options,
                         output_offset=context.output_offset(),
+                        commit=resume_status is None,
                         checkpoint=_decision_checkpoint(
                             resume_status=resume_status,
                             awaiting_status=awaiting_status,
@@ -767,6 +775,7 @@ class _PermissionCallback:
                         ),
                     )
                     if resume_status is not None:
+                        # Виджет и статус ожидания публикуются одним коммитом.
                         await enter_decision_status(
                             db_session,
                             task_id=task_id,
@@ -803,6 +812,16 @@ class _PermissionCallback:
                 node_log_id=self.context.node_log_id,
                 user_input_text=user_input_text,
             )
+
+    async def request_planning_input(self, text: str) -> str | None:
+        """
+        Завершённый ход с уточнениями использует тот же виджет и checkpoint, что вопросы SDK.
+        """
+        result = await self._answer_questions({"questions": [{"question": text, "options": []}]})
+        if isinstance(result, PermissionResultAllow):
+            answer = (result.updated_input or {}).get("answers", {}).get(text)
+            return answer if isinstance(answer, str) else None
+        return None
 
     async def _answer_questions(self, tool_input: dict[str, Any]) -> PermissionResult:
         questions = [item for item in tool_input.get("questions") or [] if isinstance(item, dict)]

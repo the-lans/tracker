@@ -42,7 +42,9 @@ _RELATIVE_SEGMENTS = frozenset({".", ".."})
 
 @dataclass(frozen=True, slots=True)
 class BackupConfig:
-    """Расшифрованные настройки для бэкапа и проверки; секреты — только в памяти."""
+    """
+    Расшифрованные настройки для бэкапа и проверки; секреты — только в памяти.
+    """
 
     enabled: bool
     endpoint: str | None
@@ -70,7 +72,9 @@ class BackupConfig:
 
 @dataclass(frozen=True, slots=True)
 class BackupSettingsUpdate:
-    """Новые значения из формы; `None` у секрета — оставить прежний."""
+    """
+    Новые значения из формы; `None` у секрета — оставить прежний.
+    """
 
     enabled: bool
     endpoint: str | None
@@ -130,7 +134,9 @@ def _validated(value: str | None, pattern: re.Pattern[str], message: str) -> str
 
 
 def normalize_folder(folder: str) -> str:
-    """Префикс ключей без ведущего и конечного `/`; `..` и пустые сегменты запрещены."""
+    """
+    Префикс ключей без ведущего и конечного `/`; `..` и пустые сегменты запрещены.
+    """
     value = folder.strip().strip("/")
     segments = value.split("/")
     if (

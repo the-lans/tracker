@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import uuid
 from dataclasses import dataclass, field
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from app_logging.config import get_logger
 from db.queries.knowledge import protect_collection
+from services.backup import stream_format
 from services.backup.archive import ArchiveOptions, SkippedFile, archive_directory
 from services.backup.components import COMPONENTS, ENV_FILE_RELATIVE, Component
 from services.backup.dump import DumpCommandFactory, dump_database
@@ -94,11 +96,21 @@ def bundle_name(started_at: datetime) -> str:
 
 
 def restore_script() -> str:
-    return (_TEMPLATES_DIR / RESTORE_SCRIPT_NAME).read_text()
+    helper = Path(stream_format.__file__).read_text()
+    commit = tracker_commit()
+    installer_ref = commit if re.fullmatch("[0-9a-f]{40}", commit) else "main"
+    return (
+        (_TEMPLATES_DIR / RESTORE_SCRIPT_NAME)
+        .read_text()
+        .replace("@STREAM_HELPER@", helper)
+        .replace("@INSTALLER_REF@", installer_ref)
+    )
 
 
 def restore_guide(config: BackupConfig) -> str:
-    """Инструкция с адресом хранилища; ключи и пароль в неё не попадают."""
+    """
+    Инструкция с адресом хранилища; ключи и пароль в неё не попадают.
+    """
     text = (_TEMPLATES_DIR / RESTORE_GUIDE_NAME).read_text()
     for placeholder, value in (
         ("@ENDPOINT@", config.endpoint or ""),
@@ -149,9 +161,9 @@ def _file_entry(path: Path) -> dict[str, Any]:
 
 
 async def _archive_components(
+    *,
     sources: BundleSources,
     directory: Path,
-    *,
     options: ArchiveOptions,
     expired_paths: dict[str, list[str]] | None = None,
     archive_cutoff: float | None = None,
@@ -242,11 +254,11 @@ async def build_bundle(
     async with engine.begin() as protection:
         await protect_collection(protection)
         dump = await dump_database(
-            engine, dump_path, command_factory=dump_command, as_of=request.started_at
+            engine=engine, target=dump_path, command_factory=dump_command, as_of=request.started_at
         )
         components, skipped = await _archive_components(
-            request.sources,
-            directory,
+            sources=request.sources,
+            directory=directory,
             options=request.archive_options,
             expired_paths=dump.retention.paths,
             retention=dump.retention,
@@ -271,7 +283,7 @@ async def build_bundle(
     (directory / RESTORE_GUIDE_NAME).write_text(restore_guide(request.config))
     manifest: dict[str, Any] = {
         "format_version": MANIFEST_FORMAT_VERSION,
-        "selection_policy": "essential-data-v2",
+        "selection_policy": "essential-data-v3",
         "retention": {**dump.retention.manifest(), "filtered_rows": dump.filtered_rows},
         "created_at": request.started_at.isoformat(),
         "tracker_commit": tracker_commit(),

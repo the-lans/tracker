@@ -1,6 +1,6 @@
 """
 Репозитории задачи после её создания (раздел 3.2 ТЗ): добавление в любом
-незавершённом статусе, удаление только несклонированной привязки, пока
+незавершённом статусе, удаление привязки с сохранением файлов, пока
 сессией задачи никто не владеет.
 """
 
@@ -175,16 +175,18 @@ class TestRemoveRepository:
         return int(await db_session.scalar(stmt) or 0)
 
     @pytest.mark.parametrize("status", [TaskStatus.NEW, TaskStatus.READY, TaskStatus.FAILED])
-    async def test_not_cloned_removed(
+    @pytest.mark.parametrize("cloned", [False, True])
+    async def test_binding_removed(
         self,
         authed_client: AsyncClient,
         db_session: AsyncSession,
         current_user: User,
         status: TaskStatus,
+        cloned: bool,
     ) -> None:
         task = await make_task(db_session, created_by=current_user.id, status=status)
         attached = await _attach(
-            db_session, task=task, repository=await make_repository(db_session)
+            db_session, task=task, repository=await make_repository(db_session), cloned=cloned
         )
 
         response = await authed_client.delete(f"/tasks/{task.id}/repositories/{attached.id}")
@@ -195,13 +197,12 @@ class TestRemoveRepository:
     @pytest.mark.parametrize(
         ("status", "cloned", "chat_active"),
         [
-            (TaskStatus.NEW, True, False),
-            (TaskStatus.IN_PROGRESS, False, False),
+            (TaskStatus.IN_PROGRESS, True, False),
             (TaskStatus.PAUSED, False, False),
             (TaskStatus.REFINING, False, True),
         ],
     )
-    async def test_rejected_while_cloned_or_owned(
+    async def test_rejected_while_owned(
         self,
         authed_client: AsyncClient,
         db_session: AsyncSession,
@@ -243,17 +244,22 @@ class TestRemoveRepository:
 
 
 class TestUpdateBaseBranch:
-    @pytest.mark.parametrize("status", [TaskStatus.NEW, TaskStatus.REFINING, TaskStatus.DEFINED])
-    async def test_updates_before_start(
+    @pytest.mark.parametrize(
+        "status",
+        [status for status in TaskStatus if status not in {TaskStatus.DONE, TaskStatus.ARCHIVED}],
+    )
+    @pytest.mark.parametrize("cloned", [False, True])
+    async def test_updates_mutable_task(
         self,
         authed_client: AsyncClient,
         db_session: AsyncSession,
         current_user: User,
         status: TaskStatus,
+        cloned: bool,
     ) -> None:
         task = await make_task(db_session, created_by=current_user.id, status=status)
         attached = await _attach(
-            db_session, task=task, repository=await make_repository(db_session)
+            db_session, task=task, repository=await make_repository(db_session), cloned=cloned
         )
         original_work_branch = attached.branch_name
         result = await authed_client.patch(
@@ -264,17 +270,17 @@ class TestUpdateBaseBranch:
         await db_session.refresh(attached)
         assert attached.base_branch == "release/1.2"
         assert attached.branch_name == original_work_branch
+        from services.task_status import PRE_LAUNCH_STATUSES
+
+        requested = cloned or status not in PRE_LAUNCH_STATUSES
+        assert (attached.rebase_requested_at is not None) == requested
+        assert (result.json()["rebase_requested_at"] is not None) == requested
 
     @pytest.mark.parametrize(
         ("status", "cloned", "chat_active"),
         [
-            (TaskStatus.NEW, True, False),
-            (TaskStatus.REFINING, False, True),
-            (TaskStatus.QUEUED, False, False),
-            (TaskStatus.IN_PROGRESS, False, False),
-            (TaskStatus.PAUSED, False, False),
-            (TaskStatus.FAILED, False, False),
-            (TaskStatus.DONE, False, False),
+            (TaskStatus.DONE, True, False),
+            (TaskStatus.ARCHIVED, True, False),
         ],
     )
     async def test_locked_after_start(

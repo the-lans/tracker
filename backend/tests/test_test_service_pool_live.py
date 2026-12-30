@@ -70,6 +70,8 @@ def reserve_live_subnets(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
     reserved: list[ipaddress.IPv4Network] = []
     original_docker = docker
+    original_command = test_runs.docker_command
+    original_environment_docker = env.docker
     original_isolated_config = test_runs.isolated_config
 
     def next_subnet() -> ipaddress.IPv4Network:
@@ -104,7 +106,19 @@ def reserve_live_subnets(monkeypatch: pytest.MonkeyPatch) -> None:
             network["internal"] = True
         return config
 
+    async def command(*args: str) -> str:
+        if args[:2] == ("network", "create"):
+            args = (*args[:2], "--subnet", str(next_subnet()), *args[2:])
+        return await original_command(*args)
+
+    def environment_docker(*args: str, required: bool = True) -> str:
+        if args[:2] == ("network", "create"):
+            args = (*args[:2], "--subnet", str(next_subnet()), *args[2:])
+        return original_environment_docker(*args, required=required)
+
     monkeypatch.setitem(globals(), "docker", run)
+    monkeypatch.setattr(test_runs, "docker_command", command)
+    monkeypatch.setattr(env, "docker", environment_docker)
     monkeypatch.setattr(test_runs, "isolated_config", isolated_config)
 
 

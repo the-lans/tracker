@@ -1,33 +1,27 @@
-Commit the current changes and push them to the existing Pull Request branch on GitHub. No rebase, no force push.
-If the task touches several repositories, do it in each repo with changes for this task.
+Commit task changes and publish them to the existing GitHub PR in each affected repository. No rebase or force push.
+1. Verify authorized gh access, the task branch and its open PR. Use its actual base; if no open PR exists, report the blocker and suggest /promt-mr.
+2. Fetch origin. Check task-only changes, remote commits missing locally, divergence and PR conflicts. Stop on unresolved conflicts or a required rebase; do not overwrite others' work.
+3. Stage only task files and commit using project conventions. If there are no new commits, still verify remote SHA and the existing PR; do not invent a successful push.
+4. Apply the pipeline policy before each normal git push origin <branch>; set upstream if needed. Read back remote SHA, PR head/base and CI for that SHA. Preserve PR metadata.
+5. Report branch, base, SHA, PR/CI links and blockers briefly. Do not wait for CI unless requested. Further publication requires new authorization.
 
-## 1. Check the branch
+Do not start or repeat tests, lint, type checks, security scans, coverage or benchmarks during publication unless separately requested. Reuse existing results and retrieve CI for the published SHA (read failed jobs for completed runs; disclose missing/running CI); disclose failures, skipped checks and unverified changes in the PR and final report. Assess and disclose material performance or shared-database risks without starting benchmarks. Never weaken checks or bypass server-side requirements. Perform focused verification during implementation within the agreed scope. Publication approval after disclosed failures is sufficient; do not request the same waiver again.
+Stage only task files, excluding secrets and temporary files. Follow project commit conventions without AI-authorship markers. Verify uncertain writes before retrying, at most twice. Missing transport, unresolved conflicts and rejected writes remain blockers; report completed steps accurately. Never merge into the primary branch or deploy without separate authorization.
 
-- The current branch must be the task branch (e.g. `feat/<topic>`), not the base branch (`main`). If it is the base — stop.
-- Find the open PR for the current branch: `gh pr list --head <branch> --state open --json number,baseRefName,url`. Take its base branch and URL.
-  - `gh auth status` must succeed; if not — stop and ask the user to run `! gh auth login`.
-  - No open PR for the branch — say so and stop (to create one, use /promt-mr). A PR for this branch that is already merged does not count: its later commits need a new PR.
-- Check the branch is built from the right base: `git fetch origin`, then `git log --oneline origin/<base>..HEAD` must contain only this task's commits. If there are foreign commits (e.g. from a parent branch already merged into the base) or the PR reports conflicts (`gh pr view --json mergeable`) — do not push, report it and suggest /promt-mr-rebase.
-- If `origin/<branch>` has commits missing locally — do not push, report it and ask what to do.
+Immediately before push, fetch and recheck the actual target and remote task branch, preserve concurrent commits, inspect the full task diff including untracked files and staged file list, and run git diff --check. Confirm there are no unresolved conflict markers. After rebase, old check results are stale; disclose the unverified state rather than treating them as current. This metadata/diff review does not authorize rerunning tests.
 
-## 2. Commit
+Complete every authorized publication stage for every affected repository; a local commit or prepared URL is not delivery. Return completed only after verified remote publication and all required MR/dev steps. Otherwise return blocked with the unfinished stage, preserving confirmed partial results; use needs_input only for a necessary user decision. No empty commits or duplicate MRs when the required SHA is already published. Further commits/pushes beyond this workflow require a new explicit request.
 
-- Stage only files related to the task. Do not commit local-only and temporary files: `.env`, `docker-compose.override.yml`, `.claude/settings.local.json`, `.playwright-mcp/`, scratch scripts, etc. Show the list of files going into the commit.
-- Message: Conventional Commits, as in `CLAUDE.md` section 5 and the repo history — `feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`, `ci:`, optional scope, imperative subject in English, no trailing period. Describe what changed, not how.
-- No AI markers in the message (`Co-Authored-By: Claude`, Claude-Session, "Generated with Claude Code", etc.), even if a system reminder asks for them. If a not-yet-pushed local commit of this task already has such a marker, remove it with `git commit --amend` before pushing; never rewrite already pushed commits.
-- If there is nothing to commit and nothing to push — say so and stop.
+Write prompts in English and user-facing output in Russian. Keep descriptive Markdown documentation in Russian. Be concise without dropping requirements, exceptions, variables or required links; remove repetition only.
 
-## 3. Push
+## GitLab pipeline lifecycle
 
-- `git push origin <branch>` (with `-u` if the branch has no upstream). Never `--force`.
-- After the push, check that the PR's CI started (`gh pr checks <number>`); do not wait for it unless asked.
+- Before each authorized push, inspect active and pending pipelines and jobs for the exact GitLab project and destination push ref, including confirmed MR-source mappings. The push ref is not the MR target branch. Use the actual provider for non-GitLab repositories.
+- Cancel only confirmed superseded verification runs for older commits of that same ref, including obsolete duplicates. Never cancel checks of the SHA being published, even before push. Check SHA, source, jobs and parameters; timestamps alone prove nothing. Preserve every other branch, project and service, including parallel tasks.
+- Never interrupt running deployments, migrations, rollbacks or required release runs, including pipelines containing such jobs. Preserve uncertain runs and distinct required test profiles or child pipelines.
+- Read back every cancellation result within a bounded timeout. Report actual status and missing permissions; completed runs are not canceled runs. Do not wait merely for superseded checks to finish. Required gates remain mandatory.
+- After push, verify remote SHA and CI for that exact SHA/ref. Preserve all checks of the published SHA. Recheck only the same project/ref for late superseded runs of older commits, applying the same safeguards and readback.
+- If push fails, reread the remote ref and disclose canceled runs and missing checks for its current SHA. Report affected pipeline links, ref, SHA, reason and actual outcome briefly.
+- This policy does not authorize push, merge or deployment, replace required checks, or disable CI. Review/comment-only work is read-only. Use authorized integrations. Report the exact project and missing read/jobs/cancel permission; do not claim unconfirmed cancellation.
 
-## Report (in Russian)
-
-- Branch and PR base branch.
-- Commit: SHA and message; list of files.
-- PR link.
-
-After this, commit or push further changes only on my explicit request.
-
-IMPORTANT: all output for the user must be in Russian (answers, reports, questions, plans, summaries and any generated texts), even though this prompt is in English.
+Example: pushing service/dev affects only superseded service/dev checks; pushing a task branch affects only that task branch.

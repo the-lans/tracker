@@ -31,6 +31,23 @@ describe("TaskHeader", () => {
     ).toBeInTheDocument();
   });
 
+  test.for([
+    { status: TaskStatus.PLAN_REVIEW, label: "Ждёт принятия плана" },
+    { status: TaskStatus.AWAITING_INPUT, label: "Ждёт ответа" },
+  ])("ожидание пользователя: $label", ({ status, label }) => {
+    const task = makeTask({ status: TaskStatus.IN_PROGRESS });
+    const { rerender } = renderWithProviders(<TaskHeader task={task} />);
+    expect(screen.getByText("В работе")).toBeInTheDocument();
+
+    rerender(<TaskHeader task={{ ...task, status }} />);
+    expect(screen.getByText(label)).toBeInTheDocument();
+    expect(screen.queryByText("В работе")).not.toBeInTheDocument();
+
+    rerender(<TaskHeader task={task} />);
+    expect(screen.getByText("В работе")).toBeInTheDocument();
+    expect(screen.queryByText(label)).not.toBeInTheDocument();
+  });
+
   test("мост недоступен — ни надписи про claude.ai/code, ни кнопки переподключения", () => {
     renderHeader({
       status: TaskStatus.IN_PROGRESS,

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -67,6 +68,7 @@ async def _build_metadata(
     build: dict[str, Any],
     directory: Path,
     docker: DockerCommand,
+    builder: str = "default",
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     context = Path(build["context"])
     if "dockerfile_inline" in build:
@@ -74,7 +76,7 @@ async def _build_metadata(
         dockerfile.write_text(build["dockerfile_inline"])
     else:
         dockerfile = context / build.get("dockerfile", "Dockerfile")
-    command = ["buildx", "build", "--builder", "default", "--file", str(dockerfile)]
+    command = ["buildx", "build", "--builder", builder, "--file", str(dockerfile)]
     supplied = {
         key: str(value) for key, value in build.get("args", {}).items() if value is not None
     }
@@ -147,6 +149,11 @@ async def _export_local_image(
         [
             "skopeo",
             "copy",
+            *(
+                ["--src-daemon-host", os.environ["DOCKER_HOST"]]
+                if os.environ.get("DOCKER_HOST")
+                else []
+            ),
             "--format",
             "oci",
             f"docker-daemon:{image_id}",
@@ -165,6 +172,8 @@ async def prepare_local_base_images(
     directory: Path,
     docker: DockerCommand,
     copy: CopyCommand,
+    *,
+    builder: str = "default",
 ) -> None:
     """
     Docker разбирает Dockerfile; Skopeo сохраняет только используемые локальные образы в OCI.
@@ -174,7 +183,7 @@ async def prepare_local_base_images(
         build = service.get("build")
         if not build or build.get("pull"):
             continue
-        bases, arguments = await _build_metadata(build, directory, docker)
+        bases, arguments = await _build_metadata(build, directory, docker, builder)
         if any(
             _AUTOMATIC_ARGUMENT.search(item.get(field, ""))
             for item in bases

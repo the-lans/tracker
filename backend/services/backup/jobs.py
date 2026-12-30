@@ -58,8 +58,8 @@ async def backup_job(db_session: AsyncSession, *, now: datetime) -> None:
     )
     async with redis_connection() as redis_client:
         await run_backup(
-            db_session,
-            redis_client,
+            db_session=db_session,
+            redis_client=redis_client,
             config=config,
             storage=S3Storage.from_config(config),
             environment=environment,

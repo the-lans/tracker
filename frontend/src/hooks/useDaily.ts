@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { useInvalidatingMutation } from "@/hooks/useInvalidatingMutation";
 import { api } from "@/lib/apiClient";
 import type {
@@ -79,10 +79,17 @@ export function useDeleteDailyEvent() {
   return useInvalidatingMutation((eventId: string) => api.delete(`/daily/events/${eventId}`), [dailyKeys.all]);
 }
 
-export function useDailyPlans() {
-  return useQuery({
-    queryKey: dailyKeys.plans,
-    queryFn: () => api.get<DailyPlan[]>("/daily/plans"),
+export function useDailyPlans(pageSize: number) {
+  return useInfiniteQuery({
+    queryKey: [...dailyKeys.plans, pageSize],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) => api.get<DailyPlan[]>("/daily/plans", {
+      limit: pageSize + 1,
+      before: pageParam,
+    }),
+    getNextPageParam: (lastPage) =>
+      lastPage.length > pageSize ? lastPage[pageSize - 1].day : undefined,
+    select: (data) => data.pages.flatMap((page) => page.slice(0, pageSize)),
   });
 }
 

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -30,9 +31,11 @@ from services.chat_retention import (
     expired_event_conditions,
     retention_days,
 )
+from services.ci_log_files import log_relative
 from services.log_rotation import LOG_ARCHIVE_RETENTION_DAYS
 from services.slack_event_queue import SlackEventStatus
 from services.task_codes import validate_task_code
+from services.test_log_retention import expired_task_conditions
 from services.test_run_results import ACTIVE_RUN_STATUSES
 
 SETTING_NAMES = (
@@ -41,6 +44,7 @@ SETTING_NAMES = (
     "chat_history_retention_days",
     "session_temp_retention_hours",
     "app_logs_retention_days",
+    "test_logs_retention_hours",
     "chat_hidden_direct_retention_days",
     "chat_hidden_thread_retention_days",
 )
@@ -89,6 +93,7 @@ class RetentionPlan:
             "settings": self.settings,
             "expired_paths": self.paths,
             "expired_rows": {table: len(ids) for table, ids in self.row_ids.items()},
+            "redacted_rows": {table: len(rows) for table, rows in self.redactions.items()},
             "file_cutoffs": self.file_cutoffs,
         }
 
@@ -107,6 +112,7 @@ async def load_retention(connection: AsyncConnection, now: datetime) -> Retentio
     plan = RetentionPlan(now=now, settings=values)
     await _tasks(connection, plan)
     await _chats(connection, plan)
+    await _test_logs(connection, plan)
     if days := values["chat_history_retention_days"]:
         plan.row_ids["slack_events"] = set(
             await connection.scalars(
@@ -164,7 +170,6 @@ async def _tasks(connection: AsyncConnection, plan: RetentionPlan) -> None:
             continue
         code = validate_task_code(row["code"])
         archived = row["status"] == TaskStatus.ARCHIVED
-        finished = row["status"] in (TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.ARCHIVED)
         if archived and expired(
             row["archived_at"], plan.settings["task_session_retention_days"], plan.now
         ):
@@ -181,15 +186,8 @@ async def _tasks(connection: AsyncConnection, plan: RetentionPlan) -> None:
                     )
                 )
             )
-        if finished and expired(row["finished_at"], row["cleanup_repos_after_days"], plan.now):
-            plan.omit("task_repos", code)
-            plan.statements.append(
-                sql(
-                    sa.update(Task)
-                    .where(Task.id == row["id"])
-                    .values(repo_cleaned_at=plan.now, updated_at=Task.updated_at)
-                )
-            )
+        # Срок сам по себе не доказывает публикацию работы. Репозитории исключает
+        # физическая безопасная очистка; оставшиеся локальные данные входят в копию.
         if archived and expired(row["finished_at"], row["artifacts_retention_days"], plan.now):
             plan.omit("user_files", code)
             plan.statements.append(
@@ -433,3 +431,48 @@ async def _trim_hidden(
             )
         )
     return old
+
+
+async def _test_logs(connection: AsyncConnection, plan: RetentionPlan) -> None:
+    hours = plan.settings["test_logs_retention_hours"]
+    if hours == 0:
+        return
+    cutoff = plan.now - timedelta(hours=hours)
+    rows = (
+        await connection.execute(
+            sa.select(
+                TestRun.id,
+                Task.code,
+                TestRun.attempts,
+            )
+            .join(Task, Task.id == TestRun.task_id)
+            .where(
+                *expired_task_conditions(cutoff),
+                TestRun.finished_at < cutoff,
+                TestRun.status.in_(
+                    ("passed", "failed", "cancelled", "timed_out", "ci_error", "check_error")
+                ),
+                TestRun.cleanup_status == "done",
+                TestRun.logs_cleaned_at.is_(None),
+            )
+        )
+    ).mappings()
+    for row in rows:
+        attempts = [dict(attempt, log_artifact=None) for attempt in (row["attempts"] or [])]
+        plan.redactions.setdefault("test_runs", []).append(
+            Redaction(
+                "id",
+                str(row["id"]),
+                {
+                    "logs": "",
+                    "log_artifact": None,
+                    "logs_cleaned_at": plan.now.isoformat(),
+                    "attempts": json.dumps(attempts),
+                },
+            )
+        )
+        for number in range(1, len(attempts) + 2):
+            plan.omit(
+                "user_files",
+                validate_task_code(row["code"]) + "/" + log_relative(row["id"], number),
+            )

@@ -37,6 +37,7 @@ MIN_BACKUP_RETENTION_COUNT = 1
 MAX_BACKUP_RETENTION_COUNT = 365
 # Раздел 17.2: сколько дней хранится журнал `app_logs`; 0 — бессрочно.
 DEFAULT_APP_LOGS_RETENTION_DAYS = 30
+DEFAULT_TEST_LOGS_RETENTION_HOURS = 48
 # Раздел 19.7: недельный расход аккаунта, с которого задача уходит на другой аккаунт.
 DEFAULT_LLM_WEEK_THRESHOLD_PCT = 98
 # Раздел 19.7: меньше стольких символов в промтах и ответах сессии сжимать контекст незачем.
@@ -100,6 +101,10 @@ class SystemSettings(Base):
     )
 
     __table_args__ = (
+        sa.CheckConstraint(
+            "test_logs_retention_hours BETWEEN 0 AND 8760",
+            name="ck_test_logs_retention_hours",
+        ),
         sa.CheckConstraint(
             "disk_build_reserve_gib BETWEEN 1 AND 1024", name="ck_disk_build_reserve_gib"
         ),
@@ -249,6 +254,9 @@ class SystemSettings(Base):
         server_default=str(DEFAULT_BACKUP_RETENTION_COUNT),
     )
     backup_passphrase_encrypted: Mapped[str | None] = mapped_column(sa.Text)
+    test_logs_retention_hours: Mapped[int] = mapped_column(
+        sa.Integer, default=DEFAULT_TEST_LOGS_RETENTION_HOURS, server_default="48"
+    )
     app_logs_retention_days: Mapped[int] = mapped_column(
         sa.Integer,
         default=DEFAULT_APP_LOGS_RETENTION_DAYS,

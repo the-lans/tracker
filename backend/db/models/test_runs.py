@@ -43,6 +43,7 @@ class TestRun(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     resource_usage: Mapped[JsonValue | None] = mapped_column(JSONB)
     execution_result: Mapped[JsonValue | None] = mapped_column(JSONB(none_as_null=True))
     logs: Mapped[str] = mapped_column(sa.Text, default="")
+    logs_cleaned_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(sa.Text)
     log_artifact: Mapped[str | None] = mapped_column(sa.Text)
     summary: Mapped[str | None] = mapped_column(sa.Text)

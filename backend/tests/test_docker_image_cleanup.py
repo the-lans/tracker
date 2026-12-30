@@ -483,6 +483,42 @@ class TestConfiguredProtection:
         clone.assert_not_awaited()
         render.assert_not_awaited()
 
+    async def test_active_session_snapshot_is_not_compose(
+        self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import uuid
+
+        from db.models.test_runs import TestRun
+        from tests.factories import make_task
+
+        task = await make_task(db_session)
+        repo = Repository(
+            name="session-active",
+            git_url="https://git.example.com/repo.git",
+            test_profile={"local_runner": "session", "commands": {"unit": "true"}},
+        )
+        db_session.add(repo)
+        await db_session.flush()
+        run = TestRun(
+            task_id=task.id,
+            repository_id=repo.id,
+            idempotency_key=uuid.uuid4(),
+            check="unit",
+            source="manual",
+            profile=repo.test_profile,
+            repository_name=repo.name,
+            status="running",
+        )
+        db_session.add(run)
+        await db_session.flush()
+        directory = tmp_path / "run"
+        (directory / "source").mkdir(parents=True)
+        monkeypatch.setattr(protection, "run_directory", lambda *args: directory)
+        render = AsyncMock(side_effect=AssertionError("session is not Compose"))
+        monkeypatch.setattr(protection, "render_snapshot_images", render)
+        await protection.protected_references(db_session)
+        render.assert_not_awaited()
+
     async def test_invalid_compose(
         self,
         db_session: AsyncSession,

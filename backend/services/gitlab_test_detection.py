@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,6 @@ from services.gitlab_test_contract import GitlabChecks
 from services.task_artifacts import resolve_inside
 
 MAX_CI_FILE_BYTES = 64 * 1024
-TEMPLATE_PROJECT = "riorise/infrastructure/ci-templates"
 SUPPORTED_VERSIONS = {"v1.7.0": "test-only-v1.7.0"}
 NORMAL_RULE = (
     '($TEST_ONLY == null || $TEST_ONLY == "" || $TEST_ONLY == "0") '
@@ -101,6 +101,9 @@ def detect_test_only_contract(root: Path) -> DetectedGitlabContract | None:
 def contract_from_documents(
     router: list[Any] | None, documents: list[Any] | None, scripts: dict[str, bool]
 ) -> DetectedGitlabContract | None:
+    template_project = os.environ.get("TRACKER_GITLAB_TEMPLATE_PROJECT", "").strip()
+    if not template_project:
+        return None
     if not _root_routes_test_only(router):
         return None
     if not documents or len(documents) != 1 or not isinstance(documents[0], dict):
@@ -114,7 +117,7 @@ def contract_from_documents(
     template = includes[0]
     if not isinstance(template, dict) or set(template) != {"project", "ref", "file"}:
         return None
-    if template["project"] != TEMPLATE_PROJECT or template["file"] != "/test-only.yml":
+    if template["project"] != template_project or template["file"] != "/test-only.yml":
         return None
     ref = template["ref"]
     if not isinstance(ref, str) or ref not in SUPPORTED_VERSIONS:

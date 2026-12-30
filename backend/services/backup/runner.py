@@ -1,8 +1,8 @@
 """
 Ежедневный бэкап в S3 (`backup_to_s3`, раздел 20.4 ТЗ).
 
-Порядок: блокировка → проверка свободного места → каталог копии (дамп,
-архивы volume, `.env`, manifest) → шифрование → загрузка → проверка
+Порядок: блокировка → проверка свободного места → дамп БД и метаданные →
+потоковая упаковка volume, сжатие и шифрование → загрузка → проверка
 загруженного объекта (размер и SHA-256) → инструкция и скрипт
 восстановления рядом в папке → удаление копий сверх `retention_count`.
 Старые копии удаляются только после того, как новая загружена и проверена:
@@ -23,20 +23,19 @@ import sqlalchemy as sa
 
 from app_logging.app_logs import write_app_log
 from app_logging.config import get_logger
+from db.models.backups import BackupRun
 from db.models.enums import AppLogLevel, BackupRunKind, BackupRunStatus
-from services.backup.archive import ArchiveOptions
+from services.backup.archive import _SPOOL_MAX_BYTES, ArchiveOptions
 from services.backup.bundle import (
     RESTORE_GUIDE_NAME,
     RESTORE_SCRIPT_NAME,
     BundleRequest,
     BundleSources,
-    build_bundle,
     bundle_name,
     restore_guide,
     restore_script,
 )
 from services.backup.components import COMPONENTS
-from services.backup.crypto_gpg import encrypt_directory
 from services.backup.dump import DumpCommandFactory
 from services.backup.files import sha256_file, tree_size
 from services.backup.retention import load_retention
@@ -52,6 +51,7 @@ from services.backup.runs import (
 )
 from services.backup.selection import BackupSelection
 from services.backup.storage import BACKUP_SUFFIX, S3Storage
+from services.backup.stream_bundle import STREAM_BACKUP_SUFFIX, build_streamed_backup
 from services.notifications import NotificationEvent
 
 if TYPE_CHECKING:
@@ -60,14 +60,11 @@ if TYPE_CHECKING:
     from redis.asyncio import Redis
     from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-    from db.models.backups import BackupRun
     from services.backup.settings import BackupConfig
 
 logger = get_logger("backup_runner")
 
-# Архивы ≈ данные, зашифрованная копия ≈ архивы: нужно вдвое больше данных
-# и запас на временные файлы чтения.
-SPACE_FACTOR = 2.2
+# Один итоговый архив; отдельно резервируем дамп и снимок одного живого файла.
 _MEBIBYTE = 1024 * 1024
 SPACE_MARGIN_BYTES = 512 * _MEBIBYTE
 _MARKDOWN_TYPE = "text/markdown; charset=utf-8"
@@ -77,7 +74,9 @@ _APP_LOG_SOURCE = "backup.s3"
 
 @dataclass(frozen=True, slots=True)
 class BackupEnvironment:
-    """Где брать данные и где собирать копию; в тестах — свои пути и команда дампа."""
+    """
+    Где брать данные и где собирать копию; в тестах — свои пути и команда дампа.
+    """
 
     staging: Path
     sources: BundleSources
@@ -85,10 +84,13 @@ class BackupEnvironment:
     dump_command: DumpCommandFactory
     archive_options: ArchiveOptions
     lock_wait_seconds: float = BACKUP_LOCK_WAIT_SECONDS
+    max_duration_seconds: float = 2 * 60 * 60
 
 
 def clear_staging(staging: Path) -> None:
-    """Остатки прерванного запуска: под блокировкой staging никто больше не трогает."""
+    """
+    Остатки прерванного запуска: под блокировкой staging никто больше не трогает.
+    """
     staging.mkdir(parents=True, exist_ok=True)
     for child in staging.iterdir():
         if child.is_dir() and not child.is_symlink():
@@ -98,23 +100,27 @@ def clear_staging(staging: Path) -> None:
 
 
 def required_space(sources: BundleSources) -> int:
-    data = sum(
-        tree_size(
-            sources.component_dir(component),
-            selection=BackupSelection(
-                root=sources.component_dir(component),
-                component=component.name,
-                excludes=component.all_excludes,
-                expired_paths=tuple(sources.expired_paths.get(component.name, ())),
-                archive_cutoff=sources.archive_cutoff,
-                file_cutoffs=sources.file_cutoffs.get(component.name, {}),
-                protected_paths=tuple(sources.protected_paths.get(component.name, ())),
-            ),
-        )
-        for component in COMPONENTS
-        if sources.component_dir(component).is_dir()
+    data = max(
+        (
+            tree_size(
+                sources.component_dir(component),
+                maximum=True,
+                selection=BackupSelection(
+                    root=sources.component_dir(component),
+                    component=component.name,
+                    excludes=component.all_excludes,
+                    expired_paths=tuple(sources.expired_paths.get(component.name, ())),
+                    archive_cutoff=sources.archive_cutoff,
+                    file_cutoffs=sources.file_cutoffs.get(component.name, {}),
+                    protected_paths=tuple(sources.protected_paths.get(component.name, ())),
+                ),
+            )
+            for component in COMPONENTS
+            if sources.component_dir(component).is_dir()
+        ),
+        default=0,
     )
-    return int(data * SPACE_FACTOR) + SPACE_MARGIN_BYTES
+    return (data if data > _SPOOL_MAX_BYTES else 0) + SPACE_MARGIN_BYTES
 
 
 def ensure_space(staging: Path, required: int) -> None:
@@ -135,15 +141,19 @@ async def verify_upload(storage: S3Storage, name: str, *, size: int, sha256: str
 
 
 async def rotate(storage: S3Storage, *, keep: int, current: str) -> list[str]:
-    """Удаляет самые старые копии сверх `keep`; только что загруженную — никогда."""
+    """
+    Удаляет самые старые копии сверх `keep`; только что загруженную — никогда.
+    """
     names = [storage.name_of(stored) for stored in await storage.list_backups()]
     if current not in names:
         names.append(current)
         names.sort()
+    legacy = [name for name in names if name.endswith(BACKUP_SUFFIX)]
+    protected_legacy = legacy[-1] if legacy and current.endswith(STREAM_BACKUP_SUFFIX) else None
     excess = names[: max(len(names) - keep, 0)]
     deleted = []
     for name in excess:
-        if name == current:
+        if name == current or name == protected_legacy:
             continue
         await storage.delete(name)
         deleted.append(name)
@@ -165,7 +175,7 @@ class _Uploaded:
     manifest: dict[str, Any]
 
 
-async def _make_and_upload(
+async def _make_and_upload_streamed(
     *,
     config: BackupConfig,
     storage: S3Storage,
@@ -174,7 +184,7 @@ async def _make_and_upload(
     run_id: uuid.UUID,
 ) -> _Uploaded:
     staging = environment.staging
-    name = bundle_name(started_at) + BACKUP_SUFFIX
+    name = bundle_name(started_at) + STREAM_BACKUP_SUFFIX
     clear_staging(staging)
     # Дамп БД тоже занимает staging, хотя его нет среди файловых volume.
     async with environment.engine.connect() as connection:
@@ -182,6 +192,19 @@ async def _make_and_upload(
             sa.text("SELECT pg_database_size(current_database())")
         )
         retention = await load_retention(connection, started_at)
+    # Исторический сжатый размер — ориентир; запись дополнительно защищена резервом.
+
+    async with environment.engine.connect() as connection:
+        previous_size = await connection.scalar(
+            sa.select(BackupRun.size_bytes)
+            .where(
+                BackupRun.kind == BackupRunKind.BACKUP,
+                BackupRun.status.in_((BackupRunStatus.SUCCESS, BackupRunStatus.WARNING)),
+                BackupRun.size_bytes.is_not(None),
+            )
+            .order_by(BackupRun.started_at.desc())
+            .limit(1)
+        )
     selected_sources = replace(
         environment.sources,
         expired_paths=retention.paths,
@@ -191,10 +214,13 @@ async def _make_and_upload(
             started_at - timedelta(days=retention.settings["log_archive_retention_days"])
         ).timestamp(),
     )
-    required = await asyncio.to_thread(required_space, selected_sources)
-    ensure_space(staging, required + int((database_bytes or 0) * SPACE_FACTOR))
+    scratch = await asyncio.to_thread(required_space, selected_sources)
+    ensure_space(staging, int(previous_size or 0) + int(database_bytes or 0) + scratch)
     await storage.ensure_folder()
-    bundle = await build_bundle(
+    encrypted = staging / name
+    if not config.passphrase:
+        raise BackupError("Не задан пароль шифрования")
+    bundle = await build_streamed_backup(
         BundleRequest(
             staging=staging,
             started_at=started_at,
@@ -206,11 +232,10 @@ async def _make_and_upload(
         ),
         engine=environment.engine,
         dump_command=environment.dump_command,
+        target=encrypted.with_name(encrypted.name + ".partial"),
+        reserve_bytes=SPACE_MARGIN_BYTES,
     )
-    encrypted = staging / name
-    if not config.passphrase:
-        raise BackupError("Не задан пароль шифрования")
-    await encrypt_directory(bundle.directory, encrypted, passphrase=config.passphrase)
+    encrypted.with_name(encrypted.name + ".partial").replace(encrypted)
     shutil.rmtree(bundle.directory)
     size = encrypted.stat().st_size
     digest = await asyncio.to_thread(sha256_file, encrypted)
@@ -218,6 +243,27 @@ async def _make_and_upload(
     await verify_upload(storage, name, size=size, sha256=digest)
     await _upload_guides(storage, config)
     return _Uploaded(name=name, size=size, sha256=digest, manifest=bundle.manifest)
+
+
+async def _make_and_upload(
+    *,
+    config: BackupConfig,
+    storage: S3Storage,
+    environment: BackupEnvironment,
+    started_at: datetime,
+    run_id: uuid.UUID,
+) -> _Uploaded:
+    try:
+        async with asyncio.timeout(environment.max_duration_seconds):
+            return await _make_and_upload_streamed(
+                config=config,
+                storage=storage,
+                environment=environment,
+                started_at=started_at,
+                run_id=run_id,
+            )
+    except TimeoutError as exc:
+        raise BackupError("Создание копии превысило допустимую длительность") from exc
 
 
 _BYTES_IN_MEGABYTE = 1024 * 1024
@@ -241,15 +287,17 @@ def _details(manifest: dict[str, Any], deleted: list[str]) -> dict[str, Any]:
 
 
 async def run_backup(
+    *,
     db_session: AsyncSession,
     redis_client: Redis,
-    *,
     config: BackupConfig,
     storage: S3Storage,
     environment: BackupEnvironment,
     started_at: datetime,
 ) -> BackupRun:
-    """Снимает и загружает копию; сбой — `BackupError` и уведомление администраторам."""
+    """
+    Снимает и загружает копию; сбой — `BackupError` и уведомление администраторам.
+    """
     run = await start_run(db_session, kind=BackupRunKind.BACKUP)
     try:
         async with backup_lock(redis_client, wait_seconds=environment.lock_wait_seconds):

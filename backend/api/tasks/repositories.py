@@ -78,6 +78,8 @@ async def update_repository_branch(
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> TaskRepository:
     task = await get_task_or_404(db_session, task_id, current_user)
-    return await update_task_repository_branch(
+    attached = await update_task_repository_branch(
         db_session, task=task, task_repository_id=task_repository_id, base_branch=body.base_branch
     )
+    await publish_signal(task.id)
+    return attached

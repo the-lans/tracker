@@ -9,7 +9,9 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import shutil
 import subprocess
+import tarfile
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -47,7 +49,7 @@ if TYPE_CHECKING:
     from db.models.users import User
     from services.backup.storage import S3Storage
 
-_NAME = "tracker-backup-20261111T000000Z.tar.gpg"
+_NAME = "tracker-backup-20261111T000000Z.tar.gz.gpg"
 _KEY = f"{FOLDER}/{_NAME}"
 
 
@@ -95,8 +97,8 @@ async def backed_up(
     tmp_path: Path,
 ) -> None:
     await run_backup(
-        db_session,
-        redis_client,
+        db_session=db_session,
+        redis_client=redis_client,
         config=CONFIG,
         storage=storage,
         environment=backup_environment(tmp_path / "backup", engine),
@@ -127,6 +129,25 @@ async def _replace_copy(
 ) -> None:
     """Перешифровывает копию с изменённым содержимым и честной SHA-256 объекта."""
     bundle = decrypt_object(client.objects[_KEY].body, tmp_path / "tamper")
+    # Эти сценарии намеренно проверяют совместимость с испорченными копиями v1.
+    manifest = json.loads((bundle / MANIFEST_NAME).read_text())
+    if manifest.get("format_version") == 2:
+        for entry in manifest["components"]:
+            if not entry["present"]:
+                continue
+            archive_path = bundle / (entry["name"] + ".tar.gz")
+            with tarfile.open(archive_path, "w:gz") as archive:
+                archive.add(bundle / "volumes" / entry["name"], arcname=".")
+            entry.update(
+                file=archive_path.name,
+                size=archive_path.stat().st_size,
+                sha256=sha256_file(archive_path),
+            )
+        manifest["format_version"] = 1
+        (bundle / MANIFEST_NAME).write_text(json.dumps(manifest))
+        (bundle / "checksums.jsonl").unlink()
+        shutil.rmtree(bundle / "volumes")
+        _rewrite_sums(bundle)
     change(bundle)
     encrypted = tmp_path / "tampered.tar.gpg"
     await encrypt_directory(bundle, encrypted, passphrase=CONFIG.passphrase or "")
@@ -135,6 +156,11 @@ async def _replace_copy(
 
 
 def _rewrite_sums(bundle: Path) -> None:
+    manifest_path = bundle / MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text())
+    dump = bundle / manifest["database"]["file"]
+    manifest["database"].update(size=dump.stat().st_size, sha256=sha256_file(dump))
+    manifest_path.write_text(json.dumps(manifest))
     lines = [
         f"{sha256_file(path)}  {path.name}"
         for path in sorted(bundle.iterdir())
@@ -173,6 +199,52 @@ class TestVerify:
             "task_repos",
             "user_files",
         }
+        assert list(environment.staging.iterdir()) == []
+        assert _leftover_containers() == []
+
+    async def test_legacy_success(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        storage: S3Storage,
+        environment: VerifyEnvironment,
+        client: FakeS3Client,
+        tmp_path: Path,
+    ) -> None:
+        await _replace_copy(client, tmp_path, lambda _: None)
+        run = await _verify(db_session, redis_client, storage, environment)
+        assert run.status is BackupRunStatus.SUCCESS
+        assert list(environment.staging.iterdir()) == []
+        assert _leftover_containers() == []
+
+    async def test_interrupted_stream_retried(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        storage: S3Storage,
+        environment: VerifyEnvironment,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from services.backup.storage import StreamInterrupted
+
+        original = storage.iter_chunks
+        calls = 0
+
+        async def interrupted(key: str) -> AsyncIterator[bytes]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                async for chunk in original(key):
+                    yield chunk[:64]
+                    raise StreamInterrupted("test connection interrupted")
+            async for chunk in original(key):
+                yield chunk
+
+        monkeypatch.setattr(storage, "iter_chunks", interrupted)
+        monkeypatch.setattr(storage, "_retry_delays", (0,))
+        run = await _verify(db_session, redis_client, storage, environment)
+        assert run.status is BackupRunStatus.SUCCESS
+        assert calls == 2
         assert list(environment.staging.iterdir()) == []
         assert _leftover_containers() == []
 

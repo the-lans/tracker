@@ -20,6 +20,8 @@ from services.test_resources import MIB, limit_test_services, memory_bytes
 from services.test_resources import TestResourceBudget as Budget
 from services.test_run_metrics import RunResources, TestRunMonitor
 
+pytestmark = pytest.mark.usefixtures("repos_root")
+
 
 class TestResourceBudget:
     @pytest.mark.parametrize("count", [1, 2, 4])

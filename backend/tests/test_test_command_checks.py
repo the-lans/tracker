@@ -401,7 +401,7 @@ class TestCommandChecks:
             prompt_texts={"system.tests": "Старое правило: запусти pytest через Bash"},
         )
         text = str(options.system_prompt)
-        assert "run_command" in text and "Отсутствие профиля" in text
+        assert "run_command" in text and "A missing profile" in text
         assert text.index("run_command") > text.index("Старое правило")
 
     def test_ci_executor_does_not_get_orchestrator_instructions(

@@ -194,6 +194,8 @@ export function makeUser(overrides: Partial<User> = {}): User {
   return {
     id: "u1",
     email: "anna@example.com",
+    git_user_name: null,
+    git_user_email: null,
     os_username: "anna",
     role: UserRole.USER,
     is_active: true,
@@ -285,6 +287,7 @@ export function makeTaskRepository(overrides: Partial<TaskRepository> = {}): Tas
     base_branch: "master",
     pushed_at: null,
     merge_status: MergeStatus.NOT_PUSHED,
+    rebase_requested_at: null,
     cloned_at: CREATED_AT,
     ...overrides,
   };
@@ -344,6 +347,7 @@ export function makeSystemSettings(overrides: Partial<SystemSettings> = {}): Sys
     night_window_end: "07:00:00",
     agent_activity_limit_mb: 512,
     app_logs_retention_days: 30,
+    test_logs_retention_hours: 48,
     chat_direct_history_days: 15,
     chat_hidden_direct_retention_days: 15,
     chat_hidden_thread_retention_days: 30,

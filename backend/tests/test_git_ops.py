@@ -150,9 +150,11 @@ async def test_rebase_onto_base_branch_succeeds_without_conflict(tmp_path: Path)
     assert (target_dir / "unrelated_file.txt").exists()
 
 
+@pytest.mark.parametrize("custom", [False, True])
 async def test_rebase_rewrites_commits_without_global_git_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    custom: bool,
 ) -> None:
     # Как в контейнере воркера: глобального git-конфига нет, угадывать
     # идентичность по имени хоста git не должен (macOS делает это молча).
@@ -168,6 +170,9 @@ async def test_rebase_rewrites_commits_without_global_git_identity(
     run("git", "add", "task_file.txt", cwd=target_dir)
     run("git", *GIT_AUTHOR_ARGS, "commit", "-m", "правка в задаче", cwd=target_dir)
 
+    if custom:
+        run("git", "config", "--local", "user.name", "Test Developer", cwd=target_dir)
+        run("git", "config", "--local", "user.email", "developer@example.com", cwd=target_dir)
     updater_dir = tmp_path / "updater"
     run("git", "clone", str(origin), str(updater_dir), cwd=tmp_path)
     (updater_dir / "unrelated_file.txt").write_text("не конфликтует\n")
@@ -183,7 +188,8 @@ async def test_rebase_rewrites_commits_without_global_git_identity(
 
     assert (target_dir / "unrelated_file.txt").exists()
     identities = run("git", "log", "-1", "--format=%ae %ce", cwd=target_dir).split()
-    assert identities == ["test@example.com", "tracker@localhost"]
+    expected_committer = "developer@example.com" if custom else "tracker@localhost"
+    assert identities == ["test@example.com", expected_committer]
 
 
 async def test_rebase_onto_base_branch_raises_and_aborts_on_conflict(tmp_path: Path) -> None:
@@ -355,6 +361,8 @@ class TestUntrustedWorkingCopy:
         run("git", "config", "remote.origin.url", str(tmp_path / "elsewhere.git"), cwd=target_dir)
         run("git", "config", "filter.evil.smudge", "touch /tmp/never", cwd=target_dir)
         run("git", "config", "gpg.program", "touch", cwd=target_dir)
+        run("git", "config", "user.name", "Test Developer", cwd=target_dir)
+        run("git", "config", "user.email", "developer@example.com", cwd=target_dir)
 
         await rebase_onto_base_branch(
             repository=repository,
@@ -364,6 +372,8 @@ class TestUntrustedWorkingCopy:
 
         config = run("git", "config", "--local", "--list", cwd=target_dir)
         assert f"remote.origin.url={repository.git_url}" in config
+        assert "user.name=Test Developer" in config
+        assert "user.email=developer@example.com" in config
         assert "core.repositoryformatversion=0" in config
         assert "filter.evil" not in config
         assert "gpg.program" not in config

@@ -8,7 +8,7 @@ export const DISK_FIELDS = [
   ["disk_emergency_gib", "Аварийный остаток, ГиБ", 2, 1, 1024],
   ["disk_recovery_gib", "Возобновление сборок: свободно не меньше, ГиБ", 10, 1, 1024],
   ["disk_cleanup_interval_hours", "Интервал очистки, ч", 1, 1, 168],
-  ["disk_build_cache_max_gib", "Целевой остаток кэша Docker, ГиБ", 2, 1, 1024],
+  ["disk_build_cache_max_gib", "Целевой остаток каждого кеша сборок, ГиБ", 2, 1, 1024],
   ["disk_stopped_container_hours", "Хранение остановленных временных контейнеров, ч", 24, 1, 8760],
   ["session_temp_retention_hours", "Хранение временных файлов неактивных сессий, ч", 24, 1, 8760],
   ["task_session_retention_days", "Хранение сессий задач после архивирования, дней", 180, 0, 3650],

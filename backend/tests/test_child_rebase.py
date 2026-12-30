@@ -18,6 +18,12 @@ from db.models.enums import MergeStatus, RepositoryRole, TaskStatus
 from db.models.repositories import Repository
 from db.models.tasks import Task, TaskRepository
 from services.child_rebase import apply_requested_rebases
+from services.task_repositories import (
+    RepositoryAttachment,
+    add_task_repositories,
+    remove_task_repository,
+    update_task_repository_branch,
+)
 from services.task_workspace import build_branch_name, prepare_task_workspace
 from tests.factories import make_user
 from tests.git_support import commit_file, init_bare_origin, push_base_update, run
@@ -163,3 +169,78 @@ class TestApplyRequestedRebases:
 
         assert child.task_repository.merge_status is MergeStatus.NOT_PUSHED
         assert child.task.status is TaskStatus.IN_PROGRESS
+
+
+class TestManualRepositoryChanges:
+    async def test_switch_base_rebases_only_at_checkpoint(
+        self, db_session: AsyncSession, tmp_path: Path
+    ) -> None:
+        child = await _child_task(db_session, tmp_path, status=TaskStatus.IN_PROGRESS)
+        seed = tmp_path / "origin-seed"
+        run("git", "checkout", "-b", "release/next", cwd=seed)
+        commit_file(seed, "release.txt", "новая база\n", message="release base")
+        run("git", "push", "origin", "release/next", cwd=seed)
+        before = run("git", "rev-parse", "HEAD", cwd=child.repo_dir)
+        await update_task_repository_branch(
+            db_session,
+            task=child.task,
+            task_repository_id=child.task_repository.id,
+            base_branch="release/next",
+        )
+        assert run("git", "rev-parse", "HEAD", cwd=child.repo_dir) == before
+        await _apply(db_session, child)
+        assert (child.repo_dir / "release.txt").read_text() == "новая база\n"
+        assert (child.repo_dir / "README.md").read_text() == "работа дочерней задачи\n"
+        assert (
+            run("git", "branch", "--show-current", cwd=child.repo_dir).strip()
+            == child.task_repository.branch_name
+        )
+        assert child.task_repository.rebase_requested_at is None
+
+    async def test_detach_keeps_clone_and_reattach_reuses_it(
+        self, db_session: AsyncSession, tmp_path: Path
+    ) -> None:
+        child = await _child_task(db_session, tmp_path, status=TaskStatus.FAILED)
+        repository_id = child.task_repository.repository_id
+        before = run("git", "rev-parse", "HEAD", cwd=child.repo_dir)
+        await remove_task_repository(
+            db_session, task=child.task, task_repository_id=child.task_repository.id
+        )
+        assert (child.repo_dir / ".git").exists()
+        assert (child.repo_dir / "README.md").read_text() == "работа дочерней задачи\n"
+        assert await db_session.get(Repository, repository_id) is not None
+        (attached,) = await add_task_repositories(
+            db_session,
+            task=child.task,
+            attachments=[
+                RepositoryAttachment(
+                    repository_id=repository_id, role=RepositoryRole.READ_WRITE, base_branch="main"
+                )
+            ],
+        )
+        from services.task_workspace import clone_missing_repositories
+
+        await clone_missing_repositories(db_session, task=child.task, repos_root=tmp_path / "repos")
+        assert attached.cloned_at is not None
+        assert attached.rebase_requested_at is not None
+        assert run("git", "rev-parse", "HEAD", cwd=child.repo_dir) == before
+
+    async def test_new_request_during_rebase_is_preserved(
+        self, db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        child = await _child_task(db_session, tmp_path, status=TaskStatus.IN_PROGRESS)
+        newer = datetime.now(UTC)
+
+        async def request_new_base(**kwargs: object) -> bool:
+            await db_session.execute(
+                sa.update(TaskRepository)
+                .where(TaskRepository.id == child.task_repository.id)
+                .values(base_branch="release/newer", rebase_requested_at=newer)
+                .execution_options(synchronize_session=False)
+            )
+            return True
+
+        monkeypatch.setattr("services.child_rebase._rebase_repository", request_new_base)
+        await _apply(db_session, child)
+        assert child.task_repository.base_branch == "release/newer"
+        assert child.task_repository.rebase_requested_at == newer

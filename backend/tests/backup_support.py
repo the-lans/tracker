@@ -105,7 +105,8 @@ def decrypt_object(body: bytes, target: Path, *, passphrase: str = PASSPHRASE) -
     encrypted.write_bytes(body)
     with tempfile.TemporaryDirectory(prefix="gpg-") as home:
         decrypted = _gpg_decrypt(encrypted, home=home, passphrase=passphrase)
-    subprocess.run(["tar", "-xf", "-", "-C", str(target)], input=decrypted, check=True)
+    extract_flag = "-xzf" if decrypted.startswith(b"\x1f\x8b") else "-xf"
+    subprocess.run(["tar", extract_flag, "-", "-C", str(target)], input=decrypted, check=True)
     [directory] = [child for child in target.iterdir() if child.is_dir()]
     return directory
 

@@ -27,12 +27,13 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import uuid
 from pathlib import Path
 
 from services.claude_config import resolve_sessions_root
 from services.docker_mounts import mount_args
-from services.git_ops import AGENT_GIT_IDENTITY
+from services.git_ops import GIT_IDENTITY_EMAIL, GIT_IDENTITY_NAME
 from services.go_cache import go_cache_env, prepare_go_directories
 from services.task_artifacts import resolve_user_files_root
 from services.task_workspace import resolve_repos_root
@@ -126,7 +127,7 @@ def _isolation_args(task_id: uuid.UUID, config_dir: Path) -> list[str]:
         "-e",
         f"HOME={_CONTAINER_HOME}",
         *_env_args(go_cache_env(config_dir)),
-        *_git_identity_args(),
+        *_git_identity_args(config_dir),
     ]
 
 
@@ -137,9 +138,19 @@ def _env_args(environment: dict[str, str]) -> list[str]:
     return args
 
 
-def _git_identity_args() -> list[str]:
-    """Агент коммитит в рабочую ветку, а git-конфига в контейнере нет."""
-    return _env_args(AGENT_GIT_IDENTITY)
+def _git_identity_args(config_dir: Path) -> list[str]:
+    """Резервная идентичность; user.name/email локального репозитория приоритетнее."""
+    path = config_dir / "git-defaults.config"
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=config_dir, prefix="git-defaults-", delete=False
+    ) as stream:
+        temporary = Path(stream.name)
+        stream.write(f"[user]\n\tname = {GIT_IDENTITY_NAME}\n\temail = {GIT_IDENTITY_EMAIL}\n")
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return _env_args({"GIT_CONFIG_GLOBAL": str(path)})
 
 
 async def _task_mount_args(

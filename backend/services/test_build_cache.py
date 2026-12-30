@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import hashlib
 import json
+import os
 import re
 import shutil
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -53,9 +56,13 @@ def _valid_index(path: Path) -> bool:
     return isinstance(data, dict) and isinstance(data.get("manifests"), list)
 
 
+def repository_cache_path(repository_id: uuid.UUID) -> Path:
+    return resolve_repos_root() / CACHE_DIRECTORY / str(repository_id)
+
+
 def cache_state(repository_id: uuid.UUID) -> str:
     """Наличие пригодного локального кэша, а не гарантия попадания слоёв."""
-    directory = resolve_repos_root() / CACHE_DIRECTORY / str(repository_id) / str(repository_id)
+    directory = repository_cache_path(repository_id) / str(repository_id)
     return (
         "available"
         if any(
@@ -125,7 +132,7 @@ def _publish_cache(exports: list[tuple[Path, Path]]) -> None:
 @contextmanager
 def build_cache(*, run: TestRun, manifest: Path) -> Iterator[str]:
     """Общие читатели, отдельный staging и короткая исключительная публикация."""
-    root = resolve_repos_root() / CACHE_DIRECTORY / str(run.repository_id)
+    root = repository_cache_path(run.repository_id)
     marker: Path | None = None
     exports: list[tuple[Path, Path]] = []
     try:
@@ -174,31 +181,68 @@ def build_cache(*, run: TestRun, manifest: Path) -> Iterator[str]:
                 logger.warning("test_build_cache_touch_failed", task_id=str(run.task_id))
 
 
-async def cleanup_build_cache(db: AsyncSession, *, now: datetime | None = None) -> None:
-    root = resolve_repos_root() / CACHE_DIRECTORY
-    if not root.exists():
-        return
-    # Цикл: system_settings → task_cleanup → test_runs → test_build_cache.
-    from services.system_settings import get_system_settings
+def _cache_size(path: Path, *, deadline: float) -> int:
+    size = 0
+    for folder, directories, files in os.walk(path, followlinks=False):
+        if time.monotonic() > deadline:
+            raise TimeoutError("Обход кеша превысил 20 секунд")
+        directories[:] = [name for name in directories if not (Path(folder) / name).is_symlink()]
+        for name in files:
+            if time.monotonic() > deadline:
+                raise TimeoutError("Обход кеша превысил 20 секунд")
+            try:
+                info = (Path(folder) / name).lstat()
+                if not (Path(folder) / name).is_symlink():
+                    size += info.st_size
+            except FileNotFoundError:
+                pass
+    return size
 
-    settings = await get_system_settings(db)
-    threshold = (now or datetime.now(UTC)) - timedelta(hours=settings.test_build_cache_ttl_hours)
-    directories = {}
-    for path in root.iterdir():
-        try:
-            task_id = uuid.UUID(path.name)
-        except ValueError:
-            continue
-        if path.is_dir() and not path.is_symlink():
-            directories[task_id] = path
-    if not directories:
-        return
-    for task_id, path in directories.items():
-        try:
-            with _cache_lock(task_id) as owned:
-                if not owned:
+
+def _cleanup_cache(root: Path, *, now: datetime, ttl_hours: int, max_bytes: int) -> None:
+    threshold = now - timedelta(hours=ttl_hours)
+    before_free = shutil.disk_usage(root).free
+    deadline = time.monotonic() + 20
+    inventory: list[tuple[datetime, uuid.UUID, Path, int]] = []
+    removed = 0
+    try:
+        for path in root.iterdir():
+            if time.monotonic() > deadline:
+                raise TimeoutError("Обход кеша превысил 20 секунд")
+            try:
+                identifier = uuid.UUID(path.name)
+            except ValueError:
+                continue
+            if path.is_symlink() or not path.is_dir():
+                continue
+            marker = path / LAST_USED_FILE
+            modified = datetime.fromtimestamp(
+                marker.stat().st_mtime if marker.exists() else path.stat().st_mtime, UTC
+            )
+            inventory.append((modified, identifier, path, _cache_size(path, deadline=deadline)))
+        total = sum(entry[3] for entry in inventory)
+        for observed, identifier, path, size in sorted(inventory):
+            if time.monotonic() > deadline:
+                raise TimeoutError("Очистка кеша превысила 20 секунд")
+            with _cache_lock(identifier) as owned:
+                if not owned or path.is_symlink() or not path.is_dir():
                     continue
-                # Завершившийся аварийно экспорт не должен жить вечно в тёплом кэше.
+                marker = path / LAST_USED_FILE
+                modified = datetime.fromtimestamp(
+                    marker.stat().st_mtime if marker.exists() else path.stat().st_mtime, UTC
+                )
+                if modified != observed:
+                    continue  # После снимка кеш использовали; не выселяем его как старый.
+                if modified < threshold or total > max_bytes:
+                    shutil.rmtree(path)
+                    total -= size
+                    removed += 1
+                    logger.info(
+                        "test_build_cache_removed",
+                        repository_id=str(identifier),
+                        reason="ttl" if modified < threshold else "size_limit",
+                    )
+                    continue
                 for staging in path.glob("*/*.next"):
                     if (
                         re.fullmatch(r"[0-9a-f]{64}\.[0-9a-f-]{36}\.next", staging.name)
@@ -208,13 +252,29 @@ async def cleanup_build_cache(db: AsyncSession, *, now: datetime | None = None) 
                         and datetime.fromtimestamp(staging.stat().st_mtime, UTC) < threshold
                     ):
                         shutil.rmtree(staging)
-                        logger.info("test_build_cache_staging_removed", repository_id=str(task_id))
-                marker = path / LAST_USED_FILE
-                modified = datetime.fromtimestamp(
-                    marker.stat().st_mtime if marker.exists() else path.stat().st_mtime, UTC
-                )
-                if modified < threshold:
-                    shutil.rmtree(path)
-                    logger.info("test_build_cache_removed", repository_id=str(task_id))
-        except OSError as exc:
-            logger.warning("test_build_cache_cleanup_failed", task_id=str(task_id), error=str(exc))
+        logger.info(
+            "test_build_cache_cleanup_finished",
+            removed=removed,
+            accounted_remaining_bytes=total,
+            max_bytes=max_bytes,
+            reclaimed_bytes=max(0, shutil.disk_usage(root).free - before_free),
+        )
+    except (OSError, TimeoutError) as exc:
+        logger.warning("test_build_cache_cleanup_failed", error=type(exc).__name__)
+
+
+async def cleanup_build_cache(db: AsyncSession, *, now: datetime | None = None) -> None:
+    root = resolve_repos_root() / CACHE_DIRECTORY
+    if not root.is_dir() or root.is_symlink():
+        return
+    # system_settings → task_queue → test_runs → test_build_cache образует цикл.
+    from services.system_settings import get_system_settings
+
+    settings = await get_system_settings(db)
+    await asyncio.to_thread(
+        _cleanup_cache,
+        root,
+        now=now or datetime.now(UTC),
+        ttl_hours=settings.test_build_cache_ttl_hours,
+        max_bytes=getattr(settings, "disk_build_cache_max_gib", 2) * 1024**3,
+    )

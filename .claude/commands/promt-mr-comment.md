@@ -1,39 +1,20 @@
-Turn each review remark above into one detailed Pull Request comment and publish them to GitHub right away (do not just print text for copying). Write the comments in Russian, in clear Yandex-style communication:
-- No formalism or bureaucratese — like a person explaining to a colleague.
-- Start with the gist of the problem (1–2 sentences), then explain the risk for the project/users, end with a concrete suggestion.
-- No accusatory tone («вы забыли», «это неправильно») — use «здесь есть риск…», «стоит проверить…», «лучше сделать так…».
-- For technically complex remarks (races, timeouts, session ownership, Redis signals), explain the essence so a developer without deep knowledge of that subsystem understands it.
-- No "Generated with Claude Code" or any other AI marker — neither in the text nor as a signature.
+Publish the already identified review remarks as separate Russian comments on the current GitHub PR. Do not perform another review or change code.
+1. Resolve the PR from an explicit link or task context and authorized gh access. Ask only if multiple candidates remain ambiguous.
+2. Read current PR head, diff and changed files. Anchor each actionable remark to the correct current diff line using the GitHub review API. Use a general comment only when no valid inline anchor exists.
+3. Explain the problem, impact and proposed fix briefly and respectfully. Do not mention agent instruction files or their names as justification; state the actual requirement.
+4. Verify each created comment by ID/link. Recheck remote state before retrying an uncertain write; never claim an unconfirmed comment was posted.
+5. Report the PR link, counts of inline/general comments and blockers. No commit, push, CI cancellation, test run or merge is authorized. Existing CI may be read without waiting.
 
-Each remark is a separate comment (separate review comment), not one big text for all remarks.
+Write prompts in English and user-facing output in Russian. Keep descriptive Markdown documentation in Russian. Be concise without dropping requirements, exceptions, variables or required links; remove repetition only.
 
-Each comment must be attached to a specific line/block in the PR diff (inline review comment), not a standalone unattached comment.
+## GitLab pipeline lifecycle
 
-## Publishing to GitHub
+- Before each authorized push, inspect active and pending pipelines and jobs for the exact GitLab project and destination push ref, including confirmed MR-source mappings. The push ref is not the MR target branch. Use the actual provider for non-GitLab repositories.
+- Cancel only confirmed superseded verification runs for older commits of that same ref, including obsolete duplicates. Never cancel checks of the SHA being published, even before push. Check SHA, source, jobs and parameters; timestamps alone prove nothing. Preserve every other branch, project and service, including parallel tasks.
+- Never interrupt running deployments, migrations, rollbacks or required release runs, including pipelines containing such jobs. Preserve uncertain runs and distinct required test profiles or child pipelines.
+- Read back every cancellation result within a bounded timeout. Report actual status and missing permissions; completed runs are not canceled runs. Do not wait merely for superseded checks to finish. Required gates remain mandatory.
+- After push, verify remote SHA and CI for that exact SHA/ref. Preserve all checks of the published SHA. Recheck only the same project/ref for late superseded runs of older commits, applying the same safeguards and readback.
+- If push fails, reread the remote ref and disclose canceled runs and missing checks for its current SHA. Report affected pipeline links, ref, SHA, reason and actual outcome briefly.
+- This policy does not authorize push, merge or deployment, replace required checks, or disable CI. Review/comment-only work is read-only. Use authorized integrations. Report the exact project and missing read/jobs/cancel permission; do not claim unconfirmed cancellation.
 
-1. **Identify the PR.** If the PR number/link is given as a command argument or was already discussed in this conversation, use it. If ambiguous (several PRs mentioned, or none at all), ask the user which PR to publish to — do not guess. `gh auth status` must succeed; if not — stop and ask the user to run `! gh auth login`.
-2. **Identify the repository.** `gh repo view --json nameWithOwner --jq .nameWithOwner` in the repo the PR belongs to (e.g. `the-lans/tracker`) — do not hardcode it.
-3. **Get the PR head commit** in one request:
-   ```
-   gh pr view <number> --json headRefOid --jq .headRefOid
-   ```
-   This SHA is the `commit_id` for every inline comment below.
-4. **For each remark determine the exact file and line** in the PR head version, if the remark doesn't already have an exact line number:
-   - Open the file at the head commit (`git show <headRefOid>:<path>`) and find the exact line/start of block the remark refers to (function, specific expression) — do not guess the number, verify against the actual file content.
-   - The line must be part of the PR diff (`gh pr diff <number>`): GitHub rejects inline comments on lines outside the diff hunks.
-   - If a remark concerns several scattered places, lies outside the diff or doesn't map to one file (architectural/general remark), do not invent an artificial anchor; publish it as a regular PR comment (`gh pr comment <number> --body-file <file>`) and explicitly tell the user it's a general remark.
-5. **Publish each anchored comment** via the GitHub REST API — one request per remark, so each becomes a separate thread on its own line:
-   ```
-   gh api --method POST repos/<owner>/<repo>/pulls/<number>/comments \
-     -f body=@<file with the comment text> \
-     -f commit_id=<headRefOid> \
-     -f path=<file path relative to repo root> \
-     -F line=<line number in the new file version> \
-     -f side=RIGHT
-   ```
-   - For a multi-line block add `-F start_line=<first line> -f start_side=RIGHT` (with `line` = last line).
-   - If the remark is about a deleted line (absent in the new version), use `side=LEFT` and the line number in the old version.
-   - Keep comment texts in temporary files in the scratchpad, not in the repo.
-6. **Verify.** Make sure each request returned `201 Created`, and give the user a short summary in Russian: how many comments were published inline (anchored to a line) and how many as general comments (if any), plus the PR link. If a request failed (e.g. `422` — the line is not part of the diff), show which comment failed and the error text; do not auto-retry it and do not re-anchor it to another line without checking.
-
-IMPORTANT: all output for the user must be in Russian (answers, reports, questions, plans, summaries and any generated texts), even though this prompt is in English.
+Example: pushing service/dev affects only superseded service/dev checks; pushing a task branch affects only that task branch.

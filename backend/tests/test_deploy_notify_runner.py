@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
@@ -66,10 +67,51 @@ class TestSender:
                 sender.send(event)
         assert deliver.call_count == 3
         assert str(CONFIG["token"]) not in capsys.readouterr().out
-        with sqlite3.connect(tmp_path / "123-1.sqlite3") as state:
+        with closing(sqlite3.connect(tmp_path / "123-1.sqlite3")) as state:
             assert set(state.execute("SELECT name FROM events").fetchall()) == {
                 (x,) for x in ("start", "waiting", "final")
             }
+
+    @pytest.mark.parametrize("read_only", [False, True])
+    def test_state_connection_closed(
+        self,
+        *,
+        runner: ModuleType,
+        tmp_path: Path,
+        context: dict[str, str],
+        monkeypatch: pytest.MonkeyPatch,
+        read_only: bool,
+    ) -> None:
+        connections: list[sqlite3.Connection] = []
+        connect = sqlite3.connect
+
+        def tracked_connect(path: Path, *, timeout: float) -> sqlite3.Connection:
+            state = connect(path, timeout=timeout)
+            connections.append(state)
+            if read_only:
+                state.execute("PRAGMA query_only = ON")
+            return state
+
+        def deliver(*_args: object) -> None:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                connections[-1].execute("SELECT 1")
+
+        monkeypatch.setattr(runner.sqlite3, "connect", tracked_connect)
+        delivery = Mock(side_effect=deliver)
+        monkeypatch.setattr(runner._telegram.TelegramClient, "send_message", delivery)
+        sender = runner.Sender(context, CONFIG, tmp_path)
+        if read_only:
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                sender._send("start")
+            delivery.assert_not_called()
+        else:
+            sender._send("start")
+            sender._send("start")
+            delivery.assert_called_once()
+            assert len(connections) == 2
+        for state in connections:
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                state.execute("SELECT 1")
 
     @pytest.mark.parametrize(
         "overrides,event",

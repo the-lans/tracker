@@ -73,7 +73,7 @@ describe("TaskRepositoriesCard", () => {
   test.for([
     { case: "до запуска, не склонирован", status: TaskStatus.NEW, cloned: false, chat: false, removable: true },
     { case: "в «Ошибке», не склонирован", status: TaskStatus.FAILED, cloned: false, chat: false, removable: true },
-    { case: "уже склонирован", status: TaskStatus.NEW, cloned: true, chat: false, removable: false },
+    { case: "уже склонирован", status: TaskStatus.NEW, cloned: true, chat: false, removable: true },
     { case: "идёт прогон", status: TaskStatus.PAUSED, cloned: false, chat: false, removable: false },
     { case: "идёт чат", status: TaskStatus.REFINING, cloned: false, chat: true, removable: false },
   ])("$case: убрать — $removable", async ({ status, cloned, chat, removable }, { api }) => {
@@ -88,15 +88,16 @@ describe("TaskRepositoriesCard", () => {
     expect(Boolean(screen.queryByRole("button", { name: "Удалить backend" }))).toBe(removable);
   });
 
-  test("убрать несклонированный — после подтверждения", async ({ api }) => {
+  test.for([null, "2026-12-17T00:00:00Z"])("убрать привязку с cloned_at=%s — после подтверждения", async (cloned_at, { api }) => {
     api.respond("GET /tasks/t1/repositories", [
-      makeTaskRepository({ id: "tr1", repository_id: "r1", cloned_at: null }),
+      makeTaskRepository({ id: "tr1", repository_id: "r1", cloned_at }),
     ]);
     api.respond("GET /repositories", [makeRepository({ id: "r1", name: "backend" })]);
     api.respond("DELETE /tasks/t1/repositories/tr1", null);
     const { user } = renderCard({ status: TaskStatus.NEW });
 
     await user.click(await screen.findByRole("button", { name: "Удалить backend" }));
+    expect(await screen.findByText(/Его файлы на диске сохранятся/)).toBeInTheDocument();
     await user.click(await screen.findByRole("button", { name: "Удалить" }));
 
     expect(api.mutations()).toEqual([
@@ -104,7 +105,7 @@ describe("TaskRepositoriesCard", () => {
     ]);
   });
 
-  test("сохраняет базовую ветку до запуска", async ({ api }) => {
+  test.for([TaskStatus.NEW, TaskStatus.IN_PROGRESS, TaskStatus.PAUSED, TaskStatus.REFINING])("сохраняет базовую ветку: %s", async (status, { api }) => {
     let attached = makeTaskRepository({ id: "tr1", repository_id: "r1", base_branch: "master", cloned_at: null });
     api.respond("GET /tasks/t1/repositories", () => [attached]);
     api.respond("GET /repositories", [makeRepository({ id: "r1", name: "backend" })]);
@@ -112,7 +113,7 @@ describe("TaskRepositoriesCard", () => {
       attached = { ...attached, base_branch: "dev" };
       return attached;
     });
-    const { user } = renderCard({ status: TaskStatus.NEW });
+    const { user } = renderCard({ status });
     const field = await screen.findByRole("textbox", { name: "Базовая ветка backend" });
     await user.clear(field);
     await user.type(field, "dev");
@@ -121,13 +122,17 @@ describe("TaskRepositoriesCard", () => {
     expect(await screen.findByDisplayValue("dev")).toBeEnabled();
   });
 
+  test("показывает запрос ребейза у склонированного репозитория во время выполнения", async ({ api }) => {
+    api.respond("GET /tasks/t1/repositories", [makeTaskRepository({ repository_id: "r1", rebase_requested_at: "2026-12-30T00:00:00Z" })]);
+    api.respond("GET /repositories", [makeRepository({ id: "r1", name: "backend" })]);
+    renderCard({ status: TaskStatus.IN_PROGRESS });
+    expect(await screen.findByText("ребейз запрошен")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Базовая ветка backend" })).toBeEnabled();
+  });
+
   test.for([
-    { status: TaskStatus.QUEUED, cloned: false, chat: false },
-    { status: TaskStatus.IN_PROGRESS, cloned: false, chat: false },
-    { status: TaskStatus.PAUSED, cloned: false, chat: false },
-    { status: TaskStatus.FAILED, cloned: false, chat: false },
-    { status: TaskStatus.NEW, cloned: true, chat: false },
-    { status: TaskStatus.REFINING, cloned: false, chat: true },
+    { status: TaskStatus.DONE, cloned: true, chat: false },
+    { status: TaskStatus.ARCHIVED, cloned: false, chat: false },
   ])("блокирует базовую ветку: $status / cloned=$cloned / chat=$chat", async ({ status, cloned, chat }, { api }) => {
     api.respond("GET /tasks/t1/repositories", [makeTaskRepository({ id: "tr1", repository_id: "r1", cloned_at: cloned ? "2026-12-17T00:00:00Z" : null })]);
     api.respond("GET /repositories", [makeRepository({ id: "r1", name: "backend" })]);
@@ -137,7 +142,7 @@ describe("TaskRepositoriesCard", () => {
   });
 
 
-  test("блокирует поле при старте и показывает сохранённую ветку вместо черновика", async ({ api }) => {
+  test("блокирует поле при завершении и показывает сохранённую ветку вместо черновика", async ({ api }) => {
     const task = makeTask({ id: "t1", status: TaskStatus.NEW });
     api.respond("GET /tasks/t1/repositories", [makeTaskRepository({ id: "tr1", repository_id: "r1", base_branch: "master", cloned_at: null })]);
     api.respond("GET /repositories", [makeRepository({ id: "r1", name: "backend" })]);
@@ -145,7 +150,7 @@ describe("TaskRepositoriesCard", () => {
     const field = await screen.findByRole("textbox", { name: "Базовая ветка backend" });
     await user.clear(field);
     await user.type(field, "unsaved");
-    rerender(<TaskRepositoriesCard task={{ ...task, status: TaskStatus.QUEUED }} />);
+    rerender(<TaskRepositoriesCard task={{ ...task, status: TaskStatus.DONE }} />);
     expect(field).toBeDisabled();
     expect(field).toHaveValue("master");
     expect(api.mutations()).toEqual([]);

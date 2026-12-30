@@ -36,9 +36,9 @@ from services.backup.archive import REASON_LOCKED, SkippedFile
 from services.backup.bundle import (
     AFTER_RESTORE_SQL_NAME,
     BACKUP_PERIODIC_TASK,
-    CHECKSUMS_NAME,
     MANIFEST_NAME,
     after_restore_sql,
+    restore_script,
 )
 from services.backup.components import COMPONENTS
 from services.backup.runner import BackupEnvironment, rotate, run_backup
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from services.backup.storage import S3Storage
 
 _STARTED_AT = datetime(2026, 11, 11, 0, 0, tzinfo=UTC)
-_NAME = "tracker-backup-20261111T000000Z.tar.gpg"
+_NAME = "tracker-backup-20261111T000000Z.tar.gz.gpg"
 _RESTORE_SCRIPT = (
     Path(__file__).resolve().parents[1] / "services" / "backup" / "templates" / "restore.sh"
 )
@@ -116,8 +116,8 @@ async def _backup(
     **config_changes: Any,
 ) -> BackupRun:
     return await run_backup(
-        db_session,
-        redis_client,
+        db_session=db_session,
+        redis_client=redis_client,
         config=replace(CONFIG, **config_changes),
         storage=storage,
         environment=environment,
@@ -179,11 +179,12 @@ class TestFullBackup:
         # Права роли SFTP-шлюза выдаёт entrypoint, в дампе их нет.
         assert "GRANT" not in dump
         listed = {
-            line.split("  ", 1)[1]
-            for line in (bundle / CHECKSUMS_NAME).read_text().split("\n")
-            if line
+            json.loads(line)["name"]
+            for line in (bundle / "checksums.jsonl").read_text().splitlines()
         }
-        assert listed == {path.name for path in bundle.iterdir()} - {CHECKSUMS_NAME}
+        assert "volumes/task_repos/RR-1/app/main.py" in listed
+        assert MANIFEST_NAME in listed
+        assert not list(bundle.glob("*.tar.gz"))
         assert list(environment.staging.iterdir()) == []
 
     async def test_restore_script_extracts(
@@ -197,6 +198,8 @@ class TestFullBackup:
     ) -> None:
         """`restore.sh --extract-only` без Docker и root: проверка сумм и распаковка volume."""
         await _backup(db_session, redis_client, storage, environment)
+        script = tmp_path / "restore.sh"
+        script.write_text(restore_script())
         encrypted = tmp_path / _NAME
         encrypted.write_bytes(client.objects[f"{FOLDER}/{_NAME}"].body)
         passphrase_file = tmp_path / "passphrase"
@@ -206,7 +209,7 @@ class TestFullBackup:
             result = subprocess.run(
                 [
                     "bash",
-                    str(_RESTORE_SCRIPT),
+                    str(script),
                     str(encrypted),
                     "--extract-only",
                     str(tmp_path / "out"),
@@ -289,7 +292,7 @@ class TestAfterRestore:
         sql = (bundle / AFTER_RESTORE_SQL_NAME).read_text()
         assert f"id = '{run.id}'" in sql
         assert f"object_key = '{FOLDER}/{_NAME}'" in sql
-        assert AFTER_RESTORE_SQL_NAME in (bundle / CHECKSUMS_NAME).read_text()
+        assert AFTER_RESTORE_SQL_NAME in (bundle / "checksums.jsonl").read_text()
 
     @pytest.mark.parametrize(
         ("skipped", "status"),
@@ -441,6 +444,21 @@ class TestRotation:
 
 
 class TestFailures:
+    async def test_unreadable_control_size_is_not_published(
+        self,
+        db_session: AsyncSession,
+        redis_client: Redis,
+        client: FakeS3Client,
+        storage: S3Storage,
+        environment: BackupEnvironment,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("services.backup.stream_bundle.MAX_CONTROL_BYTES", 1)
+        with pytest.raises(BackupError, match="Слишком большие метаданные"):
+            await _backup(db_session, redis_client, storage, environment)
+        assert client.backup_keys() == []
+        assert list(environment.staging.iterdir()) == []
+
     async def test_lock_busy(
         self,
         db_session: AsyncSession,

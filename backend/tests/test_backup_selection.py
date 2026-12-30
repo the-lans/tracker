@@ -14,7 +14,7 @@ import pytest
 from services.backup.archive import ArchiveOptions, archive_directory
 from services.backup.bundle import BundleSources
 from services.backup.files import tree_size
-from services.backup.runner import SPACE_FACTOR, SPACE_MARGIN_BYTES, required_space
+from services.backup.runner import SPACE_MARGIN_BYTES, required_space
 from services.backup.selection import BackupSelection
 
 
@@ -187,7 +187,7 @@ class TestBackupSelection:
         assert stats.excluded_paths == ["RR-1/repo/.venv"]
         assert (
             required_space(BundleSources.at(tmp_path))
-            == int(expected * SPACE_FACTOR) + SPACE_MARGIN_BYTES
+            == SPACE_MARGIN_BYTES
         )
 
     def test_explicit_exclusions(self, *, tmp_path: Path) -> None:

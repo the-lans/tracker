@@ -193,6 +193,8 @@ case "$*" in
   *"cat-file -e"*task_archive*)
     [ -f "$STUB_DIR/old-target" ] || [ -f "$STUB_DIR/pre-limit-target" ] \
       || [ -f "$STUB_DIR/pre-library-target" ] || [ -f "$STUB_DIR/pre-archive-target" ] && exit 1 ;;
+  *"cat-file -e"*test_log_retention.py*)
+    [ -f "$STUB_DIR/pre-test-log-retention-target" ] && exit 1 ;;
   *"cat-file -e"*data_retention*)
     [ -f "$STUB_DIR/old-target" ] || [ -f "$STUB_DIR/pre-limit-target" ] \
       || [ -f "$STUB_DIR/pre-library-target" ] || [ -f "$STUB_DIR/pre-archive-target" ] \
@@ -498,6 +500,63 @@ class TestSharedConstants:
 
 
 class TestRestore:
+    @pytest.mark.parametrize("legacy_present", [False, True])
+    def test_stream_restore_mounts_only_present_volumes(
+        self,
+        tmp_path: Path,
+        stubs: Path,
+        install_dir: Path,
+        legacy_present: bool,
+    ) -> None:
+        import json
+
+        restore_dir = _make_restore_dir(tmp_path)
+        for path in restore_dir.glob("*.tar.gz"):
+            path.unlink()
+        archive = tmp_path / "source.gpg"
+        archive.write_bytes(b"fixture")
+        (restore_dir / ".restore-archive").write_text(str(archive))
+        (restore_dir / ".restore-stream.py").write_text("# fixture")
+        (restore_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "components": [
+                        {"name": "task_repos", "present": True},
+                        {"name": "user_files", "present": True},
+                        {"name": "log_archive", "present": True},
+                        {"name": "cliproxy_data", "present": False},
+                        {"name": "claude_accounts", "present": legacy_present},
+                    ]
+                }
+            )
+        )
+        docker_stub = stubs / "docker"
+        docker_stub.write_text(
+            docker_stub.read_text().replace(
+                'if [ "$1 $2" = "compose build" ]; then',
+                'case "$*" in *"/restore/.restore-stream.py"*) cat >/dev/null; exit 0 ;; esac\n'
+                'if [ "$1 $2" = "compose build" ]; then',
+            )
+        )
+        _write_executable(stubs / "gpg", '#!/bin/sh\nfor arg do last="$arg"; done\ncat "$last"\n')
+        result = _run_bash(
+            f'exec bash "{_INSTALL_SCRIPT}" "$@"',
+            "--restore",
+            str(restore_dir),
+            stubs=stubs,
+            install_dir=install_dir,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        calls = _calls(stubs)
+        stream = next(call for call in calls if "/restore/.restore-stream.py" in call)
+        assert "--clear-targets" in stream and "--skip-database" in stream
+        assert "tracker_task_repos:/restore-target/task_repos" in stream
+        assert (
+            "tracker_claude_accounts:/restore-target/claude_accounts" in stream
+        ) is legacy_present
+        assert "tracker_cliproxy_data:/restore-target" not in stream
+        assert not any("tar xzf" in call for call in calls)
+
     def test_steps_in_order(
         self,
         tmp_path: Path,
@@ -952,6 +1011,18 @@ class TestUpdate:
             assert reset.index("awaiting_limit") < reset.index("status = 'new'")
         if resets_seen:
             _assert_in_order(calls, ["checkout --detach", "cat-file -e", "UPDATE"])
+
+    def test_test_log_retention_task_removed_on_rollback(
+        self, stubs: Path, install_dir: Path
+    ) -> None:
+        (stubs / "pre-test-log-retention-target").touch()
+        result = _update(stubs, install_dir, "--ref", "abc1234")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert any(
+            "DELETE FROM periodic_tasks WHERE name = 'purge_old_test_logs'" in call
+            for call in _calls(stubs)
+            if "psql" in call
+        )
 
     @pytest.mark.parametrize(
         ("target", "deleted"),

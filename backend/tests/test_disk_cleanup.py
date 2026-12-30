@@ -7,13 +7,13 @@ from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
 from db.models.settings import SystemSettings
+from db.models.test_runs import TestRun
 from services import disk_cleanup, test_runs
 from services import disk_monitor as disk
 from services import test_admission as admission
@@ -121,8 +121,9 @@ class TestDiskAdmission:
     async def test_cleanup_on_disk_pressure(
         self, monkeypatch: pytest.MonkeyPatch, disk_pressure: bool
     ) -> None:
-        run = SimpleNamespace(
+        run = TestRun(
             id=uuid.uuid4(),
+            repository_id=uuid.uuid4(),
             status="queued",
             execution_result=None,
             cancel_requested=False,
@@ -164,8 +165,9 @@ class TestDiskAdmission:
     async def test_successful_cleanup_rechecks_admission(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        run = SimpleNamespace(
+        run = TestRun(
             id=uuid.uuid4(),
+            repository_id=uuid.uuid4(),
             status="queued",
             execution_result=None,
             cancel_requested=False,
@@ -219,8 +221,9 @@ class TestDiskAdmission:
     async def test_insufficient_cache_reason_is_visible(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        run = SimpleNamespace(
+        run = TestRun(
             id=uuid.uuid4(),
+            repository_id=uuid.uuid4(),
             status="queued",
             execution_result=None,
             cancel_requested=False,

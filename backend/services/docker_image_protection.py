@@ -251,6 +251,9 @@ async def protected_references(db: AsyncSession) -> set[str]:
         )
         try:
             execution = TestExecutionProfile.model_validate(run.profile)
+            if execution.local_runner == "session":
+                # Выполняется в защищённом session image, Compose-снимок не используется.
+                continue
             if execution.runner_image:
                 references.add(execution.runner_image)
                 references.update(SERVICES[name]["image"] for name in execution.services)

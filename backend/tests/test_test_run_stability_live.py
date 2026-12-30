@@ -31,6 +31,7 @@ from db.models.repositories import Repository
 from db.models.tasks import TaskRepository
 from db.session import get_session
 from services.test_profile_types import TestProfile as Profile
+from services.test_run_lock import execution_lock
 from tests.factories import make_task, make_user
 from tests.migration_support import run_alembic
 
@@ -107,7 +108,11 @@ class LiveRun:
                     and row["execution_result"]
                     and row["execution_result"]["phase"] == "done"
                 ):
-                    return row
+                    # Запись done уже видна, но финализатор ещё может владеть
+                    # файловым lock. Следующий запуск ждёт полного выхода.
+                    with execution_lock(uuid.UUID(run_id)) as idle:
+                        if idle:
+                            return row
                 if not terminal and row["execution_result"]:
                     return row
                 await asyncio.sleep(0.1)
