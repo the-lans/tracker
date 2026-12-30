@@ -987,13 +987,10 @@ Readonly pytest-помощник известных Python-профилей со
 диспетчер завершает read-транзакцию; используется общий checkpoint вопросов и
 отмена через ActiveNodeContext, без дополнительных воркеров или опроса модели.
 
-### Неактуальные CI-пайплайны при публикации
+### Publication instructions
 
-Перед каждым разрешённым push и после него выполняй
-[политику управления CI Tracker](docs/ci-pipeline-policy.md).
-Она включена в общий системный Git-промт для исполнителей и в `promt-mr*`.
-Сохраняй проверки параллельных задач и защищённые операции; отменяй только
-подтверждённо устаревшие проверки только того же GitLab-проекта и точной ветки
-назначения push с проверкой результата. Push в dev не разрешает отмену CI
-веток задач; push в ветку задачи не разрешает отмену CI dev.
-Без разрешения на push правило не разрешает отмену CI при ревью/комментарии.
+Write prompts and agent instructions in English; respond in Russian, concisely.
+Before and after every authorized push, follow [Tracker CI policy](docs/ci-pipeline-policy.md).
+Cancel only superseded checks of older commits of the exact destination ref in the same
+GitLab project. Preserve other branches and protected operations; verify cancellation
+and new-SHA CI. Review/comment-only work does not authorize cancellation.
