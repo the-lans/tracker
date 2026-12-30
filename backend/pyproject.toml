@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "AI-трекер задач — backend API и оркестрация Celery-задач"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi==0.168.2",
+    "fastapi==0.168.4",
     # 1.46.0 нарушает контракт telemetry FastAPI; 1.46.1 восстановила совместимость.
     "opentelemetry-api==1.46.2",
     "uvicorn[standard]==0.58.0",
@@ -16,17 +16,17 @@ dependencies = [
     "packaging==26.4",
     "redis==8.2.1",
     "structlog==26.1.0",
-    "claude-agent-sdk==0.2.198",
-    "openai-codex==0.178.0",
+    "claude-agent-sdk==0.2.205",
+    "openai-codex==0.180.0",
     "cryptography==51.0.1",
     "httpx==0.29.0",
-    "croniter==8.0.0",
+    "croniter==8.0.1",
     "google-auth==2.63.7",
     "requests==2.34.2",
     "pywebpush==2.5.0",
-    "asyncssh==2.24.2",
+    "asyncssh==2.25.0",
     # Раздел 20.4: бэкап в S3-совместимое хранилище.
-    "boto3==1.45.2",
+    "boto3==1.45.8",
     "pyyaml==6.0.5",
 ]
 
@@ -35,11 +35,11 @@ dev = [
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "mypy==2.5.0",
     # Типы парсера Compose-профиля.
-    "types-PyYAML==6.0.12.20261217",
-    "boto3-stubs[s3]==1.45.2",
+    "types-PyYAML==6.0.12.20261223",
+    "boto3-stubs[s3]==1.45.8",
     # Известные уязвимости зависимостей (`make audit`, .github/workflows/security.yml).
     "pip-audit==2.10.1",
 ]

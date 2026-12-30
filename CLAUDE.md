@@ -42,7 +42,11 @@ dependabot не трогает — после слияния таких PR та�
 образа `runners/tracker-session/Dockerfile` dependabot тоже не меняет —
 её поднимают в том же PR; то же правило применяется к `openai-codex` и
 `ARG CODEX_SDK_VERSION` в Dockerfile. CLI сессии и SDK воркера обновляются
-согласованно; совместимость проверяют рабочие сценарии. Несовместимые обновления исключены через `ignore` в
+согласованно; совместимость проверяют рабочие сценарии. Контрактные тесты проверяют
+используемые вызовы и поведение, а не исчерпывающий список методов, параметров
+или служебных полей библиотеки. Совместимые добавления не должны ломать тесты;
+удаление используемого API и изменение обязательного поведения должны выявляться.
+Несовместимые обновления исключены через `ignore` в
 `dependabot.yml` (TypeScript ≥ 6.1, `@vitejs/plugin-react` 6.1.2, смена
 minor/major Python в Docker, нечётные не-LTS версии Node). Ручная сверка: `pip index versions <pkg>` (в
 `.venv`) / `npm view <pkg> version`; перед приёмом мажорного апдейта — `pip
@@ -52,7 +56,7 @@ check` / `npm ls`, чтобы поймать конфликт версий до 
 | Компонент | Версия |
 |---|---|
 | Python | 3.12* |
-| FastAPI (async) | 0.168.2 |
+| FastAPI (async) | 0.168.4 |
 | OpenTelemetry API | 1.46.2* (контракт логирования FastAPI; 1.46.0 несовместима) |
 | Uvicorn[standard] | 0.58.0* (ASGI-сервер, не назван в ТЗ напрямую) |
 | SQLAlchemy (async) | 2.1.10 |
@@ -61,18 +65,18 @@ check` / `npm ls`, чтобы поймать конфликт версий до 
 | Celery | 5.7.0 |
 | redis-py | 8.2.1 |
 | structlog | 26.1.0 |
-| claude-agent-sdk | 0.2.198 |
-| openai-codex / CLI | 0.178.0 |
-| asyncssh | 2.24.2* (SFTP-шлюз, раздел 19.6) |
+| claude-agent-sdk | 0.2.205 |
+| openai-codex / CLI | 0.180.0 |
+| asyncssh | 2.25.0* (SFTP-шлюз, раздел 19.6) |
 | httpx | 0.29.0* (клиенты GitLab и Jira, тесты API) |
 | cryptography | 51.0.1* (шифрование секретов и токена сессии, раздел 19.4) |
 | google-auth | 2.63.7* (проверка Google id_token, раздел 19.1) |
 | pywebpush | 2.5.0* (Web Push, раздел 18.1) |
-| boto3 | 1.45.2* (выгрузка резервных копий в S3, раздел 20.4) |
+| boto3 | 1.45.8* (выгрузка резервных копий в S3, раздел 20.4) |
 | PostgreSQL | 15+ |
 | pytest / pytest-asyncio / pytest-cov | 9.2.0 / 1.5.0* / 7.1.0* |
 | pip-audit | 2.10.1* (`make audit`, `security.yml`) |
-| ruff | 0.17.7 |
+| ruff | 0.17.8 |
 | mypy | 2.5.0 |
 
 ### Frontend (`frontend/package.json`)
