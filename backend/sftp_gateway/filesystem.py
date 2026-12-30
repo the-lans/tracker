@@ -154,7 +154,7 @@ class TaskSftpServer(asyncssh.SFTPServer):
         """Ссылки внутри области показываются как сами файлы (см. docstring модуля)."""
         return await self.stat(path)
 
-    async def scandir(self, path: bytes) -> AsyncIterator[SFTPName]:
+    async def scandir(self, path: bytes) -> AsyncIterator[SFTPName[bytes]]:
         target = await self._target(path)
         for special in _SPECIAL_ENTRIES:
             yield SFTPName(special, attrs=_virtual_dir_attrs())
